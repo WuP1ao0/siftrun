@@ -1,0 +1,861 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::Connection;
+use siftrun_core::{
+    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactRef, AuditFinding, AuditSeverity, AuditSummary,
+    AuditVerdict, CONFIG_SCHEMA_VERSION, ErrorCode, ExecTargetSpec, ExperimentId, ExperimentStatus,
+    ExperimentStore, ExtractedMetric, LogStream, MetricQuery, MetricSpecialValue, NewExperiment,
+    NewLogChunk, SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord,
+};
+use siftrun_store::{SqliteExperimentStore, escape_fts5_query};
+
+struct TempDbGuard {
+    dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl TempDbGuard {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("siftrun_store_{label}_{pid}_{nanos}"));
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("state.sqlite3");
+        Ok(Self { dir, db_path })
+    }
+}
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sample_workspace(id: &str) -> Result<WorkspaceRecord, Box<dyn Error>> {
+    Ok(WorkspaceRecord {
+        workspace_id: WorkspaceId::new(id)?,
+        root_path: "/workspace/demo".to_owned(),
+        config_version: CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+    })
+}
+
+fn sample_experiment(
+    workspace_id: &str,
+    exp_id: &str,
+    idempotency_key: Option<&str>,
+    created_at_ms: i64,
+) -> Result<NewExperiment, Box<dyn Error>> {
+    let mut env = BTreeMap::new();
+    env.insert("PYTHONUNBUFFERED".to_owned(), "1".to_owned());
+    Ok(NewExperiment {
+        exp_id: ExperimentId::new(exp_id)?,
+        workspace_id: WorkspaceId::new(workspace_id)?,
+        name: format!("train-{exp_id}"),
+        idempotency_key: idempotency_key.map(ToOwned::to_owned),
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: "runs/exp".to_owned(),
+        env,
+        target: ExecTargetSpec::Local,
+        timeout_secs: 600,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms,
+    })
+}
+
+#[test]
+fn bundled_sqlite_enables_fts5_and_migrates_to_v1_idempotently() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("migrate_v1")?;
+
+    let first_store = SqliteExperimentStore::open(&temp.db_path)?;
+    assert_eq!(first_store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    let ws = sample_workspace("ws_main")?;
+    first_store.ensure_workspace(&ws)?;
+    let created = first_store.create_experiment(&sample_experiment(
+        "ws_main",
+        "exp_persist",
+        Some("idem_persist"),
+        1000,
+    )?)?;
+    assert_eq!(created.status, ExperimentStatus::Queued);
+    drop(first_store);
+
+    let second_store = SqliteExperimentStore::open(&temp.db_path)?;
+    assert_eq!(second_store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    let fetched = second_store
+        .get_experiment(&ExperimentId::new("exp_persist")?)?
+        .ok_or("expected persisted experiment across reopen")?;
+    assert_eq!(fetched.exp_id, created.exp_id);
+    drop(second_store);
+
+    let raw_conn = Connection::open(&temp.db_path)?;
+    let fts5_enabled: i64 = raw_conn.query_row(
+        "SELECT sqlite_compileoption_used('ENABLE_FTS5');",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(fts5_enabled, 1);
+
+    let journal_mode: String = raw_conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+    let migration_rows: i64 = raw_conn.query_row(
+        "SELECT COUNT(*) FROM schema_migrations WHERE version = 1;",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(migration_rows, 1);
+
+    for table in [
+        "schema_migrations",
+        "workspaces",
+        "experiments",
+        "experiment_events",
+        "log_chunks",
+        "log_chunks_fts",
+        "metrics",
+        "audit_records",
+    ] {
+        let count: i64 = raw_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1;",
+            [table],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1, "missing expected sqlite object {table}");
+    }
+
+    for trigger in ["log_chunks_ai", "log_chunks_ad", "log_chunks_au"] {
+        let count: i64 = raw_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1;",
+            [trigger],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1, "missing expected trigger {trigger}");
+    }
+    Ok(())
+}
+
+#[test]
+fn higher_schema_version_fails_closed() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("future_schema")?;
+    let raw_conn = Connection::open(&temp.db_path)?;
+    let future_version = SQLITE_SCHEMA_VERSION + 1;
+    raw_conn.execute_batch(&format!("PRAGMA user_version = {future_version};"))?;
+    drop(raw_conn);
+
+    let err = SqliteExperimentStore::open(&temp.db_path)
+        .err()
+        .ok_or("expected higher schema version to fail closed")?;
+    assert_eq!(err.code(), ErrorCode::StorageFailure);
+    assert!(err.to_string().contains(&future_version.to_string()));
+    Ok(())
+}
+
+#[test]
+fn idempotency_key_prevents_duplicate_experiments() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws1 = sample_workspace("ws_alpha")?;
+    let ws2 = sample_workspace("ws_beta")?;
+    store.ensure_workspace(&ws1)?;
+    store.ensure_workspace(&ws2)?;
+
+    let first = store.create_experiment(&sample_experiment(
+        "ws_alpha",
+        "exp_001",
+        Some("submit-key-42"),
+        1000,
+    )?)?;
+    let duplicate = store.create_experiment(&sample_experiment(
+        "ws_alpha",
+        "exp_002",
+        Some("submit-key-42"),
+        2000,
+    )?)?;
+
+    assert_eq!(duplicate.exp_id, first.exp_id);
+    assert_eq!(duplicate.created_at_ms, first.created_at_ms);
+    assert!(
+        store
+            .get_experiment(&ExperimentId::new("exp_002")?)?
+            .is_none()
+    );
+
+    let found = store
+        .find_by_idempotency_key(&ws1.workspace_id, "submit-key-42")?
+        .ok_or("expected experiment by idempotency key")?;
+    assert_eq!(found.exp_id, first.exp_id);
+
+    let other_ws = store.create_experiment(&sample_experiment(
+        "ws_beta",
+        "exp_003",
+        Some("submit-key-42"),
+        3000,
+    )?)?;
+    assert_eq!(other_ws.exp_id.as_str(), "exp_003");
+
+    let no_key_a =
+        store.create_experiment(&sample_experiment("ws_alpha", "exp_004", None, 4000)?)?;
+    let no_key_b =
+        store.create_experiment(&sample_experiment("ws_alpha", "exp_005", None, 5000)?)?;
+    assert_ne!(no_key_a.exp_id, no_key_b.exp_id);
+
+    let listed = store.list_experiments(&ws1.workspace_id, 10)?;
+    assert_eq!(listed.len(), 3);
+    let counts = store.workspace_counts(&ws1.workspace_id)?;
+    assert_eq!(counts.queued, 3);
+    Ok(())
+}
+
+#[test]
+fn illegal_status_transition_returns_invalid_state_transition() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_fsm")?;
+    store.ensure_workspace(&ws)?;
+
+    let exp = store.create_experiment(&sample_experiment("ws_fsm", "exp_fsm", None, 1000)?)?;
+
+    let err_queued_to_succeeded = store
+        .transition_status(&StatusTransition {
+            exp_id: exp.exp_id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Succeeded,
+            reason: "skip running".to_owned(),
+            exit_code: Some(0),
+            os_pid: None,
+            now_ms: 1100,
+        })
+        .err()
+        .ok_or("expected Queued -> Succeeded to fail")?;
+    assert_eq!(
+        err_queued_to_succeeded.code(),
+        ErrorCode::InvalidStateTransition
+    );
+
+    let err_stale_expected = store
+        .transition_status(&StatusTransition {
+            exp_id: exp.exp_id.clone(),
+            expected_from: ExperimentStatus::Running,
+            to_status: ExperimentStatus::Succeeded,
+            reason: "stale lock".to_owned(),
+            exit_code: Some(0),
+            os_pid: None,
+            now_ms: 1150,
+        })
+        .err()
+        .ok_or("expected optimistic lock mismatch to fail")?;
+    assert_eq!(err_stale_expected.code(), ErrorCode::InvalidStateTransition);
+
+    let running = store.transition_status(&StatusTransition {
+        exp_id: exp.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "worker started".to_owned(),
+        exit_code: None,
+        os_pid: Some(4321),
+        now_ms: 1200,
+    })?;
+    assert_eq!(running.status, ExperimentStatus::Running);
+    assert_eq!(running.os_pid, Some(4321));
+    assert_eq!(running.started_at_ms, Some(1200));
+    assert_eq!(running.finished_at_ms, None);
+
+    let succeeded = store.transition_status(&StatusTransition {
+        exp_id: exp.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Succeeded,
+        reason: "exit zero".to_owned(),
+        exit_code: Some(0),
+        os_pid: None,
+        now_ms: 2200,
+    })?;
+    assert_eq!(succeeded.status, ExperimentStatus::Succeeded);
+    assert_eq!(succeeded.exit_code, Some(0));
+    assert_eq!(succeeded.os_pid, Some(4321));
+    assert_eq!(succeeded.finished_at_ms, Some(2200));
+
+    let err_terminal_to_failed = store
+        .transition_status(&StatusTransition {
+            exp_id: exp.exp_id.clone(),
+            expected_from: ExperimentStatus::Succeeded,
+            to_status: ExperimentStatus::Failed,
+            reason: "mutate terminal".to_owned(),
+            exit_code: Some(1),
+            os_pid: None,
+            now_ms: 2500,
+        })
+        .err()
+        .ok_or("expected terminal Succeeded -> Failed to fail")?;
+    assert_eq!(
+        err_terminal_to_failed.code(),
+        ErrorCode::InvalidStateTransition
+    );
+
+    let events = store.list_experiment_events(&exp.exp_id)?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].seq, 1);
+    assert_eq!(events[0].from_status, None);
+    assert_eq!(events[0].to_status, ExperimentStatus::Queued);
+    assert_eq!(events[1].seq, 2);
+    assert_eq!(events[1].from_status, Some(ExperimentStatus::Queued));
+    assert_eq!(events[1].to_status, ExperimentStatus::Running);
+    assert_eq!(events[2].seq, 3);
+    assert_eq!(events[2].from_status, Some(ExperimentStatus::Running));
+    assert_eq!(events[2].to_status, ExperimentStatus::Succeeded);
+    Ok(())
+}
+
+#[test]
+fn fts5_search_finds_compacted_logs_and_escapes_malformed_queries() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_logs")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment("ws_logs", "exp_logs", None, 1000)?)?;
+    let other_exp =
+        store.create_experiment(&sample_experiment("ws_logs", "exp_other", None, 1001)?)?;
+
+    let artifact = ArtifactRef::new("artifacts/exp_logs.raw.log")?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: 2048,
+        compacted_bytes: 120,
+        raw_line_count: 50,
+        compacted_line_count: 2,
+        has_fatal_trace: false,
+        content_text: "epoch=1 step=10 loss=0.412 checkpoint saved".to_owned(),
+        artifact_ref: Some(artifact.clone()),
+        created_at_ms: 1100,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 2,
+        raw_bytes: 4096,
+        compacted_bytes: 240,
+        raw_line_count: 80,
+        compacted_line_count: 4,
+        has_fatal_trace: true,
+        content_text: "RuntimeError: CUDA out of memory at \"layer_3\" (alloc 16GiB)".to_owned(),
+        artifact_ref: Some(artifact.clone()),
+        created_at_ms: 1200,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: other_exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: 512,
+        compacted_bytes: 64,
+        raw_line_count: 10,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: "CUDA out of memory in other experiment".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1250,
+    })?;
+
+    let hits = store.search_logs_fts(&exp.exp_id, "CUDA out of memory", None, None, 10)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].seq, 2);
+    assert_eq!(hits[0].stream, LogStream::Stderr);
+    assert!(hits[0].has_fatal_trace);
+
+    let quoted_hits = store.search_logs_fts(&exp.exp_id, "\"layer_3\"", None, None, 10)?;
+    assert_eq!(quoted_hits.len(), 1);
+    assert_eq!(quoted_hits[0].seq, 2);
+
+    let stdout_only = store.search_logs_fts(
+        &exp.exp_id,
+        "CUDA out of memory",
+        Some(LogStream::Stdout),
+        None,
+        10,
+    )?;
+    assert!(stdout_only.is_empty());
+
+    let after_cursor =
+        store.search_logs_fts(&exp.exp_id, "CUDA out of memory", None, Some(2), 10)?;
+    assert!(after_cursor.is_empty());
+
+    let malformed_queries = [
+        "",
+        "   ",
+        "\"unclosed quote",
+        "\"\"\"",
+        "CUDA AND OR NOT NEAR/3 ((",
+        "exp_id:exp_other",
+        "***",
+        "---",
+        "loss=NaN \0 trailing",
+        "foo:bar ^baz *qux",
+    ];
+    for malformed in malformed_queries {
+        let res = store.search_logs_fts(&exp.exp_id, malformed, None, None, 10)?;
+        assert!(res.len() <= 2);
+    }
+
+    assert_eq!(escape_fts5_query("   "), None);
+    assert_eq!(escape_fts5_query("***"), None);
+    assert_eq!(
+        escape_fts5_query("a \"b\" c"),
+        Some("\"a \"\"b\"\" c\"".to_owned())
+    );
+
+    let stats = store.log_compression_stats(&exp.exp_id)?;
+    assert_eq!(stats.raw_bytes, 6144);
+    assert_eq!(stats.compacted_bytes, 360);
+    assert!(stats.has_fatal_trace);
+    assert!(stats.compression_ratio > 0.9);
+    Ok(())
+}
+
+#[test]
+fn metrics_roundtrip_preserves_finite_nan_and_infinity_anomalies() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_metrics")?;
+    store.ensure_workspace(&ws)?;
+    let exp =
+        store.create_experiment(&sample_experiment("ws_metrics", "exp_metrics", None, 1000)?)?;
+
+    let metrics = vec![
+        ExtractedMetric::from_f64("loss", Some(10), Some(1), 0.425, None, false),
+        ExtractedMetric::from_f64("loss", Some(20), Some(1), f64::NAN, None, false),
+        ExtractedMetric::from_f64("grad_norm", Some(20), Some(1), f64::INFINITY, None, false),
+        ExtractedMetric::from_f64(
+            "score",
+            Some(20),
+            Some(1),
+            f64::NEG_INFINITY,
+            Some("pts".to_owned()),
+            false,
+        ),
+        ExtractedMetric {
+            name: "raw_nan".to_owned(),
+            step: Some(30),
+            epoch: Some(2),
+            value_f64: Some(f64::NAN),
+            special_value: None,
+            unit: None,
+            is_anomaly: false,
+        },
+    ];
+
+    store.record_metrics(&exp.exp_id, 5, 2000, &metrics)?;
+
+    let all = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: None,
+        limit: 20,
+    })?;
+    assert_eq!(all.len(), 5);
+
+    assert_eq!(all[0].name, "loss");
+    assert_eq!(all[0].value_f64, Some(0.425));
+    assert_eq!(all[0].special_value, None);
+    assert!(!all[0].is_anomaly);
+    assert_eq!(all[0].source_seq, 5);
+
+    assert_eq!(all[1].name, "loss");
+    assert_eq!(all[1].value_f64, None);
+    assert_eq!(all[1].special_value, Some(MetricSpecialValue::Nan));
+    assert!(all[1].is_anomaly);
+
+    assert_eq!(all[2].name, "grad_norm");
+    assert_eq!(all[2].value_f64, None);
+    assert_eq!(all[2].special_value, Some(MetricSpecialValue::PosInf));
+    assert!(all[2].is_anomaly);
+
+    assert_eq!(all[3].name, "score");
+    assert_eq!(all[3].value_f64, None);
+    assert_eq!(all[3].special_value, Some(MetricSpecialValue::NegInf));
+    assert_eq!(all[3].unit.as_deref(), Some("pts"));
+    assert!(all[3].is_anomaly);
+
+    assert_eq!(all[4].name, "raw_nan");
+    assert_eq!(all[4].value_f64, None);
+    assert_eq!(all[4].special_value, Some(MetricSpecialValue::Nan));
+    assert!(all[4].is_anomaly);
+
+    let filtered = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: Some(vec!["loss".to_owned(), "score".to_owned()]),
+        limit: 10,
+    })?;
+    assert_eq!(filtered.len(), 3);
+    assert!(
+        filtered
+            .iter()
+            .all(|m| m.name == "loss" || m.name == "score")
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_running_experiments_transition_to_orphaned_with_event_trail() -> Result<(), Box<dyn Error>>
+{
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_orphan")?;
+    store.ensure_workspace(&ws)?;
+
+    let queued =
+        store.create_experiment(&sample_experiment("ws_orphan", "exp_queued", None, 1000)?)?;
+    let running_a =
+        store.create_experiment(&sample_experiment("ws_orphan", "exp_run_a", None, 1010)?)?;
+    let running_b =
+        store.create_experiment(&sample_experiment("ws_orphan", "exp_run_b", None, 1020)?)?;
+    let done = store.create_experiment(&sample_experiment("ws_orphan", "exp_done", None, 1030)?)?;
+
+    for id in [&running_a.exp_id, &running_b.exp_id, &done.exp_id] {
+        store.transition_status(&StatusTransition {
+            exp_id: id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "started".to_owned(),
+            exit_code: None,
+            os_pid: Some(9001),
+            now_ms: 1100,
+        })?;
+    }
+    store.transition_status(&StatusTransition {
+        exp_id: done.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Succeeded,
+        reason: "finished".to_owned(),
+        exit_code: Some(0),
+        os_pid: None,
+        now_ms: 1200,
+    })?;
+
+    let recovered = store.mark_stale_running_as_orphaned(
+        &ws.workspace_id,
+        None,
+        "startup crash recovery",
+        2000,
+    )?;
+    assert_eq!(
+        recovered,
+        vec![running_a.exp_id.clone(), running_b.exp_id.clone()]
+    );
+
+    let queued_after = store
+        .get_experiment(&queued.exp_id)?
+        .ok_or("missing queued exp")?;
+    assert_eq!(queued_after.status, ExperimentStatus::Queued);
+
+    let done_after = store
+        .get_experiment(&done.exp_id)?
+        .ok_or("missing done exp")?;
+    assert_eq!(done_after.status, ExperimentStatus::Succeeded);
+
+    for orphan_id in [&running_a.exp_id, &running_b.exp_id] {
+        let rec = store
+            .get_experiment(orphan_id)?
+            .ok_or("missing orphaned exp")?;
+        assert_eq!(rec.status, ExperimentStatus::Orphaned);
+        assert_eq!(rec.recovery_count, 1);
+        assert_eq!(rec.finished_at_ms, Some(2000));
+        assert_eq!(rec.updated_at_ms, 2000);
+
+        let events = store.list_experiment_events(orphan_id)?;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2].seq, 3);
+        assert_eq!(events[2].from_status, Some(ExperimentStatus::Running));
+        assert_eq!(events[2].to_status, ExperimentStatus::Orphaned);
+        assert_eq!(events[2].reason, "startup crash recovery");
+        assert_eq!(events[2].created_at_ms, 2000);
+    }
+
+    let second_pass =
+        store.mark_stale_running_as_orphaned(&ws.workspace_id, None, "second pass", 2100)?;
+    assert!(second_pass.is_empty());
+
+    let counts = store.workspace_counts(&ws.workspace_id)?;
+    assert_eq!(counts.queued, 1);
+    assert_eq!(counts.running, 0);
+    assert_eq!(counts.succeeded, 1);
+    assert_eq!(counts.orphaned, 2);
+    Ok(())
+}
+
+#[test]
+fn audit_records_pid_updates_and_log_tail_pagination_work_correctly() -> Result<(), Box<dyn Error>>
+{
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_misc")?;
+    store.ensure_workspace(&ws)?;
+
+    let mut ssh_exp = sample_experiment("ws_misc", "exp_ssh", None, 1000)?;
+    ssh_exp.target = ExecTargetSpec::Ssh {
+        profile: "gpu_cluster_01".to_owned(),
+    };
+    let created = store.create_experiment(&ssh_exp)?;
+    assert_eq!(
+        created.target,
+        ExecTargetSpec::Ssh {
+            profile: "gpu_cluster_01".to_owned(),
+        }
+    );
+
+    store.set_experiment_pid(&created.exp_id, 7777, 1050)?;
+    let reloaded = store
+        .get_experiment(&created.exp_id)?
+        .ok_or("missing ssh experiment")?;
+    assert_eq!(reloaded.os_pid, Some(7777));
+    assert_eq!(reloaded.updated_at_ms, 1050);
+
+    let missing_pid = store.set_experiment_pid(&ExperimentId::new("exp_missing")?, 1, 1050);
+    assert_eq!(
+        missing_pid.err().map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+
+    for seq in 1..=5u64 {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: created.exp_id.clone(),
+            stream: if seq % 2 == 0 {
+                LogStream::Stderr
+            } else {
+                LogStream::Stdout
+            },
+            seq,
+            raw_bytes: 100,
+            compacted_bytes: 25,
+            raw_line_count: 5,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: format!("line seq {seq}"),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let head = store.list_log_chunks(&created.exp_id, None, Some(1), 2, false)?;
+    assert_eq!(head.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![2, 3]);
+
+    let tail = store.list_log_chunks(&created.exp_id, None, None, 2, true)?;
+    assert_eq!(tail.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![4, 5]);
+
+    assert!(store.get_latest_audit(&created.exp_id)?.is_none());
+
+    let older_audit = AuditSummary {
+        schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+        auditor_id: "stub".to_owned(),
+        auditor_version: Some("0.1".to_owned()),
+        verdict: AuditVerdict::Warn,
+        findings_total: 1,
+        findings: vec![AuditFinding {
+            rule_id: "R01".to_owned(),
+            severity: AuditSeverity::Warning,
+            location: Some("train.py:12".to_owned()),
+            summary: "missing seed".to_owned(),
+        }],
+        degraded_reason: None,
+        duration_ms: 15,
+    };
+    let newer_audit = AuditSummary {
+        schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+        auditor_id: "stub".to_owned(),
+        auditor_version: Some("0.1".to_owned()),
+        verdict: AuditVerdict::Pass,
+        findings_total: 0,
+        findings: Vec::new(),
+        degraded_reason: None,
+        duration_ms: 9,
+    };
+
+    store.record_audit(&created.exp_id, &older_audit, 1500)?;
+    store.record_audit(&created.exp_id, &newer_audit, 1600)?;
+
+    let latest = store
+        .get_latest_audit(&created.exp_id)?
+        .ok_or("expected latest audit summary")?;
+    assert_eq!(latest, newer_audit);
+    Ok(())
+}
+
+#[test]
+fn targeted_orphan_recovery_retry_parent_link_and_validation_edge_cases()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_edges")?;
+    store.ensure_workspace(&ws)?;
+
+    let mut bad_cmd = sample_experiment("ws_edges", "exp_bad_cmd", None, 1000)?;
+    bad_cmd.command.clear();
+    assert_eq!(
+        store.create_experiment(&bad_cmd).err().map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let mut bad_cwd = sample_experiment("ws_edges", "exp_bad_cwd", None, 1000)?;
+    bad_cwd.cwd_rel = "../../outside".to_owned();
+    assert_eq!(
+        store.create_experiment(&bad_cwd).err().map(|e| e.code()),
+        Some(ErrorCode::PathTraversalDenied)
+    );
+
+    let run_1 = store.create_experiment(&sample_experiment("ws_edges", "exp_r1", None, 1000)?)?;
+    let run_2 = store.create_experiment(&sample_experiment("ws_edges", "exp_r2", None, 1001)?)?;
+    for id in [&run_1.exp_id, &run_2.exp_id] {
+        store.transition_status(&StatusTransition {
+            exp_id: id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "launch".to_owned(),
+            exit_code: None,
+            os_pid: Some(1234),
+            now_ms: 1100,
+        })?;
+    }
+
+    let targeted = store.mark_stale_running_as_orphaned(
+        &ws.workspace_id,
+        Some(&run_1.exp_id),
+        "targeted recovery",
+        1500,
+    )?;
+    assert_eq!(targeted, vec![run_1.exp_id.clone()]);
+    assert_eq!(
+        store
+            .get_experiment(&run_2.exp_id)?
+            .ok_or("missing exp_r2")?
+            .status,
+        ExperimentStatus::Running
+    );
+
+    let mut retry_exp = sample_experiment("ws_edges", "exp_r1_retry", None, 1600)?;
+    retry_exp.attempt_number = 2;
+    retry_exp.parent_exp_id = Some(run_1.exp_id.clone());
+    let retry_rec = store.create_experiment(&retry_exp)?;
+    assert_eq!(retry_rec.attempt_number, 2);
+    assert_eq!(retry_rec.parent_exp_id, Some(run_1.exp_id.clone()));
+
+    let invalid_metric_both = ExtractedMetric {
+        name: "bad".to_owned(),
+        step: Some(1),
+        epoch: None,
+        value_f64: Some(1.0),
+        special_value: Some(MetricSpecialValue::Nan),
+        unit: None,
+        is_anomaly: true,
+    };
+    assert_eq!(
+        store
+            .record_metrics(&run_1.exp_id, 1, 1700, &[invalid_metric_both])
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let invalid_metric_neither = ExtractedMetric {
+        name: "bad".to_owned(),
+        step: Some(1),
+        epoch: None,
+        value_f64: None,
+        special_value: None,
+        unit: None,
+        is_anomaly: false,
+    };
+    assert_eq!(
+        store
+            .record_metrics(&run_1.exp_id, 1, 1700, &[invalid_metric_neither])
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let empty_filter = store.query_metrics(&MetricQuery {
+        exp_id: run_1.exp_id.clone(),
+        names: Some(Vec::new()),
+        limit: 10,
+    })?;
+    assert!(empty_filter.is_empty());
+
+    let zero_limit_logs = store.list_log_chunks(&run_1.exp_id, None, None, 0, false)?;
+    assert!(zero_limit_logs.is_empty());
+    let zero_limit_exps = store.list_experiments(&ws.workspace_id, 0)?;
+    assert!(zero_limit_exps.is_empty());
+    Ok(())
+}
+
+#[test]
+fn store_is_thread_safe_and_fts_triggers_survive_update_and_delete() -> Result<(), Box<dyn Error>> {
+    use std::sync::Arc;
+    use std::thread;
+
+    let temp = TempDbGuard::new("threads_and_triggers")?;
+    let store = Arc::new(SqliteExperimentStore::open(&temp.db_path)?);
+    let ws = sample_workspace("ws_concurrent")?;
+    store.ensure_workspace(&ws)?;
+
+    let mut handles = Vec::new();
+    for idx in 0..4u32 {
+        let store_ref = Arc::clone(&store);
+        handles.push(thread::spawn(move || -> Result<(), String> {
+            let exp = sample_experiment(
+                "ws_concurrent",
+                &format!("exp_t{idx}"),
+                Some(&format!("idem_t{idx}")),
+                1000 + i64::from(idx),
+            )
+            .map_err(|e| e.to_string())?;
+            store_ref
+                .create_experiment(&exp)
+                .map_err(|e| e.to_string())?;
+            store_ref
+                .append_log_chunk(&NewLogChunk {
+                    exp_id: exp.exp_id,
+                    stream: LogStream::Stdout,
+                    seq: 1,
+                    raw_bytes: 64,
+                    compacted_bytes: 32,
+                    raw_line_count: 2,
+                    compacted_line_count: 1,
+                    has_fatal_trace: false,
+                    content_text: format!("thread_token_{idx} converged"),
+                    artifact_ref: None,
+                    created_at_ms: 2000 + i64::from(idx),
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }));
+    }
+
+    for handle in handles {
+        let joined = handle
+            .join()
+            .map_err(|_| "worker thread panicked during store concurrency test")?;
+        joined.map_err(|msg| format!("worker thread error: {msg}"))?;
+    }
+
+    let counts = store.workspace_counts(&ws.workspace_id)?;
+    assert_eq!(counts.queued, 4);
+    drop(store);
+
+    let raw = Connection::open(&temp.db_path)?;
+    raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+    raw.execute(
+        "UPDATE log_chunks SET content_text = 'updated_unique_marker' WHERE exp_id = 'exp_t0';",
+        [],
+    )?;
+    let hits_after_update: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM log_chunks_fts WHERE log_chunks_fts MATCH '\"updated_unique_marker\"';",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(hits_after_update, 1);
+
+    raw.execute("DELETE FROM experiments WHERE exp_id = 'exp_t0';", [])?;
+    let hits_after_delete: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM log_chunks_fts WHERE log_chunks_fts MATCH '\"updated_unique_marker\"';",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(hits_after_delete, 0);
+    Ok(())
+}

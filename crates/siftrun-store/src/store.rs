@@ -1,0 +1,1333 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
+use siftrun_core::{
+    ArtifactRef, AuditSummary, CompressionStats, CoreError, ExecTargetSpec, ExperimentBrief,
+    ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
+    ExtractedMetric, LogChunkRecord, LogStream, MetricQuery, MetricRecord, MetricSpecialValue,
+    NewExperiment, NewLogChunk, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
+    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
+};
+
+use crate::error::{
+    corrupted_row, i64_to_i32, i64_to_u32, i64_to_u64, i64_to_usize, json_err, lock_poisoned_err,
+    sqlite_err, u32_to_i64, u64_to_i64, usize_to_i64,
+};
+use crate::fts::escape_fts5_query;
+use crate::migration::{initialize_connection, read_user_version};
+
+const EXPERIMENT_COLUMNS: &str = "\
+    exp_id, workspace_id, name, idempotency_key, command_json, cwd_rel, env_json, \
+    target_spec_json, timeout_secs, status, exit_code, os_pid, attempt_number, \
+    parent_exp_id, recovery_count, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms";
+
+const LOG_CHUNK_COLUMNS: &str = "\
+    chunk_id, exp_id, stream, seq, raw_bytes, compacted_bytes, raw_line_count, \
+    compacted_line_count, has_fatal_trace, content_text, artifact_ref, created_at_ms";
+
+pub struct SqliteExperimentStore {
+    conn: Mutex<Connection>,
+}
+
+impl fmt::Debug for SqliteExperimentStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteExperimentStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteExperimentStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CoreError::StorageFailure(format!(
+                    "failed to create sqlite parent directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut conn =
+            Connection::open(path_ref).map_err(|err| sqlite_err("open sqlite database", err))?;
+        initialize_connection(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, CoreError> {
+        let mut conn = Connection::open_in_memory()
+            .map_err(|err| sqlite_err("open in-memory sqlite database", err))?;
+        initialize_connection(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, CoreError> {
+        self.conn.lock().map_err(|_| lock_poisoned_err())
+    }
+}
+
+impl ExperimentStore for SqliteExperimentStore {
+    fn schema_version(&self) -> Result<u32, CoreError> {
+        let conn = self.lock_conn()?;
+        read_user_version(&conn)
+    }
+
+    fn ensure_workspace(&self, record: &WorkspaceRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO workspaces (workspace_id, root_path, config_version, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(workspace_id) DO UPDATE SET \
+                 root_path = excluded.root_path, \
+                 config_version = excluded.config_version, \
+                 updated_at_ms = excluded.updated_at_ms;",
+            params![
+                record.workspace_id.as_str(),
+                record.root_path.as_str(),
+                u32_to_i64(record.config_version),
+                record.created_at_ms,
+                record.updated_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("upsert workspace", err))?;
+        Ok(())
+    }
+
+    fn create_experiment(&self, exp: &NewExperiment) -> Result<ExperimentRecord, CoreError> {
+        validate_experiment_name(&exp.name)?;
+        if exp.command.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "experiment command must not be empty".to_owned(),
+            ));
+        }
+        let cwd_rel = validate_relative_path(&exp.cwd_rel)?;
+        validate_env_map(&exp.env)?;
+        validate_timeout_secs(exp.timeout_secs)?;
+        if exp.attempt_number == 0 {
+            return Err(CoreError::InvalidInput(
+                "attempt_number must be at least 1".to_owned(),
+            ));
+        }
+        if let Some(key) = exp.idempotency_key.as_deref()
+            && key.trim().is_empty()
+        {
+            return Err(CoreError::InvalidInput(
+                "idempotency_key must not be empty".to_owned(),
+            ));
+        }
+
+        let command_json = serde_json::to_string(&exp.command)
+            .map_err(|err| json_err("serialize command", err))?;
+        let env_json =
+            serde_json::to_string(&exp.env).map_err(|err| json_err("serialize env", err))?;
+        let target_spec_json = serde_json::to_string(&exp.target)
+            .map_err(|err| json_err("serialize target_spec", err))?;
+        let timeout_secs_i64 = u64_to_i64("timeout_secs", exp.timeout_secs)?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin create_experiment transaction", err))?;
+
+        if let Some(key) = exp.idempotency_key.as_deref()
+            && let Some(existing) = query_by_idempotency_key(&tx, &exp.workspace_id, key)?
+        {
+            tx.commit()
+                .map_err(|err| sqlite_err("commit deduplicated create_experiment", err))?;
+            return Ok(existing);
+        }
+
+        tx.execute(
+            "INSERT INTO experiments ( \
+                 exp_id, workspace_id, name, idempotency_key, command_json, cwd_rel, env_json, \
+                 target_kind, target_spec_json, timeout_secs, status, exit_code, os_pid, \
+                 attempt_number, parent_exp_id, recovery_count, created_at_ms, started_at_ms, \
+                 finished_at_ms, updated_at_ms \
+             ) VALUES ( \
+                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?13, 0, ?14, NULL, NULL, ?14 \
+             );",
+            params![
+                exp.exp_id.as_str(),
+                exp.workspace_id.as_str(),
+                exp.name.as_str(),
+                exp.idempotency_key.as_deref(),
+                command_json.as_str(),
+                cwd_rel.as_str(),
+                env_json.as_str(),
+                exp.target.kind().as_str(),
+                target_spec_json.as_str(),
+                timeout_secs_i64,
+                ExperimentStatus::Queued.as_str(),
+                u32_to_i64(exp.attempt_number),
+                exp.parent_exp_id.as_ref().map(ExperimentId::as_str),
+                exp.created_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("insert experiment", err))?;
+
+        tx.execute(
+            "INSERT INTO experiment_events (exp_id, seq, from_status, to_status, reason, created_at_ms) \
+             VALUES (?1, 1, NULL, ?2, ?3, ?4);",
+            params![
+                exp.exp_id.as_str(),
+                ExperimentStatus::Queued.as_str(),
+                "experiment_created",
+                exp.created_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("insert initial experiment event", err))?;
+
+        let record = query_experiment_by_id(&tx, &exp.exp_id)?.ok_or_else(|| {
+            CoreError::StorageFailure(format!(
+                "inserted experiment could not be read back: {}",
+                exp.exp_id
+            ))
+        })?;
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit create_experiment transaction", err))?;
+        Ok(record)
+    }
+
+    fn find_by_idempotency_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: &str,
+    ) -> Result<Option<ExperimentRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        query_by_idempotency_key(&conn, workspace_id, key)
+    }
+
+    fn get_experiment(&self, exp_id: &ExperimentId) -> Result<Option<ExperimentRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        query_experiment_by_id(&conn, exp_id)
+    }
+
+    fn list_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentBrief>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT exp_id, name, status, exit_code, updated_at_ms \
+                 FROM experiments \
+                 WHERE workspace_id = ?1 \
+                 ORDER BY updated_at_ms DESC, created_at_ms DESC, exp_id DESC \
+                 LIMIT ?2;",
+            )
+            .map_err(|err| sqlite_err("prepare list_experiments", err))?;
+
+        let mut rows = stmt
+            .query(params![workspace_id.as_str(), u32_to_i64(limit)])
+            .map_err(|err| sqlite_err("query list_experiments", err))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_experiments", err))?
+        {
+            out.push(decode_experiment_brief(row)?);
+        }
+        Ok(out)
+    }
+
+    fn transition_status(
+        &self,
+        transition: &StatusTransition,
+    ) -> Result<ExperimentRecord, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin transition_status transaction", err))?;
+
+        let current_status_str: Option<String> = tx
+            .query_row(
+                "SELECT status FROM experiments WHERE exp_id = ?1;",
+                params![transition.exp_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query experiment status", err))?;
+
+        let Some(current_status_str) = current_status_str else {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {}",
+                transition.exp_id
+            )));
+        };
+
+        let current_status = ExperimentStatus::from_str(&current_status_str)
+            .map_err(|err| corrupted_row("experiments.status", err.to_string()))?;
+
+        if current_status != transition.expected_from {
+            return Err(CoreError::InvalidStateTransition {
+                from: current_status.as_str().to_owned(),
+                to: transition.to_status.as_str().to_owned(),
+                reason: format!(
+                    "optimistic lock mismatch: expected {}, actual {}",
+                    transition.expected_from, current_status
+                ),
+            });
+        }
+
+        if !current_status.can_transition_to(transition.to_status) {
+            return Err(CoreError::InvalidStateTransition {
+                from: current_status.as_str().to_owned(),
+                to: transition.to_status.as_str().to_owned(),
+                reason: format!(
+                    "state machine forbids transition from {} to {}",
+                    current_status, transition.to_status
+                ),
+            });
+        }
+
+        let mark_started = i64::from(transition.to_status == ExperimentStatus::Running);
+        let mark_finished = i64::from(transition.to_status.is_terminal());
+        let inc_recovery = i64::from(transition.to_status == ExperimentStatus::Orphaned);
+        let os_pid_i64 = transition.os_pid.map(u32_to_i64);
+        let exit_code_i64 = transition.exit_code.map(i64::from);
+
+        let updated = tx
+            .execute(
+                "UPDATE experiments \
+                 SET status = ?1, \
+                     exit_code = COALESCE(?2, exit_code), \
+                     os_pid = COALESCE(?3, os_pid), \
+                     started_at_ms = CASE WHEN ?4 = 1 THEN COALESCE(started_at_ms, ?5) ELSE started_at_ms END, \
+                     finished_at_ms = CASE WHEN ?6 = 1 THEN ?5 ELSE finished_at_ms END, \
+                     recovery_count = recovery_count + CASE WHEN ?7 = 1 THEN 1 ELSE 0 END, \
+                     updated_at_ms = ?5 \
+                 WHERE exp_id = ?8 AND status = ?9;",
+                params![
+                    transition.to_status.as_str(),
+                    exit_code_i64,
+                    os_pid_i64,
+                    mark_started,
+                    transition.now_ms,
+                    mark_finished,
+                    inc_recovery,
+                    transition.exp_id.as_str(),
+                    transition.expected_from.as_str(),
+                ],
+            )
+            .map_err(|err| sqlite_err("update experiment status", err))?;
+
+        if updated != 1 {
+            return Err(CoreError::InvalidStateTransition {
+                from: transition.expected_from.as_str().to_owned(),
+                to: transition.to_status.as_str().to_owned(),
+                reason: "concurrent status modification detected".to_owned(),
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO experiment_events (exp_id, seq, from_status, to_status, reason, created_at_ms) \
+             VALUES ( \
+                 ?1, \
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM experiment_events WHERE exp_id = ?1), \
+                 ?2, ?3, ?4, ?5 \
+             );",
+            params![
+                transition.exp_id.as_str(),
+                current_status.as_str(),
+                transition.to_status.as_str(),
+                transition.reason.as_str(),
+                transition.now_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("insert transition experiment event", err))?;
+
+        let record = query_experiment_by_id(&tx, &transition.exp_id)?.ok_or_else(|| {
+            CoreError::StorageFailure(format!(
+                "transitioned experiment could not be read back: {}",
+                transition.exp_id
+            ))
+        })?;
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit transition_status transaction", err))?;
+        Ok(record)
+    }
+
+    fn set_experiment_pid(
+        &self,
+        exp_id: &ExperimentId,
+        os_pid: u32,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE experiments SET os_pid = ?1, updated_at_ms = ?2 WHERE exp_id = ?3;",
+                params![u32_to_i64(os_pid), now_ms, exp_id.as_str()],
+            )
+            .map_err(|err| sqlite_err("update experiment pid", err))?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn list_experiment_events(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Vec<ExperimentEventRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, exp_id, seq, from_status, to_status, reason, created_at_ms \
+                 FROM experiment_events \
+                 WHERE exp_id = ?1 \
+                 ORDER BY seq ASC, event_id ASC;",
+            )
+            .map_err(|err| sqlite_err("prepare list_experiment_events", err))?;
+
+        let mut rows = stmt
+            .query(params![exp_id.as_str()])
+            .map_err(|err| sqlite_err("query list_experiment_events", err))?;
+
+        let mut events = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_experiment_events", err))?
+        {
+            events.push(decode_experiment_event(row)?);
+        }
+        Ok(events)
+    }
+
+    fn append_log_chunk(&self, chunk: &NewLogChunk) -> Result<LogChunkRecord, CoreError> {
+        let seq_i64 = u64_to_i64("log_chunks.seq", chunk.seq)?;
+        let raw_bytes_i64 = usize_to_i64("log_chunks.raw_bytes", chunk.raw_bytes)?;
+        let compacted_bytes_i64 =
+            usize_to_i64("log_chunks.compacted_bytes", chunk.compacted_bytes)?;
+        let raw_line_count_i64 = usize_to_i64("log_chunks.raw_line_count", chunk.raw_line_count)?;
+        let compacted_line_count_i64 = usize_to_i64(
+            "log_chunks.compacted_line_count",
+            chunk.compacted_line_count,
+        )?;
+        let fatal_flag = i64::from(chunk.has_fatal_trace);
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO log_chunks ( \
+                 exp_id, stream, seq, raw_bytes, compacted_bytes, \
+                 raw_line_count, compacted_line_count, has_fatal_trace, \
+                 content_text, artifact_ref, created_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+            params![
+                chunk.exp_id.as_str(),
+                chunk.stream.as_str(),
+                seq_i64,
+                raw_bytes_i64,
+                compacted_bytes_i64,
+                raw_line_count_i64,
+                compacted_line_count_i64,
+                fatal_flag,
+                chunk.content_text.as_str(),
+                chunk.artifact_ref.as_ref().map(ArtifactRef::as_str),
+                chunk.created_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("insert log chunk", err))?;
+
+        let chunk_id = conn.last_insert_rowid();
+        Ok(LogChunkRecord {
+            chunk_id,
+            exp_id: chunk.exp_id.clone(),
+            stream: chunk.stream,
+            seq: chunk.seq,
+            raw_bytes: chunk.raw_bytes,
+            compacted_bytes: chunk.compacted_bytes,
+            raw_line_count: chunk.raw_line_count,
+            compacted_line_count: chunk.compacted_line_count,
+            has_fatal_trace: chunk.has_fatal_trace,
+            content_text: chunk.content_text.clone(),
+            artifact_ref: chunk.artifact_ref.clone(),
+            created_at_ms: chunk.created_at_ms,
+        })
+    }
+
+    fn search_logs_fts(
+        &self,
+        exp_id: &ExperimentId,
+        query: &str,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(escaped_query) = escape_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+        let after_seq_i64 = match after_seq {
+            Some(seq) => Some(u64_to_i64("after_seq", seq)?),
+            None => None,
+        };
+        let stream_str = stream.map(LogStream::as_str);
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT \
+                     c.chunk_id, c.exp_id, c.stream, c.seq, c.raw_bytes, c.compacted_bytes, \
+                     c.raw_line_count, c.compacted_line_count, c.has_fatal_trace, \
+                     c.content_text, c.artifact_ref, c.created_at_ms \
+                 FROM log_chunks_fts \
+                 INNER JOIN log_chunks c ON c.chunk_id = log_chunks_fts.rowid \
+                 WHERE log_chunks_fts MATCH ?1 \
+                   AND c.exp_id = ?2 \
+                   AND (?3 IS NULL OR c.stream = ?3) \
+                   AND (?4 IS NULL OR c.seq > ?4) \
+                 ORDER BY c.seq ASC, c.chunk_id ASC \
+                 LIMIT ?5;",
+            )
+            .map_err(|err| sqlite_err("prepare search_logs_fts", err))?;
+
+        let mut rows = stmt
+            .query(params![
+                escaped_query.as_str(),
+                exp_id.as_str(),
+                stream_str,
+                after_seq_i64,
+                u32_to_i64(limit),
+            ])
+            .map_err(|err| sqlite_err("query search_logs_fts", err))?;
+
+        let mut chunks = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate search_logs_fts", err))?
+        {
+            chunks.push(decode_log_chunk(row)?);
+        }
+        Ok(chunks)
+    }
+
+    fn list_log_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+        tail: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let after_seq_i64 = match after_seq {
+            Some(seq) => Some(u64_to_i64("after_seq", seq)?),
+            None => None,
+        };
+        let stream_str = stream.map(LogStream::as_str);
+
+        let order_clause = if tail {
+            "ORDER BY seq DESC, chunk_id DESC"
+        } else {
+            "ORDER BY seq ASC, chunk_id ASC"
+        };
+
+        let sql = format!(
+            "SELECT {LOG_CHUNK_COLUMNS} \
+             FROM log_chunks \
+             WHERE exp_id = ?1 \
+               AND (?2 IS NULL OR stream = ?2) \
+               AND (?3 IS NULL OR seq > ?3) \
+             {order_clause} \
+             LIMIT ?4;"
+        );
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_log_chunks", err))?;
+
+        let mut rows = stmt
+            .query(params![
+                exp_id.as_str(),
+                stream_str,
+                after_seq_i64,
+                u32_to_i64(limit),
+            ])
+            .map_err(|err| sqlite_err("query list_log_chunks", err))?;
+
+        let mut chunks = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_log_chunks", err))?
+        {
+            chunks.push(decode_log_chunk(row)?);
+        }
+        if tail {
+            chunks.reverse();
+        }
+        Ok(chunks)
+    }
+
+    fn log_compression_stats(&self, exp_id: &ExperimentId) -> Result<CompressionStats, CoreError> {
+        let conn = self.lock_conn()?;
+        let (raw_i64, compacted_i64, fatal_i64): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT \
+                     COALESCE(SUM(raw_bytes), 0), \
+                     COALESCE(SUM(compacted_bytes), 0), \
+                     COALESCE(MAX(has_fatal_trace), 0) \
+                 FROM log_chunks \
+                 WHERE exp_id = ?1;",
+                params![exp_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|err| sqlite_err("query log_compression_stats", err))?;
+
+        let raw_bytes = i64_to_u64("log_chunks.raw_bytes_sum", raw_i64)?;
+        let compacted_bytes = i64_to_u64("log_chunks.compacted_bytes_sum", compacted_i64)?;
+        Ok(CompressionStats::from_totals(
+            raw_bytes,
+            compacted_bytes,
+            fatal_i64 != 0,
+        ))
+    }
+
+    fn record_metrics(
+        &self,
+        exp_id: &ExperimentId,
+        source_seq: u64,
+        recorded_at_ms: i64,
+        metrics: &[ExtractedMetric],
+    ) -> Result<(), CoreError> {
+        if metrics.is_empty() {
+            return Ok(());
+        }
+        let source_seq_i64 = u64_to_i64("metrics.source_seq", source_seq)?;
+
+        let mut normalized = Vec::with_capacity(metrics.len());
+        for metric in metrics {
+            normalized.push(normalize_metric_for_storage(metric)?);
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin record_metrics transaction", err))?;
+
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO metrics ( \
+                         exp_id, name, step, epoch, value_f64, special_value, \
+                         unit, is_anomaly, source_seq, recorded_at_ms \
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+                )
+                .map_err(|err| sqlite_err("prepare insert metric", err))?;
+
+            for item in &normalized {
+                stmt.execute(params![
+                    exp_id.as_str(),
+                    item.name,
+                    item.step,
+                    item.epoch,
+                    item.value_f64,
+                    item.special_value.map(MetricSpecialValue::as_str),
+                    item.unit,
+                    i64::from(item.is_anomaly),
+                    source_seq_i64,
+                    recorded_at_ms,
+                ])
+                .map_err(|err| sqlite_err("insert metric", err))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit record_metrics transaction", err))?;
+        Ok(())
+    }
+
+    fn query_metrics(&self, query: &MetricQuery) -> Result<Vec<MetricRecord>, CoreError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(names) = &query.names
+            && names.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut bound_values = Vec::new();
+        bound_values.push(Value::Text(query.exp_id.as_str().to_owned()));
+
+        let sql = match &query.names {
+            None => {
+                bound_values.push(Value::Integer(u32_to_i64(query.limit)));
+                "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
+                        unit, is_anomaly, source_seq, recorded_at_ms \
+                 FROM metrics \
+                 WHERE exp_id = ?1 \
+                 ORDER BY metric_id ASC \
+                 LIMIT ?2;"
+                    .to_owned()
+            }
+            Some(names) => {
+                let mut placeholders = Vec::with_capacity(names.len());
+                for (offset, name) in names.iter().enumerate() {
+                    placeholders.push(format!("?{}", offset + 2));
+                    bound_values.push(Value::Text(name.clone()));
+                }
+                let limit_placeholder = names.len() + 2;
+                bound_values.push(Value::Integer(u32_to_i64(query.limit)));
+                format!(
+                    "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
+                            unit, is_anomaly, source_seq, recorded_at_ms \
+                     FROM metrics \
+                     WHERE exp_id = ?1 AND name IN ({}) \
+                     ORDER BY metric_id ASC \
+                     LIMIT ?{limit_placeholder};",
+                    placeholders.join(", ")
+                )
+            }
+        };
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare query_metrics", err))?;
+
+        let mut rows = stmt
+            .query(params_from_iter(bound_values.iter()))
+            .map_err(|err| sqlite_err("query metrics", err))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate query_metrics", err))?
+        {
+            out.push(decode_metric_record(row)?);
+        }
+        Ok(out)
+    }
+
+    fn record_audit(
+        &self,
+        exp_id: &ExperimentId,
+        summary: &AuditSummary,
+        created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        let summary_json = serde_json::to_string(summary)
+            .map_err(|err| json_err("serialize audit summary", err))?;
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO audit_records ( \
+                 exp_id, schema_version, auditor_id, verdict, findings_total, summary_json, created_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            params![
+                exp_id.as_str(),
+                u32_to_i64(summary.schema_version),
+                summary.auditor_id.as_str(),
+                summary.verdict.as_str(),
+                u32_to_i64(summary.findings_total),
+                summary_json.as_str(),
+                created_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("insert audit record", err))?;
+        Ok(())
+    }
+
+    fn get_latest_audit(&self, exp_id: &ExperimentId) -> Result<Option<AuditSummary>, CoreError> {
+        let conn = self.lock_conn()?;
+        let summary_json: Option<String> = conn
+            .query_row(
+                "SELECT summary_json \
+                 FROM audit_records \
+                 WHERE exp_id = ?1 \
+                 ORDER BY created_at_ms DESC, audit_id DESC \
+                 LIMIT 1;",
+                params![exp_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query latest audit record", err))?;
+
+        match summary_json {
+            None => Ok(None),
+            Some(json) => {
+                let parsed: AuditSummary = serde_json::from_str(&json)
+                    .map_err(|err| json_err("deserialize audit summary", err))?;
+                Ok(Some(parsed))
+            }
+        }
+    }
+
+    fn mark_stale_running_as_orphaned(
+        &self,
+        workspace_id: &WorkspaceId,
+        exp_id: Option<&ExperimentId>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ExperimentId>, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin mark_stale_running_as_orphaned transaction", err))?;
+
+        let stale_ids = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT exp_id \
+                     FROM experiments \
+                     WHERE workspace_id = ?1 \
+                       AND status = 'running' \
+                       AND (?2 IS NULL OR exp_id = ?2) \
+                     ORDER BY created_at_ms ASC, exp_id ASC;",
+                )
+                .map_err(|err| sqlite_err("prepare stale running query", err))?;
+
+            let mut rows = stmt
+                .query(params![
+                    workspace_id.as_str(),
+                    exp_id.map(ExperimentId::as_str),
+                ])
+                .map_err(|err| sqlite_err("query stale running experiments", err))?;
+
+            let mut ids = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| sqlite_err("iterate stale running experiments", err))?
+            {
+                let raw_id: String = row
+                    .get(0)
+                    .map_err(|err| sqlite_err("read stale exp_id", err))?;
+                let parsed = ExperimentId::new(raw_id)
+                    .map_err(|err| corrupted_row("experiments.exp_id", err.to_string()))?;
+                ids.push(parsed);
+            }
+            ids
+        };
+
+        let mut recovered = Vec::with_capacity(stale_ids.len());
+        for stale_id in stale_ids {
+            let updated = tx
+                .execute(
+                    "UPDATE experiments \
+                     SET status = 'orphaned', \
+                         finished_at_ms = ?1, \
+                         recovery_count = recovery_count + 1, \
+                         updated_at_ms = ?1 \
+                     WHERE exp_id = ?2 AND status = 'running';",
+                    params![now_ms, stale_id.as_str()],
+                )
+                .map_err(|err| sqlite_err("mark running experiment orphaned", err))?;
+
+            if updated == 1 {
+                tx.execute(
+                    "INSERT INTO experiment_events (exp_id, seq, from_status, to_status, reason, created_at_ms) \
+                     VALUES ( \
+                         ?1, \
+                         (SELECT COALESCE(MAX(seq), 0) + 1 FROM experiment_events WHERE exp_id = ?1), \
+                         'running', 'orphaned', ?2, ?3 \
+                     );",
+                    params![stale_id.as_str(), reason, now_ms],
+                )
+                .map_err(|err| sqlite_err("insert orphan recovery event", err))?;
+                recovered.push(stale_id);
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit mark_stale_running_as_orphaned transaction", err))?;
+        Ok(recovered)
+    }
+
+    fn workspace_counts(&self, workspace_id: &WorkspaceId) -> Result<StatusCounts, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, COUNT(*) \
+                 FROM experiments \
+                 WHERE workspace_id = ?1 \
+                 GROUP BY status;",
+            )
+            .map_err(|err| sqlite_err("prepare workspace_counts", err))?;
+
+        let mut rows = stmt
+            .query(params![workspace_id.as_str()])
+            .map_err(|err| sqlite_err("query workspace_counts", err))?;
+
+        let mut counts = StatusCounts::default();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate workspace_counts", err))?
+        {
+            let status_str: String = row
+                .get(0)
+                .map_err(|err| sqlite_err("read status count key", err))?;
+            let count_i64: i64 = row
+                .get(1)
+                .map_err(|err| sqlite_err("read status count value", err))?;
+            let count = i64_to_u64("status_count", count_i64)?;
+            let status = ExperimentStatus::from_str(&status_str)
+                .map_err(|err| corrupted_row("experiments.status", err.to_string()))?;
+            match status {
+                ExperimentStatus::Queued => counts.queued = count,
+                ExperimentStatus::Running => counts.running = count,
+                ExperimentStatus::Succeeded => counts.succeeded = count,
+                ExperimentStatus::Failed => counts.failed = count,
+                ExperimentStatus::Cancelled => counts.cancelled = count,
+                ExperimentStatus::Orphaned => counts.orphaned = count,
+                ExperimentStatus::TimedOut => counts.timed_out = count,
+            }
+        }
+        Ok(counts)
+    }
+}
+
+struct NormalizedMetric<'a> {
+    name: &'a str,
+    step: Option<i64>,
+    epoch: Option<i64>,
+    value_f64: Option<f64>,
+    special_value: Option<MetricSpecialValue>,
+    unit: Option<&'a str>,
+    is_anomaly: bool,
+}
+
+fn normalize_metric_for_storage(
+    metric: &ExtractedMetric,
+) -> Result<NormalizedMetric<'_>, CoreError> {
+    if metric.name.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "metric name must not be empty".to_owned(),
+        ));
+    }
+    let (value_f64, special_value, is_anomaly) = match (metric.value_f64, metric.special_value) {
+        (Some(val), None) => {
+            if val.is_nan() {
+                (None, Some(MetricSpecialValue::Nan), true)
+            } else if val.is_infinite() {
+                let special = if val.is_sign_positive() {
+                    MetricSpecialValue::PosInf
+                } else {
+                    MetricSpecialValue::NegInf
+                };
+                (None, Some(special), true)
+            } else {
+                (Some(val), None, metric.is_anomaly)
+            }
+        }
+        (None, Some(special)) => (None, Some(special), metric.is_anomaly),
+        (Some(_), Some(_)) => {
+            return Err(CoreError::InvalidInput(format!(
+                "metric '{}' cannot set both value_f64 and special_value",
+                metric.name
+            )));
+        }
+        (None, None) => {
+            return Err(CoreError::InvalidInput(format!(
+                "metric '{}' must set either value_f64 or special_value",
+                metric.name
+            )));
+        }
+    };
+
+    Ok(NormalizedMetric {
+        name: metric.name.as_str(),
+        step: metric.step,
+        epoch: metric.epoch,
+        value_f64,
+        special_value,
+        unit: metric.unit.as_deref(),
+        is_anomaly,
+    })
+}
+
+fn query_experiment_by_id(
+    conn: &Connection,
+    exp_id: &ExperimentId,
+) -> Result<Option<ExperimentRecord>, CoreError> {
+    let sql = format!("SELECT {EXPERIMENT_COLUMNS} FROM experiments WHERE exp_id = ?1;");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare get_experiment", err))?;
+    let mut rows = stmt
+        .query(params![exp_id.as_str()])
+        .map_err(|err| sqlite_err("query get_experiment", err))?;
+    match rows
+        .next()
+        .map_err(|err| sqlite_err("fetch get_experiment", err))?
+    {
+        Some(row) => Ok(Some(decode_experiment_record(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn query_by_idempotency_key(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    key: &str,
+) -> Result<Option<ExperimentRecord>, CoreError> {
+    let sql = format!(
+        "SELECT {EXPERIMENT_COLUMNS} \
+         FROM experiments \
+         WHERE workspace_id = ?1 AND idempotency_key = ?2;"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare find_by_idempotency_key", err))?;
+    let mut rows = stmt
+        .query(params![workspace_id.as_str(), key])
+        .map_err(|err| sqlite_err("query find_by_idempotency_key", err))?;
+    match rows
+        .next()
+        .map_err(|err| sqlite_err("fetch find_by_idempotency_key", err))?
+    {
+        Some(row) => Ok(Some(decode_experiment_record(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn decode_experiment_record(row: &Row<'_>) -> Result<ExperimentRecord, CoreError> {
+    let exp_id_raw: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode experiments.exp_id", err))?;
+    let workspace_id_raw: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode experiments.workspace_id", err))?;
+    let name: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode experiments.name", err))?;
+    let idempotency_key: Option<String> = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode experiments.idempotency_key", err))?;
+    let command_json: String = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode experiments.command_json", err))?;
+    let cwd_rel: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode experiments.cwd_rel", err))?;
+    let env_json: String = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode experiments.env_json", err))?;
+    let target_spec_json: String = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode experiments.target_spec_json", err))?;
+    let timeout_secs_i64: i64 = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode experiments.timeout_secs", err))?;
+    let status_raw: String = row
+        .get(9)
+        .map_err(|err| sqlite_err("decode experiments.status", err))?;
+    let exit_code_raw: Option<i64> = row
+        .get(10)
+        .map_err(|err| sqlite_err("decode experiments.exit_code", err))?;
+    let os_pid_raw: Option<i64> = row
+        .get(11)
+        .map_err(|err| sqlite_err("decode experiments.os_pid", err))?;
+    let attempt_number_raw: i64 = row
+        .get(12)
+        .map_err(|err| sqlite_err("decode experiments.attempt_number", err))?;
+    let parent_exp_id_raw: Option<String> = row
+        .get(13)
+        .map_err(|err| sqlite_err("decode experiments.parent_exp_id", err))?;
+    let recovery_count_raw: i64 = row
+        .get(14)
+        .map_err(|err| sqlite_err("decode experiments.recovery_count", err))?;
+    let created_at_ms: i64 = row
+        .get(15)
+        .map_err(|err| sqlite_err("decode experiments.created_at_ms", err))?;
+    let started_at_ms: Option<i64> = row
+        .get(16)
+        .map_err(|err| sqlite_err("decode experiments.started_at_ms", err))?;
+    let finished_at_ms: Option<i64> = row
+        .get(17)
+        .map_err(|err| sqlite_err("decode experiments.finished_at_ms", err))?;
+    let updated_at_ms: i64 = row
+        .get(18)
+        .map_err(|err| sqlite_err("decode experiments.updated_at_ms", err))?;
+
+    let exp_id = ExperimentId::new(exp_id_raw)
+        .map_err(|err| corrupted_row("experiments.exp_id", err.to_string()))?;
+    let workspace_id = WorkspaceId::new(workspace_id_raw)
+        .map_err(|err| corrupted_row("experiments.workspace_id", err.to_string()))?;
+    let command: Vec<String> = serde_json::from_str(&command_json)
+        .map_err(|err| json_err("deserialize experiments.command_json", err))?;
+    let env: BTreeMap<String, String> = serde_json::from_str(&env_json)
+        .map_err(|err| json_err("deserialize experiments.env_json", err))?;
+    let target: ExecTargetSpec = serde_json::from_str(&target_spec_json)
+        .map_err(|err| json_err("deserialize experiments.target_spec_json", err))?;
+    let timeout_secs = i64_to_u64("experiments.timeout_secs", timeout_secs_i64)?;
+    let status = ExperimentStatus::from_str(&status_raw)
+        .map_err(|err| corrupted_row("experiments.status", err.to_string()))?;
+    let exit_code = match exit_code_raw {
+        Some(v) => Some(i64_to_i32("experiments.exit_code", v)?),
+        None => None,
+    };
+    let os_pid = match os_pid_raw {
+        Some(v) => Some(i64_to_u32("experiments.os_pid", v)?),
+        None => None,
+    };
+    let attempt_number = i64_to_u32("experiments.attempt_number", attempt_number_raw)?;
+    let parent_exp_id = match parent_exp_id_raw {
+        Some(raw) => Some(
+            ExperimentId::new(raw)
+                .map_err(|err| corrupted_row("experiments.parent_exp_id", err.to_string()))?,
+        ),
+        None => None,
+    };
+    let recovery_count = i64_to_u32("experiments.recovery_count", recovery_count_raw)?;
+
+    Ok(ExperimentRecord {
+        exp_id,
+        workspace_id,
+        name,
+        idempotency_key,
+        command,
+        cwd_rel,
+        env,
+        target,
+        timeout_secs,
+        status,
+        exit_code,
+        os_pid,
+        attempt_number,
+        parent_exp_id,
+        recovery_count,
+        created_at_ms,
+        started_at_ms,
+        finished_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn decode_experiment_brief(row: &Row<'_>) -> Result<ExperimentBrief, CoreError> {
+    let exp_id_raw: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode brief.exp_id", err))?;
+    let name: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode brief.name", err))?;
+    let status_raw: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode brief.status", err))?;
+    let exit_code_raw: Option<i64> = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode brief.exit_code", err))?;
+    let updated_at_ms: i64 = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode brief.updated_at_ms", err))?;
+
+    let exp_id = ExperimentId::new(exp_id_raw)
+        .map_err(|err| corrupted_row("experiments.exp_id", err.to_string()))?;
+    let status = ExperimentStatus::from_str(&status_raw)
+        .map_err(|err| corrupted_row("experiments.status", err.to_string()))?;
+    let exit_code = match exit_code_raw {
+        Some(v) => Some(i64_to_i32("experiments.exit_code", v)?),
+        None => None,
+    };
+
+    Ok(ExperimentBrief {
+        exp_id,
+        name,
+        status,
+        exit_code,
+        updated_at_ms,
+    })
+}
+
+fn decode_experiment_event(row: &Row<'_>) -> Result<ExperimentEventRecord, CoreError> {
+    let event_id: i64 = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode experiment_events.event_id", err))?;
+    let exp_id_raw: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode experiment_events.exp_id", err))?;
+    let seq_raw: i64 = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode experiment_events.seq", err))?;
+    let from_status_raw: Option<String> = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode experiment_events.from_status", err))?;
+    let to_status_raw: String = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode experiment_events.to_status", err))?;
+    let reason: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode experiment_events.reason", err))?;
+    let created_at_ms: i64 = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode experiment_events.created_at_ms", err))?;
+
+    let exp_id = ExperimentId::new(exp_id_raw)
+        .map_err(|err| corrupted_row("experiment_events.exp_id", err.to_string()))?;
+    let seq = i64_to_u64("experiment_events.seq", seq_raw)?;
+    let from_status = match from_status_raw {
+        Some(raw) => Some(
+            ExperimentStatus::from_str(&raw)
+                .map_err(|err| corrupted_row("experiment_events.from_status", err.to_string()))?,
+        ),
+        None => None,
+    };
+    let to_status = ExperimentStatus::from_str(&to_status_raw)
+        .map_err(|err| corrupted_row("experiment_events.to_status", err.to_string()))?;
+
+    Ok(ExperimentEventRecord {
+        event_id,
+        exp_id,
+        seq,
+        from_status,
+        to_status,
+        reason,
+        created_at_ms,
+    })
+}
+
+fn decode_log_chunk(row: &Row<'_>) -> Result<LogChunkRecord, CoreError> {
+    let chunk_id: i64 = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode log_chunks.chunk_id", err))?;
+    let exp_id_raw: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode log_chunks.exp_id", err))?;
+    let stream_raw: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode log_chunks.stream", err))?;
+    let seq_raw: i64 = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode log_chunks.seq", err))?;
+    let raw_bytes_raw: i64 = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode log_chunks.raw_bytes", err))?;
+    let compacted_bytes_raw: i64 = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode log_chunks.compacted_bytes", err))?;
+    let raw_line_count_raw: i64 = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode log_chunks.raw_line_count", err))?;
+    let compacted_line_count_raw: i64 = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode log_chunks.compacted_line_count", err))?;
+    let has_fatal_trace_raw: i64 = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode log_chunks.has_fatal_trace", err))?;
+    let content_text: String = row
+        .get(9)
+        .map_err(|err| sqlite_err("decode log_chunks.content_text", err))?;
+    let artifact_ref_raw: Option<String> = row
+        .get(10)
+        .map_err(|err| sqlite_err("decode log_chunks.artifact_ref", err))?;
+    let created_at_ms: i64 = row
+        .get(11)
+        .map_err(|err| sqlite_err("decode log_chunks.created_at_ms", err))?;
+
+    let exp_id = ExperimentId::new(exp_id_raw)
+        .map_err(|err| corrupted_row("log_chunks.exp_id", err.to_string()))?;
+    let stream = LogStream::from_str(&stream_raw)
+        .map_err(|err| corrupted_row("log_chunks.stream", err.to_string()))?;
+    let seq = i64_to_u64("log_chunks.seq", seq_raw)?;
+    let raw_bytes = i64_to_usize("log_chunks.raw_bytes", raw_bytes_raw)?;
+    let compacted_bytes = i64_to_usize("log_chunks.compacted_bytes", compacted_bytes_raw)?;
+    let raw_line_count = i64_to_usize("log_chunks.raw_line_count", raw_line_count_raw)?;
+    let compacted_line_count =
+        i64_to_usize("log_chunks.compacted_line_count", compacted_line_count_raw)?;
+    let artifact_ref = match artifact_ref_raw {
+        Some(raw) => Some(
+            ArtifactRef::new(raw)
+                .map_err(|err| corrupted_row("log_chunks.artifact_ref", err.to_string()))?,
+        ),
+        None => None,
+    };
+
+    Ok(LogChunkRecord {
+        chunk_id,
+        exp_id,
+        stream,
+        seq,
+        raw_bytes,
+        compacted_bytes,
+        raw_line_count,
+        compacted_line_count,
+        has_fatal_trace: has_fatal_trace_raw != 0,
+        content_text,
+        artifact_ref,
+        created_at_ms,
+    })
+}
+
+fn decode_metric_record(row: &Row<'_>) -> Result<MetricRecord, CoreError> {
+    let metric_id: i64 = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode metrics.metric_id", err))?;
+    let exp_id_raw: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode metrics.exp_id", err))?;
+    let name: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode metrics.name", err))?;
+    let step: Option<i64> = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode metrics.step", err))?;
+    let epoch: Option<i64> = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode metrics.epoch", err))?;
+    let value_f64: Option<f64> = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode metrics.value_f64", err))?;
+    let special_value_raw: Option<String> = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode metrics.special_value", err))?;
+    let unit: Option<String> = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode metrics.unit", err))?;
+    let is_anomaly_raw: i64 = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode metrics.is_anomaly", err))?;
+    let source_seq_raw: i64 = row
+        .get(9)
+        .map_err(|err| sqlite_err("decode metrics.source_seq", err))?;
+    let recorded_at_ms: i64 = row
+        .get(10)
+        .map_err(|err| sqlite_err("decode metrics.recorded_at_ms", err))?;
+
+    let exp_id = ExperimentId::new(exp_id_raw)
+        .map_err(|err| corrupted_row("metrics.exp_id", err.to_string()))?;
+    let special_value = match special_value_raw {
+        Some(raw) => Some(
+            MetricSpecialValue::from_str(&raw)
+                .map_err(|err| corrupted_row("metrics.special_value", err.to_string()))?,
+        ),
+        None => None,
+    };
+    let source_seq = i64_to_u64("metrics.source_seq", source_seq_raw)?;
+
+    Ok(MetricRecord {
+        metric_id,
+        exp_id,
+        name,
+        step,
+        epoch,
+        value_f64,
+        special_value,
+        unit,
+        is_anomaly: is_anomaly_raw != 0,
+        source_seq,
+        recorded_at_ms,
+    })
+}
