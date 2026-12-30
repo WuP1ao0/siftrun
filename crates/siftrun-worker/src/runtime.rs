@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,9 +21,10 @@ use siftrun_core::{
 use tokio::sync::Notify;
 
 use crate::config::WorkerConfig;
+use crate::framing::StreamCoalescer;
 use crate::summary::{
     SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_METRIC_SCAN_LIMIT, SummaryAssemblyInput,
-    assemble_summary, merge_summary_chunks,
+    assemble_summary, chunks_to_matching_line_views, merge_summary_chunks,
 };
 
 const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
@@ -36,6 +37,7 @@ const AUDIT_TIMEOUT_REASON: &str = "audit_timeout";
 const CANCEL_WAIT_TIMEOUT_MS: u64 = 1_500;
 const MAX_LINE_VIEW_BYTES: usize = 1_024;
 const MAX_ID_ALLOCATION_ATTEMPTS: u64 = 10_000;
+const RAW_ARTIFACT_BUF_BYTES: usize = 65_536;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -68,6 +70,12 @@ impl Drop for ActiveTaskCleanup {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StreamFramingConfig {
+    flush_bytes: usize,
+    flush_interval_ms: u64,
+}
+
 struct StreamingLogSink {
     exp_id: ExperimentId,
     store: Arc<dyn ExperimentStore>,
@@ -75,7 +83,9 @@ struct StreamingLogSink {
     clock: Arc<dyn Clock>,
     artifact_ref: Option<ArtifactRef>,
     raw_log_path: Option<PathBuf>,
-    raw_file: Mutex<Option<std::fs::File>>,
+    raw_file: Mutex<Option<BufWriter<std::fs::File>>>,
+    stdout_coalescer: Mutex<StreamCoalescer>,
+    stderr_coalescer: Mutex<StreamCoalescer>,
     seq: AtomicU64,
 }
 
@@ -87,6 +97,7 @@ impl StreamingLogSink {
         clock: Arc<dyn Clock>,
         artifact_ref: Option<ArtifactRef>,
         raw_log_path: Option<PathBuf>,
+        framing: StreamFramingConfig,
     ) -> Self {
         Self {
             exp_id,
@@ -96,6 +107,14 @@ impl StreamingLogSink {
             artifact_ref,
             raw_log_path,
             raw_file: Mutex::new(None),
+            stdout_coalescer: Mutex::new(StreamCoalescer::new(
+                framing.flush_bytes,
+                framing.flush_interval_ms,
+            )),
+            stderr_coalescer: Mutex::new(StreamCoalescer::new(
+                framing.flush_bytes,
+                framing.flush_interval_ms,
+            )),
             seq: AtomicU64::new(1),
         }
     }
@@ -112,26 +131,21 @@ impl StreamingLogSink {
                 return;
             }
             match OpenOptions::new().create(true).append(true).open(path) {
-                Ok(file) => *guard = Some(file),
+                Ok(file) => *guard = Some(BufWriter::with_capacity(RAW_ARTIFACT_BUF_BYTES, file)),
                 Err(_) => return,
             }
         }
-        if let Some(file) = guard.as_mut() {
-            let _ = file.write_all(bytes);
-            let _ = file.flush();
+        if let Some(writer) = guard.as_mut() {
+            let _ = writer.write_all(bytes);
         }
     }
-}
 
-impl LogStreamSink for StreamingLogSink {
-    fn on_chunk(&self, stream: LogStream, bytes: &[u8]) {
+    fn emit_frame(&self, stream: LogStream, bytes: &[u8], now_ms: i64) {
         if bytes.is_empty() {
             return;
         }
-        self.append_raw_artifact(bytes);
         let processed = self.log_processor.process_chunk(stream, bytes);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let now_ms = self.clock.now_epoch_ms();
         let new_chunk = NewLogChunk {
             exp_id: self.exp_id.clone(),
             stream: processed.stream,
@@ -150,6 +164,42 @@ impl LogStreamSink for StreamingLogSink {
             let _ =
                 self.store
                     .record_metrics(&self.exp_id, seq, now_ms, &processed.extracted_metrics);
+        }
+    }
+
+    fn coalescer_for(&self, stream: LogStream) -> &Mutex<StreamCoalescer> {
+        match stream {
+            LogStream::Stdout => &self.stdout_coalescer,
+            LogStream::Stderr => &self.stderr_coalescer,
+        }
+    }
+
+    fn finish(&self) {
+        let now_ms = self.clock.now_epoch_ms();
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            let mut guard = lock_unpoisoned(self.coalescer_for(stream));
+            if let Some(frame) = guard.finish() {
+                self.emit_frame(stream, &frame, now_ms);
+            }
+        }
+        let mut raw_guard = lock_unpoisoned(&self.raw_file);
+        if let Some(writer) = raw_guard.as_mut() {
+            let _ = writer.flush();
+        }
+    }
+}
+
+impl LogStreamSink for StreamingLogSink {
+    fn on_chunk(&self, stream: LogStream, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.append_raw_artifact(bytes);
+        let now_ms = self.clock.now_epoch_ms();
+        let mut guard = lock_unpoisoned(self.coalescer_for(stream));
+        let frames = guard.push(bytes, now_ms);
+        for frame in frames {
+            self.emit_frame(stream, &frame, now_ms);
         }
     }
 
@@ -893,7 +943,14 @@ impl WorkerRuntime {
                     .and_then(|list| list.into_iter().find_map(|chunk| chunk.artifact_ref))
             });
 
-        let log_lines = chunks_to_line_views(&chunks, usize::try_from(limit).unwrap_or(usize::MAX));
+        let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+        let log_lines = match input.mode {
+            LogQueryMode::Search => {
+                let query = input.query.as_deref().unwrap_or("");
+                chunks_to_matching_line_views(&chunks, query, max_items, MAX_LINE_VIEW_BYTES)
+            }
+            _ => chunks_to_line_views(&chunks, max_items),
+        };
         let metrics: Vec<MetricPointView> = metric_records
             .into_iter()
             .map(|record| MetricPointView {
@@ -990,14 +1047,20 @@ impl WorkerRuntime {
 
             let (artifact_ref, raw_log_path) =
                 build_raw_log_artifact_paths(&config, &record.exp_id);
-            let sink: Arc<dyn LogStreamSink> = Arc::new(StreamingLogSink::new(
+            let streaming_sink = Arc::new(StreamingLogSink::new(
                 record.exp_id.clone(),
                 Arc::clone(&store),
                 log_processor,
                 Arc::clone(&clock),
                 artifact_ref,
                 raw_log_path,
+                StreamFramingConfig {
+                    flush_bytes: config.stream_flush_bytes,
+                    flush_interval_ms: config.stream_flush_interval_ms,
+                },
             ));
+            let sink: Arc<dyn LogStreamSink> =
+                Arc::clone(&streaming_sink) as Arc<dyn LogStreamSink>;
 
             let exec_request = ExecRequest {
                 exp_id: record.exp_id.clone(),
@@ -1012,6 +1075,8 @@ impl WorkerRuntime {
             let outcome = executor
                 .execute(&exec_request, cancel_token.clone(), sink)
                 .await;
+
+            streaming_sink.finish();
 
             let (to_status, reason, exit_code, os_pid) = match outcome {
                 Ok(exec_outcome) => match exec_outcome.termination {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,6 +16,8 @@ use siftrun_core::{
     WorkspaceId, WorkspaceRecord,
 };
 use tokio::sync::Notify;
+
+use crate::summary::{line_matches_search_term, parse_search_terms};
 
 fn lock_guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -499,14 +502,22 @@ impl ExperimentStore for InMemoryStore {
         limit: u32,
     ) -> Result<Vec<LogChunkRecord>, CoreError> {
         let guard = lock_guard(&self.state);
-        let needle = query.to_ascii_lowercase();
+        let terms = parse_search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
         let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
         let chunks = guard.chunks.get(exp_id).cloned().unwrap_or_default();
         let matches = chunks
             .into_iter()
             .filter(|chunk| stream.is_none_or(|s| chunk.stream == s))
             .filter(|chunk| after_seq.is_none_or(|seq| chunk.seq > seq))
-            .filter(|chunk| chunk.content_text.to_ascii_lowercase().contains(&needle))
+            .filter(|chunk| {
+                let lower = chunk.content_text.to_ascii_lowercase();
+                terms
+                    .iter()
+                    .all(|term| line_matches_search_term(&lower, term))
+            })
             .take(max_items)
             .collect();
         Ok(matches)
@@ -706,6 +717,12 @@ pub(crate) enum FakeExecBehavior {
         exit_code: Option<i32>,
         os_pid: Option<u32>,
     },
+    CompleteWithClockSteps {
+        steps: Vec<(LogStream, Vec<u8>, i64)>,
+        clock: Arc<FakeClock>,
+        exit_code: Option<i32>,
+        os_pid: Option<u32>,
+    },
     WaitForCancel {
         started: Arc<Notify>,
         os_pid: u32,
@@ -731,6 +748,24 @@ impl FakeExecutor {
             target_kind: ExecTargetKind::Local,
             behavior: FakeExecBehavior::Complete {
                 chunks,
+                exit_code,
+                os_pid,
+            },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn completing_with_clock_steps(
+        steps: Vec<(LogStream, Vec<u8>, i64)>,
+        clock: Arc<FakeClock>,
+        exit_code: Option<i32>,
+        os_pid: Option<u32>,
+    ) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::CompleteWithClockSteps {
+                steps,
+                clock,
                 exit_code,
                 os_pid,
             },
@@ -783,6 +818,28 @@ impl CommandExecutor for FakeExecutor {
                         sink.on_pid(pid);
                     }
                     for (stream, bytes) in chunks {
+                        sink.on_chunk(stream, &bytes);
+                    }
+                    Ok(ExecOutcome {
+                        exit_code,
+                        os_pid,
+                        termination: ExecTermination::Completed,
+                        duration_ms: 10,
+                    })
+                }
+                FakeExecBehavior::CompleteWithClockSteps {
+                    steps,
+                    clock,
+                    exit_code,
+                    os_pid,
+                } => {
+                    if let Some(pid) = os_pid {
+                        sink.on_pid(pid);
+                    }
+                    for (stream, bytes, advance_ms) in steps {
+                        if advance_ms > 0 {
+                            clock.advance(advance_ms);
+                        }
                         sink.on_chunk(stream, &bytes);
                     }
                     Ok(ExecOutcome {
@@ -880,5 +937,298 @@ impl LogProcessor for FakeLogProcessor {
             has_fatal_trace,
             extracted_metrics: metrics,
         }
+    }
+}
+
+pub(crate) struct JsonCompactingLogProcessor;
+
+impl JsonCompactingLogProcessor {
+    fn line_signature(line: &str) -> String {
+        let mut sig = String::with_capacity(line.len());
+        let mut prev_digit = false;
+        for ch in line.chars() {
+            if ch.is_ascii_digit() {
+                if !prev_digit {
+                    sig.push('#');
+                    prev_digit = true;
+                }
+            } else {
+                prev_digit = false;
+                sig.push(ch);
+            }
+        }
+        sig
+    }
+}
+
+impl LogProcessor for JsonCompactingLogProcessor {
+    fn process_chunk(&self, stream: LogStream, raw: &[u8]) -> ProcessedLogChunk {
+        let text = String::from_utf8_lossy(raw);
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let raw_line_count = raw_lines.len();
+        let mut metrics = Vec::new();
+        let mut has_fatal_trace = false;
+
+        for line in &raw_lines {
+            let trimmed = line.trim();
+            if trimmed.contains("Traceback") || trimmed.contains("OutOfMemoryError") {
+                has_fatal_trace = true;
+            }
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                let step = map.get("step").and_then(serde_json::Value::as_i64);
+                let epoch = map.get("epoch").and_then(serde_json::Value::as_i64);
+                for (key, val) in &map {
+                    if key == "step" || key == "epoch" {
+                        continue;
+                    }
+                    if let Some(num) = val.as_f64() {
+                        metrics.push(ExtractedMetric::from_f64(
+                            key.as_str(),
+                            step,
+                            epoch,
+                            num,
+                            None,
+                            false,
+                        ));
+                    }
+                }
+                continue;
+            }
+            let mut current_step = None;
+            for token in trimmed.split_whitespace() {
+                if let Some((key, val)) = token.split_once('=') {
+                    if key == "step" {
+                        current_step = val.parse::<i64>().ok();
+                    } else if matches!(key, "loss" | "acc" | "eval_f1")
+                        && let Ok(num) = val.parse::<f64>()
+                    {
+                        metrics.push(ExtractedMetric::from_f64(
+                            key,
+                            current_step,
+                            Some(1),
+                            num,
+                            None,
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut idx = 0;
+        while idx < raw_lines.len() {
+            let sig = Self::line_signature(raw_lines[idx]);
+            let mut run_end = idx + 1;
+            while run_end < raw_lines.len() && Self::line_signature(raw_lines[run_end]) == sig {
+                run_end += 1;
+            }
+            let run_len = run_end - idx;
+            if run_len >= 4 {
+                out_lines.push(raw_lines[idx].to_owned());
+                out_lines.push(format!("[repeated {}x]", run_len - 2));
+                out_lines.push(raw_lines[run_end - 1].to_owned());
+            } else {
+                for line in &raw_lines[idx..run_end] {
+                    out_lines.push((*line).to_owned());
+                }
+            }
+            idx = run_end;
+        }
+
+        let compacted_text = out_lines.join("\n");
+        let compacted_bytes = compacted_text.len();
+        let compacted_line_count = out_lines.len();
+        ProcessedLogChunk {
+            stream,
+            compacted_text,
+            raw_bytes: raw.len(),
+            compacted_bytes,
+            raw_line_count,
+            compacted_line_count,
+            has_fatal_trace,
+            extracted_metrics: metrics,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TerminalTransitionSnapshot {
+    pub(crate) to_status: ExperimentStatus,
+    pub(crate) chunks: Vec<LogChunkRecord>,
+    pub(crate) metrics: Vec<MetricRecord>,
+    pub(crate) raw_artifact_bytes: Option<Vec<u8>>,
+}
+
+pub(crate) struct ObservingTerminalStore {
+    inner: Arc<InMemoryStore>,
+    workspace_root: PathBuf,
+    snapshots: Mutex<Vec<TerminalTransitionSnapshot>>,
+}
+
+impl ObservingTerminalStore {
+    pub(crate) fn new(inner: Arc<InMemoryStore>, workspace_root: PathBuf) -> Self {
+        Self {
+            inner,
+            workspace_root,
+            snapshots: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn snapshots(&self) -> Vec<TerminalTransitionSnapshot> {
+        lock_guard(&self.snapshots).clone()
+    }
+}
+
+impl ExperimentStore for ObservingTerminalStore {
+    fn ensure_workspace(&self, record: &WorkspaceRecord) -> Result<(), CoreError> {
+        self.inner.ensure_workspace(record)
+    }
+
+    fn create_experiment(&self, exp: &NewExperiment) -> Result<ExperimentRecord, CoreError> {
+        self.inner.create_experiment(exp)
+    }
+
+    fn find_by_idempotency_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: &str,
+    ) -> Result<Option<ExperimentRecord>, CoreError> {
+        self.inner.find_by_idempotency_key(workspace_id, key)
+    }
+
+    fn get_experiment(&self, exp_id: &ExperimentId) -> Result<Option<ExperimentRecord>, CoreError> {
+        self.inner.get_experiment(exp_id)
+    }
+
+    fn list_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentBrief>, CoreError> {
+        self.inner.list_experiments(workspace_id, limit)
+    }
+
+    fn transition_status(
+        &self,
+        transition: &StatusTransition,
+    ) -> Result<ExperimentRecord, CoreError> {
+        if transition.to_status.is_terminal() {
+            let chunks =
+                self.inner
+                    .list_log_chunks(&transition.exp_id, None, None, 1_000, false)?;
+            let metrics = self.inner.query_metrics(&MetricQuery {
+                exp_id: transition.exp_id.clone(),
+                names: None,
+                limit: 1_000,
+            })?;
+            let artifact_path = self
+                .workspace_root
+                .join(".siftrun/artifacts")
+                .join(format!("{}.raw.log", transition.exp_id.as_str()));
+            let raw_artifact_bytes = std::fs::read(&artifact_path).ok();
+            lock_guard(&self.snapshots).push(TerminalTransitionSnapshot {
+                to_status: transition.to_status,
+                chunks,
+                metrics,
+                raw_artifact_bytes,
+            });
+        }
+        self.inner.transition_status(transition)
+    }
+
+    fn set_experiment_pid(
+        &self,
+        exp_id: &ExperimentId,
+        os_pid: u32,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.inner.set_experiment_pid(exp_id, os_pid, now_ms)
+    }
+
+    fn list_experiment_events(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Vec<ExperimentEventRecord>, CoreError> {
+        self.inner.list_experiment_events(exp_id)
+    }
+
+    fn append_log_chunk(&self, chunk: &NewLogChunk) -> Result<LogChunkRecord, CoreError> {
+        self.inner.append_log_chunk(chunk)
+    }
+
+    fn search_logs_fts(
+        &self,
+        exp_id: &ExperimentId,
+        query: &str,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        self.inner
+            .search_logs_fts(exp_id, query, stream, after_seq, limit)
+    }
+
+    fn list_log_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+        tail: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        self.inner
+            .list_log_chunks(exp_id, stream, after_seq, limit, tail)
+    }
+
+    fn log_compression_stats(&self, exp_id: &ExperimentId) -> Result<CompressionStats, CoreError> {
+        self.inner.log_compression_stats(exp_id)
+    }
+
+    fn record_metrics(
+        &self,
+        exp_id: &ExperimentId,
+        source_seq: u64,
+        recorded_at_ms: i64,
+        metrics: &[ExtractedMetric],
+    ) -> Result<(), CoreError> {
+        self.inner
+            .record_metrics(exp_id, source_seq, recorded_at_ms, metrics)
+    }
+
+    fn query_metrics(&self, query: &MetricQuery) -> Result<Vec<MetricRecord>, CoreError> {
+        self.inner.query_metrics(query)
+    }
+
+    fn record_audit(
+        &self,
+        exp_id: &ExperimentId,
+        summary: &AuditSummary,
+        created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.inner.record_audit(exp_id, summary, created_at_ms)
+    }
+
+    fn get_latest_audit(&self, exp_id: &ExperimentId) -> Result<Option<AuditSummary>, CoreError> {
+        self.inner.get_latest_audit(exp_id)
+    }
+
+    fn mark_stale_running_as_orphaned(
+        &self,
+        workspace_id: &WorkspaceId,
+        exp_id: Option<&ExperimentId>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ExperimentId>, CoreError> {
+        self.inner
+            .mark_stale_running_as_orphaned(workspace_id, exp_id, reason, now_ms)
+    }
+
+    fn workspace_counts(&self, workspace_id: &WorkspaceId) -> Result<StatusCounts, CoreError> {
+        self.inner.workspace_counts(workspace_id)
     }
 }

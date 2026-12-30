@@ -17,10 +17,12 @@ use tokio::sync::Notify;
 
 use crate::auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAuditor};
 use crate::config::WorkerConfig;
+use crate::framing::StreamCoalescer;
 use crate::runtime::{WorkerRuntime, executors_from_iter};
 use crate::test_doubles::{
-    FakeClock, FakeExecutor, FakeLogProcessor, InMemoryStore, PassingAuditorStub,
-    SlowTimeoutAuditorStub, UnavailableAuditorStub, WarningAuditorStub,
+    FakeClock, FakeExecutor, FakeLogProcessor, InMemoryStore, JsonCompactingLogProcessor,
+    ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub, UnavailableAuditorStub,
+    WarningAuditorStub,
 };
 
 struct TempWorkspace {
@@ -864,15 +866,15 @@ fn query_log_and_metrics_cursor_and_validation_work() -> Result<(), Box<dyn Erro
         let store = Arc::new(InMemoryStore::new());
         let executor = Arc::new(FakeExecutor::completing(
             vec![
-                (LogStream::Stdout, b"chunk one line\n".to_vec()),
-                (LogStream::Stdout, b"chunk two line\n".to_vec()),
-                (LogStream::Stdout, b"chunk three line\n".to_vec()),
+                (LogStream::Stdout, b"chunk 00001 line\n".to_vec()),
+                (LogStream::Stdout, b"chunk 00002 line\n".to_vec()),
+                (LogStream::Stdout, b"chunk 00003 line\n".to_vec()),
             ],
             Some(0),
             Some(404),
         ));
         let clock = Arc::new(FakeClock::new(1_700_000_011_000));
-        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let config = make_config(temp.path.clone(), false, 1_000)?.with_stream_flush_bytes(17);
 
         let runtime = WorkerRuntime::new(
             Arc::clone(&store) as Arc<dyn ExperimentStore>,
@@ -1415,5 +1417,528 @@ fn summary_counts_all_anomalies_above_cap_and_respects_stream_filter() -> Result
             .iter()
             .any(|line| line.text.contains("ValueError: invalid tensor shape"))
     );
+    Ok(())
+}
+
+#[test]
+fn stream_framing_preserves_split_json_metrics_and_multibyte_utf8_across_pipe_boundaries()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("split_boundary_utf8")?;
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_090_000));
+
+        let mut steps: Vec<(LogStream, Vec<u8>, i64)> = Vec::new();
+        for idx in 1..=10i64 {
+            let line = format!(
+                "{{\"step\": {}, \"epoch\": 1, \"eval_f1\": {:.2}, \"loss\": {:.2}}}\n",
+                idx * 10,
+                0.70 + (idx as f64) * 0.02,
+                1.50 - (idx as f64) * 0.10
+            );
+            let split_at = 27;
+            steps.push((LogStream::Stdout, line.as_bytes()[..split_at].to_vec(), 250));
+            steps.push((LogStream::Stderr, b"stderr note ".to_vec(), 10));
+            steps.push((LogStream::Stdout, line.as_bytes()[split_at..].to_vec(), 250));
+            steps.push((LogStream::Stderr, format!("rank={idx}\n").into_bytes(), 10));
+        }
+
+        let utf8_line = "进度██±μ完成🚀 status=ok\n";
+        let utf8_bytes = utf8_line.as_bytes();
+        for byte_chunk in utf8_bytes.chunks(2) {
+            steps.push((LogStream::Stdout, byte_chunk.to_vec(), 250));
+        }
+
+        let executor = Arc::new(FakeExecutor::completing_with_clock_steps(
+            steps,
+            Arc::clone(&clock),
+            Some(0),
+            Some(9101),
+        ));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(JsonCompactingLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_split_utf8")?,
+                sample_submit_input("split_boundary_run", None),
+            )
+            .await;
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+        let finished = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+
+        let f1_metrics = store.query_metrics(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: Some(vec!["eval_f1".to_owned()]),
+            limit: 50,
+        })?;
+        assert_eq!(f1_metrics.len(), 10);
+        let loss_metrics = store.query_metrics(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: Some(vec!["loss".to_owned()]),
+            limit: 50,
+        })?;
+        assert_eq!(loss_metrics.len(), 10);
+
+        let stdout_chunks =
+            store.list_log_chunks(&exp_id, Some(LogStream::Stdout), None, 100, false)?;
+        let combined_stdout: String = stdout_chunks
+            .iter()
+            .map(|c| c.content_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!combined_stdout.contains('\u{FFFD}'));
+        assert!(combined_stdout.contains("进度██±μ完成🚀 status=ok"));
+        assert!(!combined_stdout.contains("stderr note"));
+
+        let stderr_chunks =
+            store.list_log_chunks(&exp_id, Some(LogStream::Stderr), None, 100, false)?;
+        let combined_stderr: String = stderr_chunks
+            .iter()
+            .map(|c| c.content_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined_stderr.contains("stderr note rank=1"));
+        assert!(combined_stderr.contains("stderr note rank=10"));
+        assert!(!combined_stderr.contains("eval_f1"));
+
+        let mut coalescer = StreamCoalescer::new(16, 200);
+        let long_utf8_no_nl = "进度██±μ完成🚀进度██±μ完成🚀";
+        let mut emitted = Vec::new();
+        for piece in long_utf8_no_nl.as_bytes().chunks(7) {
+            for frame in coalescer.push(piece, 1_000) {
+                let decoded = std::str::from_utf8(&frame)?;
+                assert!(!decoded.contains('\u{FFFD}'));
+                emitted.push(decoded.to_owned());
+            }
+        }
+        if let Some(tail) = coalescer.finish() {
+            emitted.push(std::str::from_utf8(&tail)?.to_owned());
+        }
+        assert_eq!(emitted.concat(), long_utf8_no_nl);
+
+        let mut invalid_coalescer = StreamCoalescer::new(16, 200);
+        let mut mixed = vec![b'x'; 10];
+        mixed.extend_from_slice(&[0xFF, 0xFE]);
+        mixed.extend_from_slice("完成".as_bytes());
+        let first_frames = invalid_coalescer.push(&mixed[..17], 1_000);
+        assert_eq!(first_frames.len(), 1);
+        let second_frames = invalid_coalescer.push(&mixed[17..], 1_000);
+        let tail = invalid_coalescer.finish();
+        let mut reconstructed = Vec::new();
+        for f in first_frames.into_iter().chain(second_frames).chain(tail) {
+            reconstructed.extend_from_slice(&f);
+        }
+        assert_eq!(reconstructed, mixed);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn stream_framing_64kib_vs_16kib_comparison_reduces_chunks_and_preserves_high_compaction()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let mut bulk_raw = String::with_capacity(270_000);
+        for iter in 1..=3_200u32 {
+            bulk_raw.push_str(&format!(
+                "[rank0]: warmup calibration iter {iter:04} lr_scale=1.0000 note=alpha_{iter:04}\n"
+            ));
+        }
+        let bulk_bytes = bulk_raw.into_bytes();
+        let pipe_chunks: Vec<(LogStream, Vec<u8>)> = bulk_bytes
+            .chunks(4_096)
+            .map(|slice| (LogStream::Stdout, slice.to_vec()))
+            .collect();
+
+        let run_with_threshold = |tag: &'static str, flush_bytes: usize| {
+            let pipe_chunks = pipe_chunks.clone();
+            let bulk_bytes = bulk_bytes.clone();
+            async move {
+                let temp = TempWorkspace::new(tag)?;
+                let store = Arc::new(InMemoryStore::new());
+                let executor = Arc::new(FakeExecutor::completing(pipe_chunks, Some(0), Some(9102)));
+                let clock = Arc::new(FakeClock::new(1_700_000_095_000));
+                let config = make_config(temp.path.clone(), false, 1_000)?
+                    .with_stream_flush_bytes(flush_bytes);
+                let runtime = WorkerRuntime::new(
+                    Arc::clone(&store) as Arc<dyn ExperimentStore>,
+                    executors_from_iter([
+                        Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>
+                    ]),
+                    Arc::new(JsonCompactingLogProcessor),
+                    Arc::new(PassingAuditorStub::new()),
+                    clock,
+                    config,
+                )?;
+                let submit_env = runtime
+                    .submit_experiment(
+                        RequestId::new(format!("req_{tag}"))?,
+                        sample_submit_input(tag, None),
+                    )
+                    .await;
+                let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+                let finished = runtime.wait_for_experiment(&exp_id).await?;
+                assert_eq!(finished.status, ExperimentStatus::Succeeded);
+                let chunks = store.list_log_chunks(&exp_id, None, None, 1_000, false)?;
+                let stats = store.log_compression_stats(&exp_id)?;
+                let raw_path = temp
+                    .path
+                    .join(".siftrun/artifacts")
+                    .join(format!("{}.raw.log", exp_id.as_str()));
+                let persisted_raw = std::fs::read(&raw_path)?;
+                assert_eq!(persisted_raw, bulk_bytes);
+                Ok::<(usize, f64, u64), Box<dyn Error>>((
+                    chunks.len(),
+                    stats.compression_ratio,
+                    stats.compacted_bytes,
+                ))
+            }
+        };
+
+        let (chunks_16k, ratio_16k, compacted_16k) = run_with_threshold("cmp_16k", 16_384).await?;
+        let (chunks_64k, ratio_64k, compacted_64k) = run_with_threshold("cmp_64k", 65_536).await?;
+
+        assert_eq!(chunks_16k, 14);
+        assert_eq!(chunks_64k, 4);
+        assert_eq!(compacted_16k, 2_170);
+        assert_eq!(compacted_64k, 620);
+        assert!(chunks_64k * 3 <= chunks_16k);
+        assert!(ratio_16k >= 0.99);
+        assert!(ratio_64k >= 0.997);
+        assert!(compacted_64k < compacted_16k);
+
+        let temp_flushed = TempWorkspace::new("flushed_250")?;
+        let store_flushed = Arc::new(InMemoryStore::new());
+        let clock_flushed = Arc::new(FakeClock::new(1_700_000_096_000));
+        let mut flushed_steps = Vec::with_capacity(250);
+        for idx in 1..=250u32 {
+            flushed_steps.push((
+                LogStream::Stdout,
+                format!("step={idx} loss=0.5000 status=running_batch_{idx:03}\n").into_bytes(),
+                0,
+            ));
+        }
+        let exec_flushed = Arc::new(FakeExecutor::completing_with_clock_steps(
+            flushed_steps,
+            Arc::clone(&clock_flushed),
+            Some(0),
+            Some(9103),
+        ));
+        let runtime_flushed = WorkerRuntime::new(
+            Arc::clone(&store_flushed) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::clone(&exec_flushed) as Arc<dyn siftrun_core::CommandExecutor>
+            ]),
+            Arc::new(JsonCompactingLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock_flushed,
+            make_config(temp_flushed.path.clone(), false, 1_000)?,
+        )?;
+        let submit_flushed = runtime_flushed
+            .submit_experiment(
+                RequestId::new("req_flushed_250")?,
+                sample_submit_input("flushed_250_run", None),
+            )
+            .await;
+        let exp_flushed = submit_flushed
+            .data
+            .ok_or("missing flushed submit data")?
+            .exp_id;
+        let finished_flushed = runtime_flushed.wait_for_experiment(&exp_flushed).await?;
+        assert_eq!(finished_flushed.status, ExperimentStatus::Succeeded);
+
+        let flushed_chunks = store_flushed.list_log_chunks(&exp_flushed, None, None, 100, false)?;
+        let flushed_stats = store_flushed.log_compression_stats(&exp_flushed)?;
+        assert!(flushed_chunks.len() <= 5);
+        assert_eq!(flushed_chunks.len(), 1);
+        assert!(flushed_stats.compression_ratio >= 0.85);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn streaming_sink_finish_flushes_trailing_partial_line_metrics_and_artifact_before_terminal_status()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("finish_ordering")?;
+        let inner_store = Arc::new(InMemoryStore::new());
+        let observing_store = Arc::new(ObservingTerminalStore::new(
+            Arc::clone(&inner_store),
+            temp.path.clone(),
+        ));
+        let raw_payload =
+            b"warmup line ok\n{\"step\": 99, \"epoch\": 3, \"eval_f1\": 0.91, \"loss\": 0.21}"
+                .to_vec();
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![
+                (LogStream::Stdout, raw_payload[..28].to_vec()),
+                (LogStream::Stdout, raw_payload[28..].to_vec()),
+            ],
+            Some(0),
+            Some(9104),
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_097_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&observing_store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(JsonCompactingLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_finish_order")?,
+                sample_submit_input("finish_order_run", None),
+            )
+            .await;
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+        let finished = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+
+        let snapshots = observing_store.snapshots();
+        assert_eq!(snapshots.len(), 1);
+        let snap = &snapshots[0];
+        assert_eq!(snap.to_status, ExperimentStatus::Succeeded);
+        assert_eq!(snap.chunks.len(), 1);
+        assert!(snap.chunks[0].content_text.contains("\"eval_f1\": 0.91"));
+        assert!(
+            snap.metrics
+                .iter()
+                .any(|m| m.name == "eval_f1" && m.step == Some(99) && m.value_f64 == Some(0.91))
+        );
+        assert_eq!(
+            snap.raw_artifact_bytes.as_deref(),
+            Some(raw_payload.as_slice())
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn stream_framing_200ms_interval_flushes_complete_lines_only_and_holds_partial_tail()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("interval_200ms")?;
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_098_000));
+        let steps = vec![
+            (LogStream::Stdout, b"line 1 ok\n".to_vec(), 0),
+            (
+                LogStream::Stdout,
+                b"line 2 ok\n{\"step\": 42, ".to_vec(),
+                100,
+            ),
+            (LogStream::Stdout, b"\"loss\": 0.125".to_vec(), 150),
+            (LogStream::Stdout, b", \"eval_f1\": 0.88}\n".to_vec(), 50),
+        ];
+        let executor = Arc::new(FakeExecutor::completing_with_clock_steps(
+            steps,
+            Arc::clone(&clock),
+            Some(0),
+            Some(9105),
+        ));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(JsonCompactingLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_interval_200")?,
+                sample_submit_input("interval_200_run", None),
+            )
+            .await;
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+        let finished = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+
+        let chunks = store.list_log_chunks(&exp_id, Some(LogStream::Stdout), None, 20, false)?;
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].content_text.contains("line 1 ok"));
+        assert!(chunks[0].content_text.contains("line 2 ok"));
+        assert!(!chunks[0].content_text.contains("\"step\": 42"));
+        assert!(chunks[1].content_text.contains("\"eval_f1\": 0.88"));
+
+        let metrics = store.query_metrics(&MetricQuery {
+            exp_id,
+            names: Some(vec!["eval_f1".to_owned()]),
+            limit: 10,
+        })?;
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].step, Some(42));
+        assert_eq!(metrics[0].value_f64, Some(0.88));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn search_mode_long_chunk_returns_matching_lines_first_within_limit_and_4kb_budget()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("search_long_chunk")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(9106)));
+    let clock = Arc::new(FakeClock::new(1_700_000_099_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_search_long_chunk_001")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "long_chunk_search")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_search_long_chunk_001.raw.log")?;
+
+    let mut content = String::new();
+    for iter in 1..=168u32 {
+        content.push_str(&format!(
+            "[rank0]: warmup calibration iter {iter} lr_scale=1.0000 note=alpha_{iter}\n"
+        ));
+    }
+    content.push_str("[rank0]: entering collective allreduce barrier\n");
+    content.push_str(
+        "[rank0]:[E ProcessGroupNCCL.cpp:1289] [Rank 0] Watchdog caught collective operation timeout\n",
+    );
+    content.push_str("[rank0]: RuntimeError: NCCL communicator aborted\n");
+    for iter in 172..=177u32 {
+        content.push_str(&format!("[rank0]: recovery step {iter} status=retrying\n"));
+    }
+    content.push_str("[rank0]: Epoch 2/3 | Step 250 | train/loss: NaN | grad_norm: inf\n");
+    for iter in 179..=182u32 {
+        content.push_str(&format!("[rank0]: checkpoint flush {iter} pending\n"));
+    }
+    content.push_str(
+        "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.00 GiB on device 0\n",
+    );
+    content.push_str("[rank0]: teardown exit code 1\n");
+
+    let long_oom_line = format!(
+        "[rank0]: prefix={} torch.cuda.OutOfMemoryError: late_token_match_visible",
+        "P".repeat(1_400)
+    );
+    content.push_str(&long_oom_line);
+    content.push('\n');
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content,
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_099_100,
+    })?;
+
+    let oom_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_search_oom")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Search,
+            query: Some("OutOfMemoryError".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert!(oom_json.len() <= MAX_ENVELOPE_BYTES);
+    let oom_env: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(oom_json.as_str())?;
+    let oom_data = oom_env.data.ok_or("missing oom search data")?;
+    assert!(!oom_data.log_lines.is_empty());
+    assert!(oom_data.log_lines.len() <= 5);
+    assert!(oom_data.log_lines[0].text.contains("OutOfMemoryError"));
+    assert!(
+        oom_data
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("late_token_match_visible"))
+    );
+    assert!(
+        !oom_data
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("warmup calibration iter 1 "))
+    );
+
+    let nan_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_search_nan")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Search,
+            query: Some("train/loss NaN".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert!(nan_json.len() <= MAX_ENVELOPE_BYTES);
+    let nan_env: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(nan_json.as_str())?;
+    let nan_data = nan_env.data.ok_or("missing nan search data")?;
+    assert!(!nan_data.log_lines.is_empty());
+    assert!(nan_data.log_lines.len() <= 5);
+    assert!(nan_data.log_lines[0].text.contains("train/loss: NaN"));
+
+    let nccl_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_search_nccl")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Search,
+            query: Some("NCCL timeout".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert!(nccl_json.len() <= MAX_ENVELOPE_BYTES);
+    let nccl_env: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(nccl_json.as_str())?;
+    let nccl_data = nccl_env.data.ok_or("missing nccl search data")?;
+    assert!(!nccl_data.log_lines.is_empty());
+    assert!(nccl_data.log_lines.len() <= 5);
+    assert!(nccl_data.log_lines[0].text.contains("ProcessGroupNCCL"));
+    assert!(nccl_data.log_lines[0].text.contains("timeout"));
+
+    let phrase_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_search_phrase")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Search,
+            query: Some("\"CUDA out of memory\"".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert!(phrase_json.len() <= MAX_ENVELOPE_BYTES);
+    let phrase_env: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(phrase_json.as_str())?;
+    let phrase_data = phrase_env.data.ok_or("missing phrase search data")?;
+    assert!(!phrase_data.log_lines.is_empty());
+    assert!(phrase_data.log_lines[0].text.contains("CUDA out of memory"));
     Ok(())
 }

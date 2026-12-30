@@ -1,5 +1,6 @@
 pub mod auditor;
 pub mod config;
+mod framing;
 pub mod runtime;
 mod summary;
 
@@ -19,5 +20,8 @@ pub use auditor::{
     MAX_MANUSIFT_OUTPUT_BYTES, ManuSiftAdapter, ManuSiftAdapterConfig, NO_EXTERNAL_AUDITOR_REASON,
     NOOP_AUDITOR_ID, NoopPaperAuditor,
 };
-pub use config::{DEFAULT_AUDIT_TIMEOUT_MS, WorkerConfig};
+pub use config::{
+    DEFAULT_AUDIT_TIMEOUT_MS, DEFAULT_STREAM_FLUSH_BYTES, DEFAULT_STREAM_FLUSH_INTERVAL_MS,
+    WorkerConfig,
+};
 pub use runtime::{WorkerRuntime, executors_from_iter};
