@@ -1331,3 +1331,77 @@ fn decode_metric_record(row: &Row<'_>) -> Result<MetricRecord, CoreError> {
         recorded_at_ms,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use siftrun_core::SQLITE_SCHEMA_VERSION;
+
+    use super::SqliteExperimentStore;
+
+    struct TempFileGuard {
+        dir: PathBuf,
+        db_path: PathBuf,
+    }
+
+    impl TempFileGuard {
+        fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("siftrun_pragma_{label}_{pid}_{nanos}"));
+            std::fs::create_dir_all(&dir)?;
+            let db_path = dir.join("state.sqlite3");
+            Ok(Self { dir, db_path })
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn opened_connections_apply_wal_autocheckpoint_and_cache_size_pragmas()
+    -> Result<(), Box<dyn Error>> {
+        let temp = TempFileGuard::new("file_backed")?;
+        let file_store = SqliteExperimentStore::open(&temp.db_path)?;
+        {
+            let conn = file_store.lock_conn()?;
+            let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
+            assert_eq!(synchronous, 1);
+            let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+            assert_eq!(foreign_keys, 1);
+            let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
+            assert_eq!(busy_timeout, 5000);
+            let temp_store: i64 = conn.query_row("PRAGMA temp_store;", [], |r| r.get(0))?;
+            assert_eq!(temp_store, 2);
+            let wal_autocheckpoint: i64 =
+                conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
+            assert_eq!(wal_autocheckpoint, 1000);
+            let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+            assert_eq!(cache_size, -16000);
+            let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            assert_eq!(user_version, i64::from(SQLITE_SCHEMA_VERSION));
+        }
+
+        let mem_store = SqliteExperimentStore::open_in_memory()?;
+        {
+            let conn = mem_store.lock_conn()?;
+            let wal_autocheckpoint: i64 =
+                conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
+            assert_eq!(wal_autocheckpoint, 1000);
+            let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+            assert_eq!(cache_size, -16000);
+            let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+            assert_eq!(foreign_keys, 1);
+        }
+
+        Ok(())
+    }
+}

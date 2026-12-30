@@ -403,6 +403,10 @@ fn fts5_search_finds_compacted_logs_and_escapes_malformed_queries() -> Result<()
     assert_eq!(escape_fts5_query("***"), None);
     assert_eq!(
         escape_fts5_query("a \"b\" c"),
+        Some("\"a\" AND \"b\" AND \"c\"".to_owned())
+    );
+    assert_eq!(
+        escape_fts5_query("\"a \"\"b\"\" c\""),
         Some("\"a \"\"b\"\" c\"".to_owned())
     );
 
@@ -857,5 +861,123 @@ fn store_is_thread_safe_and_fts_triggers_survive_update_and_delete() -> Result<(
         |r| r.get(0),
     )?;
     assert_eq!(hits_after_delete, 0);
+    Ok(())
+}
+
+#[test]
+fn fts5_multiword_and_quoted_phrase_and_operator_literal_queries() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_fts_multi")?;
+    store.ensure_workspace(&ws)?;
+    let exp =
+        store.create_experiment(&sample_experiment("ws_fts_multi", "exp_fts", None, 1000)?)?;
+
+    let chunks = [
+        (
+            1u64,
+            LogStream::Stderr,
+            "[rank0] NCCL watchdog detected communicator timeout after 600s",
+        ),
+        (
+            2u64,
+            LogStream::Stdout,
+            "[step=42] metric train/loss diverged to NaN during backward pass",
+        ),
+        (
+            3u64,
+            LogStream::Stderr,
+            "torch.cuda.OutOfMemoryError: CUDA out of memory at layer-3 /mnt/runs/exp-1",
+        ),
+        (
+            4u64,
+            LogStream::Stdout,
+            "CUDA memory ran out of budget before checkpoint write",
+        ),
+        (
+            5u64,
+            LogStream::Stdout,
+            "guard condition NOT met OR threshold NEAR limit with col:val",
+        ),
+        (
+            6u64,
+            LogStream::Stdout,
+            "NCCL initialized cleanly on 8 GPUs without issues",
+        ),
+    ];
+
+    for (seq, stream, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: seq == 3,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let nccl_hits = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, None, 10)?;
+    assert_eq!(nccl_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![1]);
+
+    let nan_hits = store.search_logs_fts(&exp.exp_id, "train/loss NaN", None, None, 10)?;
+    assert_eq!(nan_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![2]);
+
+    let oom_hits = store.search_logs_fts(&exp.exp_id, "OutOfMemoryError", None, None, 10)?;
+    assert_eq!(oom_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![3]);
+
+    let path_hyphen_hits =
+        store.search_logs_fts(&exp.exp_id, "layer-3 /mnt/runs/exp-1", None, None, 10)?;
+    assert_eq!(
+        path_hyphen_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    let exact_phrase_hits =
+        store.search_logs_fts(&exp.exp_id, "\"CUDA out of memory\"", None, None, 10)?;
+    assert_eq!(
+        exact_phrase_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    let unquoted_multi_hits =
+        store.search_logs_fts(&exp.exp_id, "CUDA out of memory", None, None, 10)?;
+    assert_eq!(
+        unquoted_multi_hits
+            .iter()
+            .map(|c| c.seq)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    let operator_literal_hits =
+        store.search_logs_fts(&exp.exp_id, "NOT OR NEAR col:val", None, None, 10)?;
+    assert_eq!(
+        operator_literal_hits
+            .iter()
+            .map(|c| c.seq)
+            .collect::<Vec<_>>(),
+        vec![5]
+    );
+
+    let unclosed_phrase_hits =
+        store.search_logs_fts(&exp.exp_id, "\"CUDA out of memory", None, None, 10)?;
+    assert_eq!(
+        unclosed_phrase_hits
+            .iter()
+            .map(|c| c.seq)
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    for empty_or_punct in ["", "   ", "***", "---", "\"\"\"", "()"] {
+        let hits = store.search_logs_fts(&exp.exp_id, empty_or_punct, None, None, 10)?;
+        assert!(hits.is_empty());
+    }
+
     Ok(())
 }
