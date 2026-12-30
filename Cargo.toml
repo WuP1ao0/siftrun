@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/siftrun-core",
+    "crates/siftrun-store",
+    "crates/siftrun-exec",
+    "crates/siftrun-log",
+    "crates/siftrun-worker",
+    "crates/siftrun-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+siftrun-core = { path = "crates/siftrun-core" }
+siftrun-store = { path = "crates/siftrun-store" }
+siftrun-exec = { path = "crates/siftrun-exec" }
+siftrun-log = { path = "crates/siftrun-log" }
+siftrun-worker = { path = "crates/siftrun-worker" }
+
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.27", default-features = false, features = ["std"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+tokio = { version = "1.55.1", default-features = false }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-io"] }
+schemars = { version = "1.2.3", default-features = false, features = ["derive"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+dbg_macro = "deny"
+exit = "deny"

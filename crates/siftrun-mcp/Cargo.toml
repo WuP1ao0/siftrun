@@ -1,0 +1,27 @@
+[package]
+name = "siftrun-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ssh = ["siftrun-exec/ssh"]
+
+[dependencies]
+siftrun-core = { workspace = true }
+siftrun-store = { workspace = true }
+siftrun-exec = { workspace = true }
+siftrun-log = { workspace = true }
+siftrun-worker = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+toml = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "io-std", "signal", "sync", "time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

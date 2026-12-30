@@ -1,0 +1,21 @@
+[package]
+name = "siftrun-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ssh = ["dep:russh", "tokio/net"]
+
+[dependencies]
+siftrun-core = { workspace = true }
+tokio = { workspace = true, features = ["rt", "process", "io-util", "time", "sync"] }
+russh = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
