@@ -1,0 +1,51 @@
+{
+  "eval_report_version": 1,
+  "timestamp_utc": "2026-12-30T18:41:59Z",
+  "git_commit": "1c92c3546c9f93bc",
+  "manifest_verified": true,
+  "metrics": {
+    "test_pass_rate": 1.0,
+    "log_compression_ratio": 0.998848,
+    "metric_extraction_accuracy": 1.0,
+    "anomaly_recovery_rate": 1.0
+  },
+  "details": {
+    "tests": {
+      "passed": 83,
+      "failed": 0,
+      "ignored": 0,
+      "total": 83,
+      "mcp_smoke_passed": true,
+      "stdout_clean": true
+    },
+    "log_compaction": {
+      "raw_bytes_total": 2983862,
+      "compacted_bytes_total": 3436,
+      "raw_to_compacted_factor": 868.41,
+      "traceback_recall": 1.0,
+      "max_envelope_bytes": 3070
+    },
+    "metric_extraction": {
+      "true_positives": 33,
+      "predicted_total": 33,
+      "ground_truth_total": 33,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "anomaly_recovery": {
+      "passed": 6,
+      "total": 6,
+      "failed_scenarios": []
+    }
+  },
+  "gates": {
+    "min_test_pass_rate": 1.0,
+    "min_log_compression_ratio": 0.7,
+    "min_traceback_recall": 1.0,
+    "max_envelope_bytes": 4096,
+    "min_metric_extraction_accuracy": 0.95,
+    "min_anomaly_recovery_rate": 0.95,
+    "gates_passed": true
+  }
+}
