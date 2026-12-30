@@ -1,7 +1,16 @@
+pub mod manusift;
+
 use std::future::Future;
 use std::pin::Pin;
 
 use siftrun_core::{AuditRequest, AuditSummary, CoreError, PaperAuditor};
+
+pub use manusift::{
+    DEGRADED_AUDIT_TIMEOUT, DEGRADED_BINARY_NOT_FOUND, DEGRADED_INVALID_JSON,
+    DEGRADED_MODULE_NOT_INSTALLED, DEGRADED_TERMINATED_BY_SIGNAL, MANUSIFT_AUDITOR_ID,
+    MANUSIFT_AUDITOR_PROTOCOL_VERSION, MANUSIFT_REPO_AUDIT_CMD, MANUSIFT_WORKER_ENTRY_MODULE,
+    MAX_MANUSIFT_OUTPUT_BYTES, ManuSiftAdapter, ManuSiftAdapterConfig,
+};
 
 pub const NOOP_AUDITOR_ID: &str = "noop";
 pub const NO_EXTERNAL_AUDITOR_REASON: &str = "no_external_auditor_configured";

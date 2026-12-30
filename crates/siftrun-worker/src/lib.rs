@@ -3,12 +3,20 @@ pub mod config;
 pub mod runtime;
 
 #[cfg(test)]
+mod manusift_tests;
+#[cfg(test)]
 mod test_doubles;
 #[cfg(test)]
 mod tests;
 
 pub const CRATE_NAME: &str = "siftrun-worker";
 
-pub use auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAuditor};
+pub use auditor::{
+    DEGRADED_AUDIT_TIMEOUT, DEGRADED_BINARY_NOT_FOUND, DEGRADED_INVALID_JSON,
+    DEGRADED_MODULE_NOT_INSTALLED, DEGRADED_TERMINATED_BY_SIGNAL, MANUSIFT_AUDITOR_ID,
+    MANUSIFT_AUDITOR_PROTOCOL_VERSION, MANUSIFT_REPO_AUDIT_CMD, MANUSIFT_WORKER_ENTRY_MODULE,
+    MAX_MANUSIFT_OUTPUT_BYTES, ManuSiftAdapter, ManuSiftAdapterConfig, NO_EXTERNAL_AUDITOR_REASON,
+    NOOP_AUDITOR_ID, NoopPaperAuditor,
+};
 pub use config::{DEFAULT_AUDIT_TIMEOUT_MS, WorkerConfig};
 pub use runtime::{WorkerRuntime, executors_from_iter};
