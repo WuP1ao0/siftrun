@@ -1,0 +1,9 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"siftrun-rsi-eval","version":"0.1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_status","arguments":{"recent_limit":5}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exp_submit","arguments":{"name":"mcp_smoke_train","command":["__PYTHON__","-c","import sys; sys.stdout.write('\\x1b[33mEpoch 1/1: 50%|#####     | 50/100\\x1b[0m\\r\\x1b[32mEpoch 1/1: 100%|##########| 100/100\\x1b[0m\\nstep=100 epoch=1 loss=0.412 acc=89.5%\\nSMOKE_FTS_MARKER training_done\\n'); sys.stdout.flush()"],"target":{"kind":"local"},"timeout_secs":30,"run_audit":true,"idempotency_key":"rsi_smoke_001"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"exp_control","arguments":{"action":"status","exp_id":"__EXP_ID__"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"log_and_metrics","arguments":{"exp_id":"__EXP_ID__","mode":"summary","limit":20}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"log_and_metrics","arguments":{"exp_id":"__EXP_ID__","mode":"search","query":"SMOKE_FTS_MARKER","limit":10}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"log_and_metrics","arguments":{"exp_id":"__EXP_ID__","mode":"metrics","metric_names":["loss","acc"],"limit":20}}}

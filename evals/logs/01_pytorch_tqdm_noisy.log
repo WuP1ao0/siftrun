@@ -1,0 +1,185 @@
+]0;PyTorch ResNet50 Training[34m2026-12-30 10:00:00 INFO Starting PyTorch training run on cuda:0[0m
+[90m2026-12-30 10:01:01 INFO [dataloader] prefetch microbatch 1/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:02 INFO [dataloader] prefetch microbatch 2/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:03 INFO [dataloader] prefetch microbatch 3/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:04 INFO [dataloader] prefetch microbatch 4/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:05 INFO [dataloader] prefetch microbatch 5/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:06 INFO [dataloader] prefetch microbatch 6/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:07 INFO [dataloader] prefetch microbatch 7/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:08 INFO [dataloader] prefetch microbatch 8/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:09 INFO [dataloader] prefetch microbatch 9/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:10 INFO [dataloader] prefetch microbatch 10/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:11 INFO [dataloader] prefetch microbatch 11/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:12 INFO [dataloader] prefetch microbatch 12/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:13 INFO [dataloader] prefetch microbatch 13/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:14 INFO [dataloader] prefetch microbatch 14/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:15 INFO [dataloader] prefetch microbatch 15/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:16 INFO [dataloader] prefetch microbatch 16/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:17 INFO [dataloader] prefetch microbatch 17/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:18 INFO [dataloader] prefetch microbatch 18/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:19 INFO [dataloader] prefetch microbatch 19/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:20 INFO [dataloader] prefetch microbatch 20/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:21 INFO [dataloader] prefetch microbatch 21/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:22 INFO [dataloader] prefetch microbatch 22/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:23 INFO [dataloader] prefetch microbatch 23/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:24 INFO [dataloader] prefetch microbatch 24/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:25 INFO [dataloader] prefetch microbatch 25/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:26 INFO [dataloader] prefetch microbatch 26/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:27 INFO [dataloader] prefetch microbatch 27/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:28 INFO [dataloader] prefetch microbatch 28/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:29 INFO [dataloader] prefetch microbatch 29/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:30 INFO [dataloader] prefetch microbatch 30/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:31 INFO [dataloader] prefetch microbatch 31/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:32 INFO [dataloader] prefetch microbatch 32/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:33 INFO [dataloader] prefetch microbatch 33/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:34 INFO [dataloader] prefetch microbatch 34/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:35 INFO [dataloader] prefetch microbatch 35/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:36 INFO [dataloader] prefetch microbatch 36/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:37 INFO [dataloader] prefetch microbatch 37/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:38 INFO [dataloader] prefetch microbatch 38/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:39 INFO [dataloader] prefetch microbatch 39/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:40 INFO [dataloader] prefetch microbatch 40/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:41 INFO [dataloader] prefetch microbatch 41/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:42 INFO [dataloader] prefetch microbatch 42/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:43 INFO [dataloader] prefetch microbatch 43/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:44 INFO [dataloader] prefetch microbatch 44/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:45 INFO [dataloader] prefetch microbatch 45/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:46 INFO [dataloader] prefetch microbatch 46/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:47 INFO [dataloader] prefetch microbatch 47/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:48 INFO [dataloader] prefetch microbatch 48/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:49 INFO [dataloader] prefetch microbatch 49/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:50 INFO [dataloader] prefetch microbatch 50/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:51 INFO [dataloader] prefetch microbatch 51/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:52 INFO [dataloader] prefetch microbatch 52/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:53 INFO [dataloader] prefetch microbatch 53/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:54 INFO [dataloader] prefetch microbatch 54/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:55 INFO [dataloader] prefetch microbatch 55/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:56 INFO [dataloader] prefetch microbatch 56/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:57 INFO [dataloader] prefetch microbatch 57/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:58 INFO [dataloader] prefetch microbatch 58/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:59 INFO [dataloader] prefetch microbatch 59/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:01:00 INFO [dataloader] prefetch microbatch 60/60 rank=0 device=cuda:0 ok[0m
+[36mEpoch 1/3:   2%|          | 2/100 [00:00<00:09, 10.0it/s, loss=3.8115][0m[36mEpoch 1/3:   4%|          | 4/100 [00:00<00:09, 10.0it/s, loss=3.7815][0m[36mEpoch 1/3:   6%|          | 6/100 [00:00<00:09, 10.0it/s, loss=3.7515][0m[36mEpoch 1/3:   8%|          | 8/100 [00:00<00:09, 10.0it/s, loss=3.7215][0m[36mEpoch 1/3:  10%|█         | 10/100 [00:01<00:09, 10.0it/s, loss=3.6915][0m[36mEpoch 1/3:  12%|█         | 12/100 [00:01<00:08, 10.0it/s, loss=3.6615][0m[36mEpoch 1/3:  14%|█         | 14/100 [00:01<00:08, 10.0it/s, loss=3.6315][0m[36mEpoch 1/3:  16%|█         | 16/100 [00:01<00:08, 10.0it/s, loss=3.6015][0m[36mEpoch 1/3:  18%|█         | 18/100 [00:01<00:08, 10.0it/s, loss=3.5715][0m[36mEpoch 1/3:  20%|██        | 20/100 [00:02<00:08, 10.0it/s, loss=3.5415][0m[36mEpoch 1/3:  22%|██        | 22/100 [00:02<00:07, 10.0it/s, loss=3.5115][0m[36mEpoch 1/3:  24%|██        | 24/100 [00:02<00:07, 10.0it/s, loss=3.4815][0m[36mEpoch 1/3:  26%|██        | 26/100 [00:02<00:07, 10.0it/s, loss=3.4515][0m[36mEpoch 1/3:  28%|██        | 28/100 [00:02<00:07, 10.0it/s, loss=3.4215][0m[36mEpoch 1/3:  30%|███       | 30/100 [00:03<00:07, 10.0it/s, loss=3.3915][0m[36mEpoch 1/3:  32%|███       | 32/100 [00:03<00:06, 10.0it/s, loss=3.3615][0m[36mEpoch 1/3:  34%|███       | 34/100 [00:03<00:06, 10.0it/s, loss=3.3315][0m[36mEpoch 1/3:  36%|███       | 36/100 [00:03<00:06, 10.0it/s, loss=3.3015][0m[36mEpoch 1/3:  38%|███       | 38/100 [00:03<00:06, 10.0it/s, loss=3.2715][0m[36mEpoch 1/3:  40%|████      | 40/100 [00:04<00:06, 10.0it/s, loss=3.2415][0m[36mEpoch 1/3:  42%|████      | 42/100 [00:04<00:05, 10.0it/s, loss=3.2115][0m[36mEpoch 1/3:  44%|████      | 44/100 [00:04<00:05, 10.0it/s, loss=3.1815][0m[36mEpoch 1/3:  46%|████      | 46/100 [00:04<00:05, 10.0it/s, loss=3.1515][0m[36mEpoch 1/3:  48%|████      | 48/100 [00:04<00:05, 10.0it/s, loss=3.1215][0m[36mEpoch 1/3:  50%|█████     | 50/100 [00:05<00:05, 10.0it/s, loss=3.0915][0m[36mEpoch 1/3:  52%|█████     | 52/100 [00:05<00:04, 10.0it/s, loss=3.0615][0m[36mEpoch 1/3:  54%|█████     | 54/100 [00:05<00:04, 10.0it/s, loss=3.0315][0m[36mEpoch 1/3:  56%|█████     | 56/100 [00:05<00:04, 10.0it/s, loss=3.0015][0m[36mEpoch 1/3:  58%|█████     | 58/100 [00:05<00:04, 10.0it/s, loss=2.9715][0m[36mEpoch 1/3:  60%|██████    | 60/100 [00:06<00:04, 10.0it/s, loss=2.9415][0m[36mEpoch 1/3:  62%|██████    | 62/100 [00:06<00:03, 10.0it/s, loss=2.9115][0m[36mEpoch 1/3:  64%|██████    | 64/100 [00:06<00:03, 10.0it/s, loss=2.8815][0m[36mEpoch 1/3:  66%|██████    | 66/100 [00:06<00:03, 10.0it/s, loss=2.8515][0m[36mEpoch 1/3:  68%|██████    | 68/100 [00:06<00:03, 10.0it/s, loss=2.8215][0m[36mEpoch 1/3:  70%|███████   | 70/100 [00:07<00:03, 10.0it/s, loss=2.7915][0m[36mEpoch 1/3:  72%|███████   | 72/100 [00:07<00:02, 10.0it/s, loss=2.7615][0m[36mEpoch 1/3:  74%|███████   | 74/100 [00:07<00:02, 10.0it/s, loss=2.7315][0m[36mEpoch 1/3:  76%|███████   | 76/100 [00:07<00:02, 10.0it/s, loss=2.7015][0m[36mEpoch 1/3:  78%|███████   | 78/100 [00:07<00:02, 10.0it/s, loss=2.6715][0m[36mEpoch 1/3:  80%|████████  | 80/100 [00:08<00:02, 10.0it/s, loss=2.6415][0m[36mEpoch 1/3:  82%|████████  | 82/100 [00:08<00:01, 10.0it/s, loss=2.6115][0m[36mEpoch 1/3:  84%|████████  | 84/100 [00:08<00:01, 10.0it/s, loss=2.5815][0m[36mEpoch 1/3:  86%|████████  | 86/100 [00:08<00:01, 10.0it/s, loss=2.5515][0m[36mEpoch 1/3:  88%|████████  | 88/100 [00:08<00:01, 10.0it/s, loss=2.5215][0m[36mEpoch 1/3:  90%|█████████ | 90/100 [00:09<00:01, 10.0it/s, loss=2.4915][0m[36mEpoch 1/3:  92%|█████████ | 92/100 [00:09<00:00, 10.0it/s, loss=2.4615][0m[36mEpoch 1/3:  94%|█████████ | 94/100 [00:09<00:00, 10.0it/s, loss=2.4315][0m[36mEpoch 1/3:  96%|█████████ | 96/100 [00:09<00:00, 10.0it/s, loss=2.4015][0m[36mEpoch 1/3:  98%|█████████ | 98/100 [00:09<00:00, 10.0it/s, loss=2.3715][0m[32mEpoch 1/3: 100%|██████████| 100/100 [00:10<00:00, 10.0it/s, step=100, loss=2.3415, acc=0.412][0m[K
+[90m2026-12-30 10:02:01 INFO [dataloader] prefetch microbatch 1/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:02 INFO [dataloader] prefetch microbatch 2/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:03 INFO [dataloader] prefetch microbatch 3/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:04 INFO [dataloader] prefetch microbatch 4/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:05 INFO [dataloader] prefetch microbatch 5/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:06 INFO [dataloader] prefetch microbatch 6/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:07 INFO [dataloader] prefetch microbatch 7/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:08 INFO [dataloader] prefetch microbatch 8/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:09 INFO [dataloader] prefetch microbatch 9/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:10 INFO [dataloader] prefetch microbatch 10/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:11 INFO [dataloader] prefetch microbatch 11/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:12 INFO [dataloader] prefetch microbatch 12/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:13 INFO [dataloader] prefetch microbatch 13/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:14 INFO [dataloader] prefetch microbatch 14/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:15 INFO [dataloader] prefetch microbatch 15/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:16 INFO [dataloader] prefetch microbatch 16/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:17 INFO [dataloader] prefetch microbatch 17/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:18 INFO [dataloader] prefetch microbatch 18/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:19 INFO [dataloader] prefetch microbatch 19/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:20 INFO [dataloader] prefetch microbatch 20/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:21 INFO [dataloader] prefetch microbatch 21/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:22 INFO [dataloader] prefetch microbatch 22/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:23 INFO [dataloader] prefetch microbatch 23/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:24 INFO [dataloader] prefetch microbatch 24/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:25 INFO [dataloader] prefetch microbatch 25/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:26 INFO [dataloader] prefetch microbatch 26/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:27 INFO [dataloader] prefetch microbatch 27/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:28 INFO [dataloader] prefetch microbatch 28/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:29 INFO [dataloader] prefetch microbatch 29/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:30 INFO [dataloader] prefetch microbatch 30/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:31 INFO [dataloader] prefetch microbatch 31/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:32 INFO [dataloader] prefetch microbatch 32/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:33 INFO [dataloader] prefetch microbatch 33/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:34 INFO [dataloader] prefetch microbatch 34/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:35 INFO [dataloader] prefetch microbatch 35/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:36 INFO [dataloader] prefetch microbatch 36/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:37 INFO [dataloader] prefetch microbatch 37/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:38 INFO [dataloader] prefetch microbatch 38/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:39 INFO [dataloader] prefetch microbatch 39/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:40 INFO [dataloader] prefetch microbatch 40/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:41 INFO [dataloader] prefetch microbatch 41/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:42 INFO [dataloader] prefetch microbatch 42/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:43 INFO [dataloader] prefetch microbatch 43/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:44 INFO [dataloader] prefetch microbatch 44/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:45 INFO [dataloader] prefetch microbatch 45/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:46 INFO [dataloader] prefetch microbatch 46/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:47 INFO [dataloader] prefetch microbatch 47/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:48 INFO [dataloader] prefetch microbatch 48/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:49 INFO [dataloader] prefetch microbatch 49/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:50 INFO [dataloader] prefetch microbatch 50/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:51 INFO [dataloader] prefetch microbatch 51/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:52 INFO [dataloader] prefetch microbatch 52/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:53 INFO [dataloader] prefetch microbatch 53/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:54 INFO [dataloader] prefetch microbatch 54/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:55 INFO [dataloader] prefetch microbatch 55/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:56 INFO [dataloader] prefetch microbatch 56/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:57 INFO [dataloader] prefetch microbatch 57/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:58 INFO [dataloader] prefetch microbatch 58/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:59 INFO [dataloader] prefetch microbatch 59/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:02:00 INFO [dataloader] prefetch microbatch 60/60 rank=0 device=cuda:0 ok[0m
+[36mEpoch 2/3:   2%|          | 2/100 [00:00<00:09, 10.0it/s, loss=2.9520][0m[36mEpoch 2/3:   4%|          | 4/100 [00:00<00:09, 10.0it/s, loss=2.9220][0m[36mEpoch 2/3:   6%|          | 6/100 [00:00<00:09, 10.0it/s, loss=2.8920][0m[36mEpoch 2/3:   8%|          | 8/100 [00:00<00:09, 10.0it/s, loss=2.8620][0m[36mEpoch 2/3:  10%|█         | 10/100 [00:01<00:09, 10.0it/s, loss=2.8320][0m[36mEpoch 2/3:  12%|█         | 12/100 [00:01<00:08, 10.0it/s, loss=2.8020][0m[36mEpoch 2/3:  14%|█         | 14/100 [00:01<00:08, 10.0it/s, loss=2.7720][0m[36mEpoch 2/3:  16%|█         | 16/100 [00:01<00:08, 10.0it/s, loss=2.7420][0m[36mEpoch 2/3:  18%|█         | 18/100 [00:01<00:08, 10.0it/s, loss=2.7120][0m[36mEpoch 2/3:  20%|██        | 20/100 [00:02<00:08, 10.0it/s, loss=2.6820][0m[36mEpoch 2/3:  22%|██        | 22/100 [00:02<00:07, 10.0it/s, loss=2.6520][0m[36mEpoch 2/3:  24%|██        | 24/100 [00:02<00:07, 10.0it/s, loss=2.6220][0m[36mEpoch 2/3:  26%|██        | 26/100 [00:02<00:07, 10.0it/s, loss=2.5920][0m[36mEpoch 2/3:  28%|██        | 28/100 [00:02<00:07, 10.0it/s, loss=2.5620][0m[36mEpoch 2/3:  30%|███       | 30/100 [00:03<00:07, 10.0it/s, loss=2.5320][0m[36mEpoch 2/3:  32%|███       | 32/100 [00:03<00:06, 10.0it/s, loss=2.5020][0m[36mEpoch 2/3:  34%|███       | 34/100 [00:03<00:06, 10.0it/s, loss=2.4720][0m[36mEpoch 2/3:  36%|███       | 36/100 [00:03<00:06, 10.0it/s, loss=2.4420][0m[36mEpoch 2/3:  38%|███       | 38/100 [00:03<00:06, 10.0it/s, loss=2.4120][0m[36mEpoch 2/3:  40%|████      | 40/100 [00:04<00:06, 10.0it/s, loss=2.3820][0m[36mEpoch 2/3:  42%|████      | 42/100 [00:04<00:05, 10.0it/s, loss=2.3520][0m[36mEpoch 2/3:  44%|████      | 44/100 [00:04<00:05, 10.0it/s, loss=2.3220][0m[36mEpoch 2/3:  46%|████      | 46/100 [00:04<00:05, 10.0it/s, loss=2.2920][0m[36mEpoch 2/3:  48%|████      | 48/100 [00:04<00:05, 10.0it/s, loss=2.2620][0m[36mEpoch 2/3:  50%|█████     | 50/100 [00:05<00:05, 10.0it/s, loss=2.2320][0m[36mEpoch 2/3:  52%|█████     | 52/100 [00:05<00:04, 10.0it/s, loss=2.2020][0m[36mEpoch 2/3:  54%|█████     | 54/100 [00:05<00:04, 10.0it/s, loss=2.1720][0m[36mEpoch 2/3:  56%|█████     | 56/100 [00:05<00:04, 10.0it/s, loss=2.1420][0m[36mEpoch 2/3:  58%|█████     | 58/100 [00:05<00:04, 10.0it/s, loss=2.1120][0m[36mEpoch 2/3:  60%|██████    | 60/100 [00:06<00:04, 10.0it/s, loss=2.0820][0m[36mEpoch 2/3:  62%|██████    | 62/100 [00:06<00:03, 10.0it/s, loss=2.0520][0m[36mEpoch 2/3:  64%|██████    | 64/100 [00:06<00:03, 10.0it/s, loss=2.0220][0m[36mEpoch 2/3:  66%|██████    | 66/100 [00:06<00:03, 10.0it/s, loss=1.9920][0m[36mEpoch 2/3:  68%|██████    | 68/100 [00:06<00:03, 10.0it/s, loss=1.9620][0m[36mEpoch 2/3:  70%|███████   | 70/100 [00:07<00:03, 10.0it/s, loss=1.9320][0m[36mEpoch 2/3:  72%|███████   | 72/100 [00:07<00:02, 10.0it/s, loss=1.9020][0m[36mEpoch 2/3:  74%|███████   | 74/100 [00:07<00:02, 10.0it/s, loss=1.8720][0m[36mEpoch 2/3:  76%|███████   | 76/100 [00:07<00:02, 10.0it/s, loss=1.8420][0m[36mEpoch 2/3:  78%|███████   | 78/100 [00:07<00:02, 10.0it/s, loss=1.8120][0m[36mEpoch 2/3:  80%|████████  | 80/100 [00:08<00:02, 10.0it/s, loss=1.7820][0m[36mEpoch 2/3:  82%|████████  | 82/100 [00:08<00:01, 10.0it/s, loss=1.7520][0m[36mEpoch 2/3:  84%|████████  | 84/100 [00:08<00:01, 10.0it/s, loss=1.7220][0m[36mEpoch 2/3:  86%|████████  | 86/100 [00:08<00:01, 10.0it/s, loss=1.6920][0m[36mEpoch 2/3:  88%|████████  | 88/100 [00:08<00:01, 10.0it/s, loss=1.6620][0m[36mEpoch 2/3:  90%|█████████ | 90/100 [00:09<00:01, 10.0it/s, loss=1.6320][0m[36mEpoch 2/3:  92%|█████████ | 92/100 [00:09<00:00, 10.0it/s, loss=1.6020][0m[36mEpoch 2/3:  94%|█████████ | 94/100 [00:09<00:00, 10.0it/s, loss=1.5720][0m[36mEpoch 2/3:  96%|█████████ | 96/100 [00:09<00:00, 10.0it/s, loss=1.5420][0m[36mEpoch 2/3:  98%|█████████ | 98/100 [00:09<00:00, 10.0it/s, loss=1.5120][0m[32mEpoch 2/3: 100%|██████████| 100/100 [00:10<00:00, 10.0it/s, step=200, loss=1.4820, acc=0.635][0m[K
+[90m2026-12-30 10:03:01 INFO [dataloader] prefetch microbatch 1/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:02 INFO [dataloader] prefetch microbatch 2/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:03 INFO [dataloader] prefetch microbatch 3/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:04 INFO [dataloader] prefetch microbatch 4/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:05 INFO [dataloader] prefetch microbatch 5/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:06 INFO [dataloader] prefetch microbatch 6/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:07 INFO [dataloader] prefetch microbatch 7/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:08 INFO [dataloader] prefetch microbatch 8/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:09 INFO [dataloader] prefetch microbatch 9/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:10 INFO [dataloader] prefetch microbatch 10/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:11 INFO [dataloader] prefetch microbatch 11/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:12 INFO [dataloader] prefetch microbatch 12/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:13 INFO [dataloader] prefetch microbatch 13/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:14 INFO [dataloader] prefetch microbatch 14/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:15 INFO [dataloader] prefetch microbatch 15/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:16 INFO [dataloader] prefetch microbatch 16/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:17 INFO [dataloader] prefetch microbatch 17/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:18 INFO [dataloader] prefetch microbatch 18/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:19 INFO [dataloader] prefetch microbatch 19/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:20 INFO [dataloader] prefetch microbatch 20/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:21 INFO [dataloader] prefetch microbatch 21/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:22 INFO [dataloader] prefetch microbatch 22/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:23 INFO [dataloader] prefetch microbatch 23/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:24 INFO [dataloader] prefetch microbatch 24/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:25 INFO [dataloader] prefetch microbatch 25/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:26 INFO [dataloader] prefetch microbatch 26/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:27 INFO [dataloader] prefetch microbatch 27/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:28 INFO [dataloader] prefetch microbatch 28/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:29 INFO [dataloader] prefetch microbatch 29/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:30 INFO [dataloader] prefetch microbatch 30/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:31 INFO [dataloader] prefetch microbatch 31/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:32 INFO [dataloader] prefetch microbatch 32/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:33 INFO [dataloader] prefetch microbatch 33/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:34 INFO [dataloader] prefetch microbatch 34/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:35 INFO [dataloader] prefetch microbatch 35/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:36 INFO [dataloader] prefetch microbatch 36/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:37 INFO [dataloader] prefetch microbatch 37/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:38 INFO [dataloader] prefetch microbatch 38/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:39 INFO [dataloader] prefetch microbatch 39/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:40 INFO [dataloader] prefetch microbatch 40/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:41 INFO [dataloader] prefetch microbatch 41/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:42 INFO [dataloader] prefetch microbatch 42/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:43 INFO [dataloader] prefetch microbatch 43/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:44 INFO [dataloader] prefetch microbatch 44/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:45 INFO [dataloader] prefetch microbatch 45/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:46 INFO [dataloader] prefetch microbatch 46/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:47 INFO [dataloader] prefetch microbatch 47/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:48 INFO [dataloader] prefetch microbatch 48/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:49 INFO [dataloader] prefetch microbatch 49/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:50 INFO [dataloader] prefetch microbatch 50/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:51 INFO [dataloader] prefetch microbatch 51/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:52 INFO [dataloader] prefetch microbatch 52/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:53 INFO [dataloader] prefetch microbatch 53/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:54 INFO [dataloader] prefetch microbatch 54/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:55 INFO [dataloader] prefetch microbatch 55/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:56 INFO [dataloader] prefetch microbatch 56/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:57 INFO [dataloader] prefetch microbatch 57/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:58 INFO [dataloader] prefetch microbatch 58/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:59 INFO [dataloader] prefetch microbatch 59/60 rank=0 device=cuda:0 ok[0m
+[90m2026-12-30 10:03:00 INFO [dataloader] prefetch microbatch 60/60 rank=0 device=cuda:0 ok[0m
+[36mEpoch 3/3:   2%|          | 2/100 [00:00<00:09, 10.0it/s, loss=2.2890][0m[36mEpoch 3/3:   4%|          | 4/100 [00:00<00:09, 10.0it/s, loss=2.2590][0m[36mEpoch 3/3:   6%|          | 6/100 [00:00<00:09, 10.0it/s, loss=2.2290][0m[36mEpoch 3/3:   8%|          | 8/100 [00:00<00:09, 10.0it/s, loss=2.1990][0m[36mEpoch 3/3:  10%|█         | 10/100 [00:01<00:09, 10.0it/s, loss=2.1690][0m[36mEpoch 3/3:  12%|█         | 12/100 [00:01<00:08, 10.0it/s, loss=2.1390][0m[36mEpoch 3/3:  14%|█         | 14/100 [00:01<00:08, 10.0it/s, loss=2.1090][0m[36mEpoch 3/3:  16%|█         | 16/100 [00:01<00:08, 10.0it/s, loss=2.0790][0m[36mEpoch 3/3:  18%|█         | 18/100 [00:01<00:08, 10.0it/s, loss=2.0490][0m[36mEpoch 3/3:  20%|██        | 20/100 [00:02<00:08, 10.0it/s, loss=2.0190][0m[36mEpoch 3/3:  22%|██        | 22/100 [00:02<00:07, 10.0it/s, loss=1.9890][0m[36mEpoch 3/3:  24%|██        | 24/100 [00:02<00:07, 10.0it/s, loss=1.9590][0m[36mEpoch 3/3:  26%|██        | 26/100 [00:02<00:07, 10.0it/s, loss=1.9290][0m[36mEpoch 3/3:  28%|██        | 28/100 [00:02<00:07, 10.0it/s, loss=1.8990][0m[36mEpoch 3/3:  30%|███       | 30/100 [00:03<00:07, 10.0it/s, loss=1.8690][0m[36mEpoch 3/3:  32%|███       | 32/100 [00:03<00:06, 10.0it/s, loss=1.8390][0m[36mEpoch 3/3:  34%|███       | 34/100 [00:03<00:06, 10.0it/s, loss=1.8090][0m[36mEpoch 3/3:  36%|███       | 36/100 [00:03<00:06, 10.0it/s, loss=1.7790][0m[36mEpoch 3/3:  38%|███       | 38/100 [00:03<00:06, 10.0it/s, loss=1.7490][0m[36mEpoch 3/3:  40%|████      | 40/100 [00:04<00:06, 10.0it/s, loss=1.7190][0m[36mEpoch 3/3:  42%|████      | 42/100 [00:04<00:05, 10.0it/s, loss=1.6890][0m[36mEpoch 3/3:  44%|████      | 44/100 [00:04<00:05, 10.0it/s, loss=1.6590][0m[36mEpoch 3/3:  46%|████      | 46/100 [00:04<00:05, 10.0it/s, loss=1.6290][0m[36mEpoch 3/3:  48%|████      | 48/100 [00:04<00:05, 10.0it/s, loss=1.5990][0m[36mEpoch 3/3:  50%|█████     | 50/100 [00:05<00:05, 10.0it/s, loss=1.5690][0m[36mEpoch 3/3:  52%|█████     | 52/100 [00:05<00:04, 10.0it/s, loss=1.5390][0m[36mEpoch 3/3:  54%|█████     | 54/100 [00:05<00:04, 10.0it/s, loss=1.5090][0m[36mEpoch 3/3:  56%|█████     | 56/100 [00:05<00:04, 10.0it/s, loss=1.4790][0m[36mEpoch 3/3:  58%|█████     | 58/100 [00:05<00:04, 10.0it/s, loss=1.4490][0m[36mEpoch 3/3:  60%|██████    | 60/100 [00:06<00:04, 10.0it/s, loss=1.4190][0m[36mEpoch 3/3:  62%|██████    | 62/100 [00:06<00:03, 10.0it/s, loss=1.3890][0m[36mEpoch 3/3:  64%|██████    | 64/100 [00:06<00:03, 10.0it/s, loss=1.3590][0m[36mEpoch 3/3:  66%|██████    | 66/100 [00:06<00:03, 10.0it/s, loss=1.3290][0m[36mEpoch 3/3:  68%|██████    | 68/100 [00:06<00:03, 10.0it/s, loss=1.2990][0m[36mEpoch 3/3:  70%|███████   | 70/100 [00:07<00:03, 10.0it/s, loss=1.2690][0m[36mEpoch 3/3:  72%|███████   | 72/100 [00:07<00:02, 10.0it/s, loss=1.2390][0m[36mEpoch 3/3:  74%|███████   | 74/100 [00:07<00:02, 10.0it/s, loss=1.2090][0m[36mEpoch 3/3:  76%|███████   | 76/100 [00:07<00:02, 10.0it/s, loss=1.1790][0m[36mEpoch 3/3:  78%|███████   | 78/100 [00:07<00:02, 10.0it/s, loss=1.1490][0m[36mEpoch 3/3:  80%|████████  | 80/100 [00:08<00:02, 10.0it/s, loss=1.1190][0m[36mEpoch 3/3:  82%|████████  | 82/100 [00:08<00:01, 10.0it/s, loss=1.0890][0m[36mEpoch 3/3:  84%|████████  | 84/100 [00:08<00:01, 10.0it/s, loss=1.0590][0m[36mEpoch 3/3:  86%|████████  | 86/100 [00:08<00:01, 10.0it/s, loss=1.0290][0m[36mEpoch 3/3:  88%|████████  | 88/100 [00:08<00:01, 10.0it/s, loss=0.9990][0m[36mEpoch 3/3:  90%|█████████ | 90/100 [00:09<00:01, 10.0it/s, loss=0.9690][0m[36mEpoch 3/3:  92%|█████████ | 92/100 [00:09<00:00, 10.0it/s, loss=0.9390][0m[36mEpoch 3/3:  94%|█████████ | 94/100 [00:09<00:00, 10.0it/s, loss=0.9090][0m[36mEpoch 3/3:  96%|█████████ | 96/100 [00:09<00:00, 10.0it/s, loss=0.8790][0m[36mEpoch 3/3:  98%|█████████ | 98/100 [00:09<00:00, 10.0it/s, loss=0.8490][0m[32mEpoch 3/3: 100%|██████████| 100/100 [00:10<00:00, 10.0it/s, step=300, loss=0.8190, acc=0.824][0m[K
+]8;;https://example.internal/runs/01\Epoch 3/3 completed]8;;\

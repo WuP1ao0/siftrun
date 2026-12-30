@@ -1,0 +1,87 @@
+{
+  "eval_schema_version": 1,
+  "float_tolerance": 1e-6,
+  "cases": [
+    {
+      "case_id": "01_pytorch_tqdm_noisy",
+      "log_file": "logs/01_pytorch_tqdm_noisy.log",
+      "required_preserved_substrings": [
+        "Epoch 3/3 completed"
+      ],
+      "expected_metrics": [
+        { "name": "loss", "step": 100, "epoch": 1, "value_f64": 2.3415, "special_value": null, "is_anomaly": false },
+        { "name": "acc", "step": 100, "epoch": 1, "value_f64": 0.412, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 200, "epoch": 2, "value_f64": 1.482, "special_value": null, "is_anomaly": false },
+        { "name": "acc", "step": 200, "epoch": 2, "value_f64": 0.635, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 300, "epoch": 3, "value_f64": 0.819, "special_value": null, "is_anomaly": false },
+        { "name": "acc", "step": 300, "epoch": 3, "value_f64": 0.824, "special_value": null, "is_anomaly": false }
+      ]
+    },
+    {
+      "case_id": "02_hf_trainer_json_metrics",
+      "log_file": "logs/02_hf_trainer_json_metrics.log",
+      "required_preserved_substrings": [
+        "BertForSequenceClassification"
+      ],
+      "expected_metrics": [
+        { "name": "loss", "step": 50, "epoch": 1, "value_f64": 1.124, "special_value": null, "is_anomaly": false },
+        { "name": "learning_rate", "step": 50, "epoch": 1, "value_f64": 0.00005, "special_value": null, "is_anomaly": false },
+        { "name": "eval_loss", "step": 100, "epoch": 1, "value_f64": 0.842, "special_value": null, "is_anomaly": false },
+        { "name": "eval_f1", "step": 100, "epoch": 1, "value_f64": 0.831, "special_value": null, "is_anomaly": false },
+        { "name": "learning_rate", "step": 100, "epoch": 1, "value_f64": 0.000042, "special_value": null, "is_anomaly": false },
+        { "name": "eval_loss", "step": 150, "epoch": 2, "value_f64": 0.615, "special_value": null, "is_anomaly": false },
+        { "name": "eval_f1", "step": 150, "epoch": 2, "value_f64": 0.894, "special_value": null, "is_anomaly": false },
+        { "name": "learning_rate", "step": 150, "epoch": 2, "value_f64": 0.000025, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 200, "epoch": 2, "value_f64": 0.498, "special_value": null, "is_anomaly": false },
+        { "name": "grad_norm", "step": 200, "epoch": 2, "value_f64": 0.912, "special_value": null, "is_anomaly": false },
+        { "name": "learning_rate", "step": 200, "epoch": 2, "value_f64": 0.00001, "special_value": null, "is_anomaly": false }
+      ]
+    },
+    {
+      "case_id": "03_cuda_oom_traceback",
+      "log_file": "logs/03_cuda_oom_traceback.log",
+      "required_preserved_substrings": [
+        "Traceback (most recent call last):",
+        "File \"/workspace/train.py\", line 214, in train_step",
+        "torch.cuda.OutOfMemoryError"
+      ],
+      "expected_metrics": [
+        { "name": "loss", "step": 50, "epoch": 1, "value_f64": 1.802, "special_value": null, "is_anomaly": false }
+      ]
+    },
+    {
+      "case_id": "04_nan_divergence_table",
+      "log_file": "logs/04_nan_divergence_table.log",
+      "required_preserved_substrings": [
+        "NaN detected"
+      ],
+      "expected_metrics": [
+        { "name": "loss", "step": 100, "epoch": 1, "value_f64": 1.425, "special_value": null, "is_anomaly": false },
+        { "name": "grad_norm", "step": 100, "epoch": 1, "value_f64": 1.82, "special_value": null, "is_anomaly": false },
+        { "name": "val_acc", "step": 100, "epoch": 1, "value_f64": 64.2, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 150, "epoch": 2, "value_f64": 0.912, "special_value": null, "is_anomaly": false },
+        { "name": "grad_norm", "step": 150, "epoch": 2, "value_f64": 2.15, "special_value": null, "is_anomaly": false },
+        { "name": "val_acc", "step": 150, "epoch": 2, "value_f64": 75.8, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 200, "epoch": 2, "value_f64": null, "special_value": "nan", "is_anomaly": true },
+        { "name": "grad_norm", "step": 200, "epoch": 2, "value_f64": null, "special_value": "pos_inf", "is_anomaly": true },
+        { "name": "val_acc", "step": 200, "epoch": 2, "value_f64": null, "special_value": "neg_inf", "is_anomaly": true },
+        { "name": "loss", "step": 205, "epoch": 2, "value_f64": 25000000.0, "special_value": null, "is_anomaly": true }
+      ]
+    },
+    {
+      "case_id": "05_stress_2mb_repetitive",
+      "log_file": "logs/05_stress_2mb_repetitive.log",
+      "required_preserved_substrings": [
+        "panicked at crates/train/src/main.rs:91:5:",
+        "index out of bounds"
+      ],
+      "expected_metrics": [
+        { "name": "loss", "step": 1000, "epoch": 1, "value_f64": 0.954, "special_value": null, "is_anomaly": false },
+        { "name": "acc", "step": 1000, "epoch": 1, "value_f64": 78.4, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 2000, "epoch": 2, "value_f64": 0.612, "special_value": null, "is_anomaly": false },
+        { "name": "acc", "step": 2000, "epoch": 2, "value_f64": 88.1, "special_value": null, "is_anomaly": false },
+        { "name": "loss", "step": 2500, "epoch": 2, "value_f64": 0.588, "special_value": null, "is_anomaly": false }
+      ]
+    }
+  ]
+}

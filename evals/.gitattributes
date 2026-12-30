@@ -1,0 +1,5 @@
+*.log -text
+*.json text eol=lf
+*.jsonl text eol=lf
+MANIFEST.sha256 text eol=lf
+.gitattributes text eol=lf

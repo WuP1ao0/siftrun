@@ -1,0 +1,71 @@
+{
+  "eval_schema_version": 1,
+  "scenarios": [
+    {
+      "scenario_id": "R01_timeout_kill",
+      "test_name": "r01_timeout_kill",
+      "fault_type": "command_timeout",
+      "injection": "Submit a long-running local subprocess with timeout_secs = 1.",
+      "expected_assertions": [
+        "Experiment transitions to timed_out",
+        "Child process is terminated cleanly",
+        "experiment_events records the timed_out transition"
+      ]
+    },
+    {
+      "scenario_id": "R02_manual_cancel",
+      "test_name": "r02_manual_cancel",
+      "fault_type": "manual_cancel",
+      "injection": "Submit a long-running local subprocess and invoke exp_control(cancel) while running.",
+      "expected_assertions": [
+        "Experiment transitions to cancelled",
+        "Child process exits within 2 seconds",
+        "Returned response envelope is <= 4096 bytes"
+      ]
+    },
+    {
+      "scenario_id": "R03_crash_orphan_recovery",
+      "test_name": "r03_crash_orphan_recovery",
+      "fault_type": "crash_orphan_recovery",
+      "injection": "Pre-seed SQLite with a stale running experiment whose PID does not exist, run recover_orphans, and retry.",
+      "expected_assertions": [
+        "Stale running experiment transitions to orphaned with recovery_count incremented",
+        "experiment_events records the orphaned transition",
+        "exp_control(retry) spawns a new experiment that completes with succeeded"
+      ]
+    },
+    {
+      "scenario_id": "R04_auditor_missing_degrade",
+      "test_name": "r04_auditor_missing_degrade",
+      "fault_type": "auditor_unavailable",
+      "injection": "Submit an experiment with run_audit = true against NoopPaperAuditor and require_audit = false.",
+      "expected_assertions": [
+        "exp_submit does not fail and returns envelope status degraded",
+        "audit_summary.verdict is unavailable",
+        "Experiment executes and finishes with succeeded"
+      ]
+    },
+    {
+      "scenario_id": "R05_auditor_timeout_degrade",
+      "test_name": "r05_auditor_timeout_degrade",
+      "fault_type": "auditor_timeout",
+      "injection": "Submit an experiment with run_audit = true against SlowTimeoutAuditor exceeding audit_timeout_ms.",
+      "expected_assertions": [
+        "Audit is interrupted within the timeout window without blocking submission",
+        "Envelope status is degraded with audit_summary.verdict = unavailable and degraded_reason = audit_timeout",
+        "Experiment executes and finishes with succeeded"
+      ]
+    },
+    {
+      "scenario_id": "R06_envelope_overflow_guard",
+      "test_name": "r06_envelope_overflow_guard",
+      "fault_type": "envelope_overflow",
+      "injection": "Persist high-entropy uncompressible log chunks and 64 audit findings, then query log_and_metrics and workspace_status.",
+      "expected_assertions": [
+        "Serialized response JSON is strictly <= 4096 UTF-8 bytes",
+        "truncated is true with truncation_meta.total_bytes > 4096",
+        "truncation_meta.artifact_ref points to the persisted raw log artifact"
+      ]
+    }
+  ]
+}

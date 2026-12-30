@@ -87,10 +87,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run immutable RSI eval gate
         shell: bash
-        run: |
-          if [ -f scripts/rsi_eval.sh ]; then
-            bash scripts/rsi_eval.sh --verify-gates
-          else
-            echo "rsi_eval.sh pending T5b-eval bootstrap"
-            exit 0
-          fi
+        run: bash scripts/rsi_eval.sh --verify-gates
