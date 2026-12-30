@@ -1,0 +1,658 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use siftrun_core::{
+    CancelToken, CommandExecutor, ErrorCode, ExecRequest, ExecTargetKind, ExecTargetSpec,
+    ExecTermination, ExperimentId, LogStream, LogStreamSink,
+};
+use siftrun_exec::{
+    LocalExecutor, build_remote_exec_command, posix_shell_quote, resolve_workspace_cwd,
+};
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, Box<dyn Error>> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "siftrun_exec_{prefix}_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    stdout: Mutex<Vec<u8>>,
+    stderr: Mutex<Vec<u8>>,
+    pids: Mutex<Vec<u32>>,
+}
+
+impl RecordingSink {
+    fn stdout_string(&self) -> String {
+        let guard = match self.stdout.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    fn stderr_string(&self) -> String {
+        let guard = match self.stderr.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    fn recorded_pids(&self) -> Vec<u32> {
+        let guard = match self.pids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+}
+
+impl LogStreamSink for RecordingSink {
+    fn on_chunk(&self, stream: LogStream, bytes: &[u8]) {
+        let target = match stream {
+            LogStream::Stdout => &self.stdout,
+            LogStream::Stderr => &self.stderr,
+        };
+        let mut guard = match target.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.extend_from_slice(bytes);
+    }
+
+    fn on_pid(&self, pid: u32) {
+        let mut guard = match self.pids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push(pid);
+    }
+}
+
+fn build_test_runtime() -> Result<tokio::runtime::Runtime, Box<dyn Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(rt)
+}
+
+fn find_python_binary() -> Option<String> {
+    let candidates = if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    };
+    for candidate in candidates {
+        let ok = StdCommand::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn build_echo_both_streams_command(
+    stdout_payload: &str,
+    stderr_payload: &str,
+    env_key: &str,
+) -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        let script = format!(
+            "import os,sys; sys.stdout.write(sys.argv[1] + '|' + os.environ.get('{env_key}', '')); sys.stderr.write(sys.argv[2])"
+        );
+        return vec![
+            python,
+            "-c".to_owned(),
+            script,
+            stdout_payload.to_owned(),
+            stderr_payload.to_owned(),
+        ];
+    }
+
+    #[cfg(unix)]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("printf '%s|%s' \"$1\" \"${env_key}\"; printf '%s' \"$2\" >&2"),
+            "--".to_owned(),
+            stdout_payload.to_owned(),
+            stderr_payload.to_owned(),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            format!(
+                "param($a,$b); [Console]::Out.Write(($a + '|' + [Environment]::GetEnvironmentVariable('{env_key}'))); [Console]::Error.Write($b)"
+            ),
+            stdout_payload.to_owned(),
+            stderr_payload.to_owned(),
+        ]
+    }
+}
+
+fn build_long_running_command() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        vec!["sleep".to_owned(), "30".to_owned()]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "ping".to_owned(),
+            "-n".to_owned(),
+            "30".to_owned(),
+            "127.0.0.1".to_owned(),
+        ]
+    }
+}
+
+#[test]
+fn local_executor_runs_argv_without_shell_injection_and_captures_both_streams()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("local_streams")?;
+    let nested = workspace.path().join("sub_run");
+    std::fs::create_dir_all(&nested)?;
+
+    let injected_stdout = "literal; echo SHELL_INJECTED && $(uname) | cat `id`";
+    let injected_stderr = "err_literal; echo ERR_INJECTED & %PATH%";
+    let env_key = "SIFTRUN_EXEC_UNIT_ENV";
+    let env_val = "ok_value_42";
+
+    let mut env = BTreeMap::new();
+    env.insert(env_key.to_owned(), env_val.to_owned());
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_local_streams")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: "sub_run".to_owned(),
+        command: build_echo_both_streams_command(injected_stdout, injected_stderr, env_key),
+        env,
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    assert_eq!(executor.target_kind(), ExecTargetKind::Local);
+
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink_dyn))?;
+
+    assert_eq!(outcome.termination, ExecTermination::Completed);
+    assert_eq!(outcome.exit_code, Some(0));
+    let pid = outcome.os_pid.ok_or("expected spawned child pid")?;
+    assert_eq!(sink.recorded_pids(), vec![pid]);
+
+    let captured_stdout = sink.stdout_string();
+    let captured_stderr = sink.stderr_string();
+    assert_eq!(captured_stdout, format!("{injected_stdout}|{env_val}"));
+    assert_eq!(captured_stderr, injected_stderr);
+    assert!(!captured_stdout.contains("SHELL_INJECTED\n"));
+    Ok(())
+}
+
+#[test]
+fn local_executor_rejects_cwd_path_traversal_outside_workspace() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let parent = TempDirGuard::new("traversal_root")?;
+    let workspace = parent.path().join("workspace");
+    let outside = parent.path().join("outside_secret");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::create_dir_all(&outside)?;
+
+    let executor = LocalExecutor::new();
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+
+    for bad_cwd in [
+        "../outside_secret",
+        "nested/../../outside_secret",
+        "/etc",
+        "C:\\Windows",
+    ] {
+        let req = ExecRequest {
+            exp_id: ExperimentId::new("exp_traversal")?,
+            workspace_root: workspace.clone(),
+            cwd_rel: bad_cwd.to_owned(),
+            command: build_long_running_command(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 10,
+        };
+        let err = rt
+            .block_on(executor.execute(&req, CancelToken::new(), Arc::clone(&sink)))
+            .err()
+            .ok_or("expected traversal error")?;
+        assert_eq!(err.code(), ErrorCode::PathTraversalDenied);
+    }
+
+    let symlink_path = workspace.join("escape_link");
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&outside, &symlink_path).is_ok();
+    #[cfg(windows)]
+    let symlink_created = std::os::windows::fs::symlink_dir(&outside, &symlink_path).is_ok();
+
+    if symlink_created {
+        let err = resolve_workspace_cwd(&workspace, "escape_link")
+            .err()
+            .ok_or("expected symlink escape denial")?;
+        assert_eq!(err.code(), ErrorCode::PathTraversalDenied);
+
+        let req = ExecRequest {
+            exp_id: ExperimentId::new("exp_symlink_escape")?,
+            workspace_root: workspace,
+            cwd_rel: "escape_link".to_owned(),
+            command: build_long_running_command(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 10,
+        };
+        let exec_err = rt
+            .block_on(executor.execute(&req, CancelToken::new(), sink))
+            .err()
+            .ok_or("expected symlink escape denial from LocalExecutor")?;
+        assert_eq!(exec_err.code(), ErrorCode::PathTraversalDenied);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn local_executor_terminates_process_on_timeout() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("timeout")?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_timeout")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_long_running_command(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 1,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+    let start = Instant::now();
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink))?;
+    let wall = start.elapsed();
+
+    assert_eq!(outcome.termination, ExecTermination::TimedOut);
+    assert_eq!(outcome.exit_code, None);
+    assert!(outcome.os_pid.is_some());
+    assert!(wall < Duration::from_secs(10));
+    Ok(())
+}
+
+#[test]
+fn local_executor_terminates_process_on_cancel_token() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("cancel")?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_cancel")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_long_running_command(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+
+    let start = Instant::now();
+    let outcome = rt.block_on(async {
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+        let result = executor.execute(&req, cancel, sink).await;
+        let _ = cancel_task.await;
+        result
+    })?;
+    let wall = start.elapsed();
+
+    assert_eq!(outcome.termination, ExecTermination::Cancelled);
+    assert_eq!(outcome.exit_code, None);
+    assert!(outcome.os_pid.is_some());
+    assert!(wall < Duration::from_secs(10));
+    Ok(())
+}
+
+#[test]
+fn local_executor_honors_pre_cancelled_token_and_validates_inputs() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("local_validation")?;
+    let executor = LocalExecutor::new();
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+
+    let pre_cancelled = CancelToken::new();
+    pre_cancelled.cancel();
+    let req_cancel = ExecRequest {
+        exp_id: ExperimentId::new("exp_pre_cancel")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_long_running_command(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 10,
+    };
+    let outcome = rt.block_on(executor.execute(&req_cancel, pre_cancelled, Arc::clone(&sink)))?;
+    assert_eq!(outcome.termination, ExecTermination::Cancelled);
+    assert_eq!(outcome.os_pid, None);
+
+    let req_empty = ExecRequest {
+        exp_id: ExperimentId::new("exp_empty_cmd")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: Vec::new(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 10,
+    };
+    let err_empty = rt
+        .block_on(executor.execute(&req_empty, CancelToken::new(), Arc::clone(&sink)))
+        .err()
+        .ok_or("expected empty command rejection")?;
+    assert_eq!(err_empty.code(), ErrorCode::InvalidInput);
+
+    let req_wrong_target = ExecRequest {
+        exp_id: ExperimentId::new("exp_wrong_target")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_long_running_command(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Ssh {
+            profile: "gpu".to_owned(),
+        },
+        timeout_secs: 10,
+    };
+    let err_target = rt
+        .block_on(executor.execute(&req_wrong_target, CancelToken::new(), sink))
+        .err()
+        .ok_or("expected target mismatch error")?;
+    assert_eq!(err_target.code(), ErrorCode::InvalidInput);
+    Ok(())
+}
+
+#[test]
+fn local_executor_streams_large_concurrent_output_and_nonzero_exit() -> Result<(), Box<dyn Error>> {
+    let Some(python) = find_python_binary() else {
+        return Ok(());
+    };
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("large_streams")?;
+
+    let script = "import sys; chunk = 'X' * 4096; err_chunk = 'E' * 4096\nfor _ in range(32):\n    sys.stdout.write(chunk)\n    sys.stderr.write(err_chunk)\nsys.stdout.flush()\nsys.stderr.flush()\nsys.exit(7)\n";
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_large_streams")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: vec![python, "-c".to_owned(), script.to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink_dyn))?;
+
+    assert_eq!(outcome.termination, ExecTermination::Completed);
+    assert_eq!(outcome.exit_code, Some(7));
+    assert_eq!(sink.stdout_string().len(), 4096 * 32);
+    assert_eq!(sink.stderr_string().len(), 4096 * 32);
+    Ok(())
+}
+
+#[test]
+fn ssh_command_quoting_escapes_metacharacters_safely() -> Result<(), Box<dyn Error>> {
+    assert_eq!(posix_shell_quote("")?, "''");
+    assert_eq!(posix_shell_quote("plain")?, "'plain'");
+    assert_eq!(posix_shell_quote("it's")?, "'it'\\''s'");
+    assert_eq!(posix_shell_quote("'")?, "''\\'''");
+    assert_eq!(
+        posix_shell_quote("$(rm -rf /); echo `id` | $HOME \"q\" \\ * ?")?,
+        "'$(rm -rf /); echo `id` | $HOME \"q\" \\ * ?'"
+    );
+    assert_eq!(
+        posix_shell_quote("bad\0nul").err().map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert("CUDA_VISIBLE_DEVICES".to_owned(), "0,1".to_owned());
+    env.insert("PROMPT_TAG".to_owned(), "o'brien; $(whoami)".to_owned());
+
+    let cmd = vec![
+        "python3".to_owned(),
+        "train.py".to_owned(),
+        "--note".to_owned(),
+        "a; rm -rf / && 'quoted'".to_owned(),
+    ];
+
+    let built = build_remote_exec_command("/workspace/siftrun", "runs/exp_1", &env, &cmd)?;
+    assert_eq!(
+        built,
+        "cd -- '/workspace/siftrun/runs/exp_1' && export CUDA_VISIBLE_DEVICES='0,1' PROMPT_TAG='o'\\''brien; $(whoami)' && exec -- 'python3' 'train.py' '--note' 'a; rm -rf / && '\\''quoted'\\'''"
+    );
+
+    let mut bad_env = BTreeMap::new();
+    bad_env.insert("BAD;KEY".to_owned(), "1".to_owned());
+    assert_eq!(
+        build_remote_exec_command("/workspace", ".", &bad_env, &cmd)
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    assert_eq!(
+        build_remote_exec_command("/workspace", "../escape", &BTreeMap::new(), &cmd)
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::PathTraversalDenied)
+    );
+
+    Ok(())
+}
+
+#[cfg(feature = "ssh")]
+#[test]
+fn ssh_executor_feature_compiles_and_rejects_invalid_profile_cleanly() -> Result<(), Box<dyn Error>>
+{
+    use siftrun_core::SshProfileConfig;
+    use siftrun_exec::{
+        HostKeyDecision, HostKeyVerifier, KnownHostsFileVerifier, SSH_FEATURE_ENABLED, SshExecutor,
+    };
+
+    const { assert!(SSH_FEATURE_ENABLED) };
+
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("ssh_invalid_profile")?;
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "broken_host".to_owned(),
+        SshProfileConfig {
+            host: "   ".to_owned(),
+            port: 22,
+            user: "researcher".to_owned(),
+            key_path: workspace.path().join("id_ed25519"),
+            known_hosts_path: workspace.path().join("known_hosts"),
+            remote_workdir: "/workspace".to_owned(),
+        },
+    );
+    profiles.insert(
+        "missing_key".to_owned(),
+        SshProfileConfig {
+            host: "gpu.example.internal".to_owned(),
+            port: 22,
+            user: "researcher".to_owned(),
+            key_path: workspace.path().join("does_not_exist_id_ed25519"),
+            known_hosts_path: workspace.path().join("known_hosts"),
+            remote_workdir: "/workspace".to_owned(),
+        },
+    );
+
+    let executor = SshExecutor::new(profiles);
+    assert_eq!(executor.target_kind(), ExecTargetKind::Ssh);
+
+    let req_missing_profile = ExecRequest {
+        exp_id: ExperimentId::new("exp_ssh_missing")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: vec!["echo".to_owned(), "hi".to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Ssh {
+            profile: "nonexistent".to_owned(),
+        },
+        timeout_secs: 30,
+    };
+    let err_missing = rt
+        .block_on(executor.execute(&req_missing_profile, CancelToken::new(), Arc::clone(&sink)))
+        .err()
+        .ok_or("expected missing ssh profile error")?;
+    assert_eq!(err_missing.code(), ErrorCode::NotFound);
+
+    let req_broken_host = ExecRequest {
+        exp_id: ExperimentId::new("exp_ssh_broken_host")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: vec!["echo".to_owned(), "hi".to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Ssh {
+            profile: "broken_host".to_owned(),
+        },
+        timeout_secs: 30,
+    };
+    let err_broken = rt
+        .block_on(executor.execute(&req_broken_host, CancelToken::new(), Arc::clone(&sink)))
+        .err()
+        .ok_or("expected invalid ssh host error")?;
+    assert_eq!(err_broken.code(), ErrorCode::InvalidInput);
+
+    let req_missing_key = ExecRequest {
+        exp_id: ExperimentId::new("exp_ssh_missing_key")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: vec!["echo".to_owned(), "hi".to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Ssh {
+            profile: "missing_key".to_owned(),
+        },
+        timeout_secs: 30,
+    };
+    let err_key = rt
+        .block_on(executor.execute(&req_missing_key, CancelToken::new(), Arc::clone(&sink)))
+        .err()
+        .ok_or("expected missing key failure")?;
+    assert_eq!(err_key.code(), ErrorCode::ExecutionFailure);
+
+    let req_wrong_target = ExecRequest {
+        exp_id: ExperimentId::new("exp_ssh_wrong_target")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: vec!["echo".to_owned(), "hi".to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let err_wrong_target = rt
+        .block_on(executor.execute(&req_wrong_target, CancelToken::new(), sink))
+        .err()
+        .ok_or("expected wrong target error")?;
+    assert_eq!(err_wrong_target.code(), ErrorCode::InvalidInput);
+
+    let key_a_openssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl host-a@example";
+    let key_b_openssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN0itfGJ0lQ0n4M3z8x3K3m1M3e4H5m6N7p8Q9r0S1t2 host-b@example";
+    let key_a = russh::keys::PublicKey::from_openssh(key_a_openssh)?;
+    let key_b = russh::keys::PublicKey::from_openssh(key_b_openssh)?;
+    let server_key_a = russh::keys::PublicKeyOrCertificate::from(key_a);
+    let server_key_b = russh::keys::PublicKeyOrCertificate::from(key_b);
+
+    let verifier = KnownHostsFileVerifier;
+    let missing_known_hosts = workspace.path().join("no_known_hosts");
+    let decision_missing =
+        verifier.verify_host_key("gpu.internal", 22, &missing_known_hosts, &server_key_a)?;
+    assert!(matches!(decision_missing, HostKeyDecision::Reject { .. }));
+
+    let known_hosts_file = workspace.path().join("known_hosts");
+    std::fs::write(
+        &known_hosts_file,
+        format!("gpu.internal {key_a_openssh}\n[gpu.internal]:2222 {key_a_openssh}\n"),
+    )?;
+
+    let decision_known =
+        verifier.verify_host_key("gpu.internal", 22, &known_hosts_file, &server_key_a)?;
+    assert_eq!(decision_known, HostKeyDecision::Accept);
+
+    let decision_alt_port =
+        verifier.verify_host_key("gpu.internal", 2222, &known_hosts_file, &server_key_a)?;
+    assert_eq!(decision_alt_port, HostKeyDecision::Accept);
+
+    let decision_unknown_host =
+        verifier.verify_host_key("other.internal", 22, &known_hosts_file, &server_key_a)?;
+    assert!(matches!(
+        decision_unknown_host,
+        HostKeyDecision::Reject { .. }
+    ));
+
+    let decision_mismatch =
+        verifier.verify_host_key("gpu.internal", 22, &known_hosts_file, &server_key_b)?;
+    assert!(matches!(decision_mismatch, HostKeyDecision::Reject { .. }));
+
+    Ok(())
+}

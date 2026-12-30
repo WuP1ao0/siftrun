@@ -1,4 +1,18 @@
+pub mod local;
+pub mod path_guard;
+pub mod posix;
+#[cfg(feature = "ssh")]
+pub mod ssh;
+
 pub const CRATE_NAME: &str = "siftrun-exec";
 
 #[cfg(feature = "ssh")]
 pub const SSH_FEATURE_ENABLED: bool = true;
+
+pub use local::LocalExecutor;
+pub use path_guard::resolve_workspace_cwd;
+pub use posix::{build_remote_exec_command, is_valid_posix_env_key, posix_shell_quote};
+#[cfg(feature = "ssh")]
+pub use ssh::{
+    HostKeyDecision, HostKeyVerifier, KnownHostsFileVerifier, SshExecutor, validate_ssh_profile,
+};
