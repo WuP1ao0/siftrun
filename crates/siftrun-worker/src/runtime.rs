@@ -1,0 +1,1206 @@
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use siftrun_core::{
+    ArtifactRef, AuditMode, AuditRequest, AuditSummary, AuditVerdict, AuditorStatus, BoundedJson,
+    CancelToken, Clock, CommandExecutor, ControlAction, CoreError, DEFAULT_LOG_LIMIT,
+    DEFAULT_RECENT_LIMIT, ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination,
+    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord,
+    ExperimentStatus, ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
+    LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ID_LEN, MAX_LOG_LIMIT,
+    MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment, NewLogChunk,
+    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, WorkspaceRecord,
+    WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor, truncate_utf8_bytes,
+    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
+};
+use tokio::sync::Notify;
+
+use crate::config::WorkerConfig;
+
+const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
+const TOOL_EXP_SUBMIT: &str = "exp_submit";
+const TOOL_EXP_CONTROL: &str = "exp_control";
+const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
+const DEFAULT_SUBMIT_NEXT_HINT: &str =
+    "poll via exp_control(action=status) or inspect via log_and_metrics";
+const AUDIT_TIMEOUT_REASON: &str = "audit_timeout";
+const CANCEL_WAIT_TIMEOUT_MS: u64 = 1_500;
+const MAX_LINE_VIEW_BYTES: usize = 1_024;
+const MAX_ID_ALLOCATION_ATTEMPTS: u64 = 10_000;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[derive(Clone)]
+struct ActiveTaskEntry {
+    cancel_token: CancelToken,
+    finished: Arc<AtomicBool>,
+    done: Arc<Notify>,
+}
+
+struct ActiveTaskCleanup {
+    exp_id: ExperimentId,
+    active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
+    finished: Arc<AtomicBool>,
+    done: Arc<Notify>,
+}
+
+impl Drop for ActiveTaskCleanup {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.active_tasks);
+        guard.remove(&self.exp_id);
+        drop(guard);
+        self.finished.store(true, Ordering::Release);
+        self.done.notify_waiters();
+    }
+}
+
+struct StreamingLogSink {
+    exp_id: ExperimentId,
+    store: Arc<dyn ExperimentStore>,
+    log_processor: Arc<dyn LogProcessor>,
+    clock: Arc<dyn Clock>,
+    artifact_ref: Option<ArtifactRef>,
+    raw_log_path: Option<PathBuf>,
+    raw_file: Mutex<Option<std::fs::File>>,
+    seq: AtomicU64,
+}
+
+impl StreamingLogSink {
+    fn new(
+        exp_id: ExperimentId,
+        store: Arc<dyn ExperimentStore>,
+        log_processor: Arc<dyn LogProcessor>,
+        clock: Arc<dyn Clock>,
+        artifact_ref: Option<ArtifactRef>,
+        raw_log_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            exp_id,
+            store,
+            log_processor,
+            clock,
+            artifact_ref,
+            raw_log_path,
+            raw_file: Mutex::new(None),
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    fn append_raw_artifact(&self, bytes: &[u8]) {
+        let Some(path) = self.raw_log_path.as_ref() else {
+            return;
+        };
+        let mut guard = lock_unpoisoned(&self.raw_file);
+        if guard.is_none() {
+            if let Some(parent) = path.parent()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
+            match OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => *guard = Some(file),
+                Err(_) => return,
+            }
+        }
+        if let Some(file) = guard.as_mut() {
+            let _ = file.write_all(bytes);
+            let _ = file.flush();
+        }
+    }
+}
+
+impl LogStreamSink for StreamingLogSink {
+    fn on_chunk(&self, stream: LogStream, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.append_raw_artifact(bytes);
+        let processed = self.log_processor.process_chunk(stream, bytes);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let now_ms = self.clock.now_epoch_ms();
+        let new_chunk = NewLogChunk {
+            exp_id: self.exp_id.clone(),
+            stream: processed.stream,
+            seq,
+            raw_bytes: processed.raw_bytes,
+            compacted_bytes: processed.compacted_bytes,
+            raw_line_count: processed.raw_line_count,
+            compacted_line_count: processed.compacted_line_count,
+            has_fatal_trace: processed.has_fatal_trace,
+            content_text: processed.compacted_text,
+            artifact_ref: self.artifact_ref.clone(),
+            created_at_ms: now_ms,
+        };
+        let _ = self.store.append_log_chunk(&new_chunk);
+        if !processed.extracted_metrics.is_empty() {
+            let _ =
+                self.store
+                    .record_metrics(&self.exp_id, seq, now_ms, &processed.extracted_metrics);
+        }
+    }
+
+    fn on_pid(&self, pid: u32) {
+        let _ = self
+            .store
+            .set_experiment_pid(&self.exp_id, pid, self.clock.now_epoch_ms());
+    }
+}
+
+pub fn executors_from_iter<I>(executors: I) -> HashMap<ExecTargetKind, Arc<dyn CommandExecutor>>
+where
+    I: IntoIterator<Item = Arc<dyn CommandExecutor>>,
+{
+    let mut map = HashMap::new();
+    for executor in executors {
+        map.insert(executor.target_kind(), executor);
+    }
+    map
+}
+
+pub struct WorkerRuntime {
+    store: Arc<dyn ExperimentStore>,
+    executors: HashMap<ExecTargetKind, Arc<dyn CommandExecutor>>,
+    log_processor: Arc<dyn LogProcessor>,
+    auditor: Arc<dyn PaperAuditor>,
+    clock: Arc<dyn Clock>,
+    config: WorkerConfig,
+    active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
+    id_counter: AtomicU64,
+}
+
+impl WorkerRuntime {
+    pub fn new(
+        store: Arc<dyn ExperimentStore>,
+        executors: HashMap<ExecTargetKind, Arc<dyn CommandExecutor>>,
+        log_processor: Arc<dyn LogProcessor>,
+        auditor: Arc<dyn PaperAuditor>,
+        clock: Arc<dyn Clock>,
+        config: WorkerConfig,
+    ) -> Result<Self, CoreError> {
+        config.validate()?;
+        let now_ms = clock.now_epoch_ms();
+        let workspace_record = WorkspaceRecord {
+            workspace_id: config.workspace.workspace_id.clone(),
+            root_path: config.workspace_root.to_string_lossy().into_owned(),
+            config_version: config.workspace.config_version,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        store.ensure_workspace(&workspace_record)?;
+        Ok(Self {
+            store,
+            executors,
+            log_processor,
+            auditor,
+            clock,
+            config,
+            active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            id_counter: AtomicU64::new(1),
+        })
+    }
+
+    pub fn config(&self) -> &WorkerConfig {
+        &self.config
+    }
+
+    pub fn recover_orphans(&self) -> Result<Vec<ExperimentId>, CoreError> {
+        self.store.mark_stale_running_as_orphaned(
+            &self.config.workspace.workspace_id,
+            None,
+            "startup_orphan_recovery",
+            self.clock.now_epoch_ms(),
+        )
+    }
+
+    pub async fn wait_for_experiment(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<ExperimentRecord, CoreError> {
+        let maybe_entry = {
+            let guard = lock_unpoisoned(&self.active_tasks);
+            guard.get(exp_id).cloned()
+        };
+        if let Some(entry) = maybe_entry {
+            wait_for_entry(&entry).await;
+        }
+        self.store
+            .get_experiment(exp_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))
+    }
+
+    pub async fn shutdown(&self) {
+        let entries: Vec<ActiveTaskEntry> = {
+            let guard = lock_unpoisoned(&self.active_tasks);
+            guard.values().cloned().collect()
+        };
+        for entry in &entries {
+            entry.cancel_token.cancel();
+        }
+        for entry in &entries {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(CANCEL_WAIT_TIMEOUT_MS),
+                wait_for_entry(entry),
+            )
+            .await;
+        }
+    }
+
+    pub fn workspace_status(
+        &self,
+        request_id: RequestId,
+        input: WorkspaceStatusInput,
+    ) -> ResponseEnvelope<WorkspaceStatusData> {
+        match self.workspace_status_inner(input) {
+            Ok((data, degraded)) => {
+                if degraded {
+                    ResponseEnvelope::degraded(TOOL_WORKSPACE_STATUS, request_id, data)
+                } else {
+                    ResponseEnvelope::ok(TOOL_WORKSPACE_STATUS, request_id, data)
+                }
+            }
+            Err(err) => {
+                ResponseEnvelope::err(TOOL_WORKSPACE_STATUS, request_id, err.to_structured())
+            }
+        }
+    }
+
+    pub fn workspace_status_json(
+        &self,
+        request_id: RequestId,
+        input: WorkspaceStatusInput,
+    ) -> BoundedJson {
+        self.workspace_status(request_id, input).into_bounded_json()
+    }
+
+    fn workspace_status_inner(
+        &self,
+        input: WorkspaceStatusInput,
+    ) -> Result<(WorkspaceStatusData, bool), CoreError> {
+        let limit = validate_bounded_limit(
+            input.recent_limit,
+            DEFAULT_RECENT_LIMIT,
+            MAX_RECENT_LIMIT,
+            "recent_limit",
+        )?;
+        let workspace_id = &self.config.workspace.workspace_id;
+        let sqlite_schema_version = self.store.schema_version()?;
+        let counts = self.store.workspace_counts(workspace_id)?;
+        let recent_experiments = self.store.list_experiments(workspace_id, limit)?;
+        let auditor = AuditorStatus {
+            auditor_id: self.auditor.auditor_id().to_owned(),
+            available: self.auditor.is_available(),
+            mode: AuditMode::DeterministicStatic.as_str().to_owned(),
+        };
+        let degraded =
+            counts.orphaned > 0 || (self.config.workspace.require_audit && !auditor.available);
+        let data = WorkspaceStatusData {
+            workspace_id: workspace_id.clone(),
+            sqlite_schema_version,
+            config_version: self.config.workspace.config_version,
+            counts,
+            auditor,
+            recent_experiments,
+        };
+        Ok((data, degraded))
+    }
+
+    pub async fn submit_experiment(
+        &self,
+        request_id: RequestId,
+        input: ExpSubmitInput,
+    ) -> ResponseEnvelope<ExpSubmitData> {
+        match self.submit_experiment_inner(input).await {
+            Ok((data, degraded)) => {
+                if degraded {
+                    ResponseEnvelope::degraded(TOOL_EXP_SUBMIT, request_id, data)
+                } else {
+                    ResponseEnvelope::ok(TOOL_EXP_SUBMIT, request_id, data)
+                }
+            }
+            Err(err) => ResponseEnvelope::err(TOOL_EXP_SUBMIT, request_id, err.to_structured()),
+        }
+    }
+
+    pub async fn submit_experiment_json(
+        &self,
+        request_id: RequestId,
+        input: ExpSubmitInput,
+    ) -> BoundedJson {
+        self.submit_experiment(request_id, input)
+            .await
+            .into_bounded_json()
+    }
+
+    async fn submit_experiment_inner(
+        &self,
+        input: ExpSubmitInput,
+    ) -> Result<(ExpSubmitData, bool), CoreError> {
+        let name = validate_experiment_name(&input.name)?.to_owned();
+        if input.command.is_empty() || input.command[0].trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "command argv must not be empty".to_owned(),
+            ));
+        }
+        let cwd_rel = match input.cwd_rel.as_deref() {
+            Some(path) => validate_relative_path(path)?,
+            None => ".".to_owned(),
+        };
+        validate_env_map(&input.env)?;
+        let timeout_secs = validate_timeout_secs(
+            input
+                .timeout_secs
+                .unwrap_or(self.config.workspace.default_timeout_secs),
+        )?;
+        let idempotency_key = validate_optional_idempotency_key(input.idempotency_key)?;
+        validate_target_spec(&input.target)?;
+        let executor = self.executor_for_target(&input.target)?;
+
+        if let Some(ref key) = idempotency_key
+            && let Some(existing) = self
+                .store
+                .find_by_idempotency_key(&self.config.workspace.workspace_id, key)?
+        {
+            let audit_summary = self.store.get_latest_audit(&existing.exp_id)?;
+            return Ok((
+                ExpSubmitData {
+                    exp_id: existing.exp_id,
+                    status: existing.status,
+                    deduplicated: true,
+                    audit_summary,
+                    next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+                },
+                false,
+            ));
+        }
+
+        let run_audit = input.run_audit.unwrap_or(true);
+        let mut degraded = false;
+        let mut blocked_by_audit_fail = false;
+        let audit_summary = if run_audit {
+            let summary = self.run_pre_submit_audit(&cwd_rel).await;
+            match summary.verdict {
+                AuditVerdict::Unavailable => {
+                    if self.config.workspace.require_audit {
+                        let reason = summary
+                            .degraded_reason
+                            .clone()
+                            .unwrap_or_else(|| "auditor_unavailable".to_owned());
+                        return Err(CoreError::AuditorUnavailable(reason));
+                    }
+                    degraded = true;
+                }
+                AuditVerdict::Fail => {
+                    degraded = true;
+                    if self.config.workspace.require_audit {
+                        blocked_by_audit_fail = true;
+                    }
+                }
+                AuditVerdict::Pass | AuditVerdict::Warn => {}
+            }
+            Some(summary)
+        } else {
+            None
+        };
+
+        let exp_id = self.allocate_experiment_id()?;
+        let now_ms = self.clock.now_epoch_ms();
+        let new_exp = NewExperiment {
+            exp_id,
+            workspace_id: self.config.workspace.workspace_id.clone(),
+            name,
+            idempotency_key: idempotency_key.clone(),
+            command: input.command,
+            cwd_rel,
+            env: input.env,
+            target: input.target,
+            timeout_secs,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: now_ms,
+        };
+
+        let record = match self.store.create_experiment(&new_exp) {
+            Ok(created) => created,
+            Err(err) => {
+                if let Some(ref key) = idempotency_key
+                    && let Some(existing) = self
+                        .store
+                        .find_by_idempotency_key(&self.config.workspace.workspace_id, key)?
+                {
+                    let existing_audit = self.store.get_latest_audit(&existing.exp_id)?;
+                    return Ok((
+                        ExpSubmitData {
+                            exp_id: existing.exp_id,
+                            status: existing.status,
+                            deduplicated: true,
+                            audit_summary: existing_audit,
+                            next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(ref summary) = audit_summary {
+            self.store
+                .record_audit(&record.exp_id, summary, self.clock.now_epoch_ms())?;
+        }
+
+        if blocked_by_audit_fail {
+            let failed_record = self.store.transition_status(&StatusTransition {
+                exp_id: record.exp_id.clone(),
+                expected_from: ExperimentStatus::Queued,
+                to_status: ExperimentStatus::Failed,
+                reason: "audit_failed".to_owned(),
+                exit_code: None,
+                os_pid: None,
+                now_ms: self.clock.now_epoch_ms(),
+            })?;
+            return Ok((
+                ExpSubmitData {
+                    exp_id: failed_record.exp_id,
+                    status: failed_record.status,
+                    deduplicated: false,
+                    audit_summary,
+                    next_hint: "inspect audit_summary findings before retrying".to_owned(),
+                },
+                true,
+            ));
+        }
+
+        self.spawn_experiment_task(record.clone(), executor);
+
+        Ok((
+            ExpSubmitData {
+                exp_id: record.exp_id,
+                status: record.status,
+                deduplicated: false,
+                audit_summary,
+                next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+            },
+            degraded,
+        ))
+    }
+
+    async fn run_pre_submit_audit(&self, cwd_rel: &str) -> AuditSummary {
+        let target_path = if cwd_rel == "." {
+            self.config.workspace_root.clone()
+        } else {
+            self.config.workspace_root.join(cwd_rel)
+        };
+        let request = AuditRequest {
+            workspace_root: self.config.workspace_root.clone(),
+            target_paths: vec![target_path],
+            mode: AuditMode::DeterministicStatic,
+            timeout_ms: self.config.audit_timeout_ms,
+        };
+        let started_ms = self.clock.now_epoch_ms();
+        let timeout_duration = Duration::from_millis(self.config.audit_timeout_ms);
+        match tokio::time::timeout(timeout_duration, self.auditor.audit(&request)).await {
+            Ok(Ok(mut summary)) => {
+                summary.clamp_findings();
+                summary
+            }
+            Ok(Err(err)) => {
+                let elapsed_ms = self.elapsed_since(started_ms, 0);
+                AuditSummary::unavailable(self.auditor.auditor_id(), err.to_string(), elapsed_ms)
+            }
+            Err(_) => {
+                let elapsed_ms = self.elapsed_since(started_ms, self.config.audit_timeout_ms);
+                AuditSummary::unavailable(
+                    self.auditor.auditor_id(),
+                    AUDIT_TIMEOUT_REASON,
+                    elapsed_ms,
+                )
+            }
+        }
+    }
+
+    pub async fn control_experiment(
+        &self,
+        request_id: RequestId,
+        input: ExpControlInput,
+    ) -> ResponseEnvelope<ExpControlData> {
+        match self.control_experiment_inner(input).await {
+            Ok(data) => ResponseEnvelope::ok(TOOL_EXP_CONTROL, request_id, data),
+            Err(err) => ResponseEnvelope::err(TOOL_EXP_CONTROL, request_id, err.to_structured()),
+        }
+    }
+
+    pub async fn control_experiment_json(
+        &self,
+        request_id: RequestId,
+        input: ExpControlInput,
+    ) -> BoundedJson {
+        self.control_experiment(request_id, input)
+            .await
+            .into_bounded_json()
+    }
+
+    async fn control_experiment_inner(
+        &self,
+        input: ExpControlInput,
+    ) -> Result<ExpControlData, CoreError> {
+        let reason = validate_optional_reason(input.reason)?;
+        match input.action {
+            ControlAction::Status => {
+                let exp_id = require_exp_id(input.exp_id, "status")?;
+                let record = self.store.get_experiment(&exp_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("experiment not found: {exp_id}"))
+                })?;
+                let audit_summary = self.store.get_latest_audit(&exp_id)?;
+                Ok(ExpControlData {
+                    action: ControlAction::Status,
+                    exp_id: Some(record.exp_id),
+                    previous_status: Some(record.status),
+                    current_status: Some(record.status),
+                    new_exp_id: None,
+                    exit_code: record.exit_code,
+                    recovered_exp_ids: Vec::new(),
+                    audit_summary,
+                })
+            }
+            ControlAction::Cancel => {
+                let exp_id = require_exp_id(input.exp_id, "cancel")?;
+                let cancel_reason = reason.unwrap_or_else(|| "cancelled_by_user".to_owned());
+                self.cancel_experiment_inner(exp_id, cancel_reason).await
+            }
+            ControlAction::Retry => {
+                let exp_id = require_exp_id(input.exp_id, "retry")?;
+                self.retry_experiment_inner(exp_id)
+            }
+            ControlAction::RecoverOrphans => {
+                let recover_reason =
+                    reason.unwrap_or_else(|| "stale_running_recovered_as_orphaned".to_owned());
+                if let Some(ref target_id) = input.exp_id {
+                    let is_active = {
+                        let guard = lock_unpoisoned(&self.active_tasks);
+                        guard.contains_key(target_id)
+                    };
+                    if is_active {
+                        return Err(CoreError::InvalidStateTransition {
+                            from: ExperimentStatus::Running.to_string(),
+                            to: ExperimentStatus::Orphaned.to_string(),
+                            reason: "experiment is actively tracked by current worker runtime"
+                                .to_owned(),
+                        });
+                    }
+                }
+                let recovered = self.store.mark_stale_running_as_orphaned(
+                    &self.config.workspace.workspace_id,
+                    input.exp_id.as_ref(),
+                    &recover_reason,
+                    self.clock.now_epoch_ms(),
+                )?;
+                let (previous_status, current_status) = match input.exp_id.as_ref() {
+                    Some(target_id) if recovered.contains(target_id) => (
+                        Some(ExperimentStatus::Running),
+                        Some(ExperimentStatus::Orphaned),
+                    ),
+                    _ => (None, None),
+                };
+                Ok(ExpControlData {
+                    action: ControlAction::RecoverOrphans,
+                    exp_id: input.exp_id,
+                    previous_status,
+                    current_status,
+                    new_exp_id: None,
+                    exit_code: None,
+                    recovered_exp_ids: recovered,
+                    audit_summary: None,
+                })
+            }
+        }
+    }
+
+    async fn cancel_experiment_inner(
+        &self,
+        exp_id: ExperimentId,
+        reason: String,
+    ) -> Result<ExpControlData, CoreError> {
+        let existing = self
+            .store
+            .get_experiment(&exp_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))?;
+        let previous_status = existing.status;
+        if previous_status.is_terminal() {
+            return Err(CoreError::InvalidStateTransition {
+                from: previous_status.to_string(),
+                to: ExperimentStatus::Cancelled.to_string(),
+                reason: "cannot cancel an experiment in a terminal state".to_owned(),
+            });
+        }
+
+        let active_entry = {
+            let guard = lock_unpoisoned(&self.active_tasks);
+            guard.get(&exp_id).cloned()
+        };
+
+        if let Some(entry) = active_entry {
+            entry.cancel_token.cancel();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(CANCEL_WAIT_TIMEOUT_MS),
+                wait_for_entry(&entry),
+            )
+            .await;
+        }
+
+        let mut current = self
+            .store
+            .get_experiment(&exp_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))?;
+        if !current.status.is_terminal() {
+            let transition = StatusTransition {
+                exp_id: exp_id.clone(),
+                expected_from: current.status,
+                to_status: ExperimentStatus::Cancelled,
+                reason,
+                exit_code: current.exit_code,
+                os_pid: current.os_pid,
+                now_ms: self.clock.now_epoch_ms(),
+            };
+            match self.store.transition_status(&transition) {
+                Ok(updated) => current = updated,
+                Err(CoreError::InvalidStateTransition { .. }) => {
+                    if let Some(reloaded) = self.store.get_experiment(&exp_id)? {
+                        current = reloaded;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let audit_summary = self.store.get_latest_audit(&exp_id)?;
+        Ok(ExpControlData {
+            action: ControlAction::Cancel,
+            exp_id: Some(exp_id),
+            previous_status: Some(previous_status),
+            current_status: Some(current.status),
+            new_exp_id: None,
+            exit_code: current.exit_code,
+            recovered_exp_ids: Vec::new(),
+            audit_summary,
+        })
+    }
+
+    fn retry_experiment_inner(&self, exp_id: ExperimentId) -> Result<ExpControlData, CoreError> {
+        let original = self
+            .store
+            .get_experiment(&exp_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))?;
+        if !original.status.is_retryable() {
+            return Err(CoreError::InvalidStateTransition {
+                from: original.status.to_string(),
+                to: ExperimentStatus::Queued.to_string(),
+                reason: "only failed, cancelled, orphaned, or timed_out experiments can be retried"
+                    .to_owned(),
+            });
+        }
+        let executor = self.executor_for_target(&original.target)?;
+        let new_exp_id = self.allocate_experiment_id()?;
+        let new_exp = NewExperiment {
+            exp_id: new_exp_id,
+            workspace_id: original.workspace_id.clone(),
+            name: original.name.clone(),
+            idempotency_key: None,
+            command: original.command.clone(),
+            cwd_rel: original.cwd_rel.clone(),
+            env: original.env.clone(),
+            target: original.target.clone(),
+            timeout_secs: original.timeout_secs,
+            attempt_number: original.attempt_number.saturating_add(1),
+            parent_exp_id: Some(original.exp_id.clone()),
+            created_at_ms: self.clock.now_epoch_ms(),
+        };
+        let created = self.store.create_experiment(&new_exp)?;
+        let audit_summary = self.store.get_latest_audit(&original.exp_id)?;
+        if let Some(ref summary) = audit_summary {
+            self.store
+                .record_audit(&created.exp_id, summary, self.clock.now_epoch_ms())?;
+        }
+        self.spawn_experiment_task(created.clone(), executor);
+
+        Ok(ExpControlData {
+            action: ControlAction::Retry,
+            exp_id: Some(original.exp_id),
+            previous_status: Some(original.status),
+            current_status: Some(created.status),
+            new_exp_id: Some(created.exp_id),
+            exit_code: None,
+            recovered_exp_ids: Vec::new(),
+            audit_summary,
+        })
+    }
+
+    pub fn query_log_and_metrics(
+        &self,
+        request_id: RequestId,
+        input: LogAndMetricsInput,
+    ) -> ResponseEnvelope<LogAndMetricsData> {
+        match self.query_log_and_metrics_inner(input) {
+            Ok(data) => ResponseEnvelope::ok(TOOL_LOG_AND_METRICS, request_id, data),
+            Err(err) => {
+                ResponseEnvelope::err(TOOL_LOG_AND_METRICS, request_id, err.to_structured())
+            }
+        }
+    }
+
+    pub fn query_log_and_metrics_json(
+        &self,
+        request_id: RequestId,
+        input: LogAndMetricsInput,
+    ) -> BoundedJson {
+        self.query_log_and_metrics(request_id, input)
+            .into_bounded_json()
+    }
+
+    fn query_log_and_metrics_inner(
+        &self,
+        input: LogAndMetricsInput,
+    ) -> Result<LogAndMetricsData, CoreError> {
+        if self.store.get_experiment(&input.exp_id)?.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {}",
+                input.exp_id
+            )));
+        }
+        let limit = validate_bounded_limit(input.limit, DEFAULT_LOG_LIMIT, MAX_LOG_LIMIT, "limit")?;
+        let after_seq = match input.cursor.as_deref() {
+            Some(cursor) => Some(decode_seq_cursor(cursor)?),
+            None => None,
+        };
+        let compression = self.store.log_compression_stats(&input.exp_id)?;
+
+        let (chunks, metric_records) = match input.mode {
+            LogQueryMode::Summary => {
+                let chunks = self.store.list_log_chunks(
+                    &input.exp_id,
+                    input.stream,
+                    after_seq,
+                    limit,
+                    true,
+                )?;
+                let metrics = self.store.query_metrics(&MetricQuery {
+                    exp_id: input.exp_id.clone(),
+                    names: input.metric_names.clone(),
+                    limit,
+                })?;
+                (chunks, metrics)
+            }
+            LogQueryMode::Search => {
+                let query = input
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::InvalidInput("query is required for search mode".to_owned())
+                    })?;
+                let chunks = self.store.search_logs_fts(
+                    &input.exp_id,
+                    query,
+                    input.stream,
+                    after_seq,
+                    limit,
+                )?;
+                (chunks, Vec::new())
+            }
+            LogQueryMode::Tail => {
+                let chunks = self.store.list_log_chunks(
+                    &input.exp_id,
+                    input.stream,
+                    after_seq,
+                    limit,
+                    true,
+                )?;
+                (chunks, Vec::new())
+            }
+            LogQueryMode::Metrics => {
+                let metrics = self.store.query_metrics(&MetricQuery {
+                    exp_id: input.exp_id.clone(),
+                    names: input.metric_names.clone(),
+                    limit,
+                })?;
+                (Vec::new(), metrics)
+            }
+        };
+
+        let artifact_ref = chunks
+            .iter()
+            .find_map(|chunk| chunk.artifact_ref.clone())
+            .or_else(|| {
+                self.store
+                    .list_log_chunks(&input.exp_id, None, None, 1, true)
+                    .ok()
+                    .and_then(|list| list.into_iter().find_map(|chunk| chunk.artifact_ref))
+            });
+
+        let log_lines = chunks_to_line_views(&chunks, usize::try_from(limit).unwrap_or(usize::MAX));
+        let metrics: Vec<MetricPointView> = metric_records
+            .into_iter()
+            .map(|record| MetricPointView {
+                name: record.name,
+                step: record.step,
+                epoch: record.epoch,
+                value_f64: record.value_f64,
+                special_value: record.special_value,
+                unit: record.unit,
+                is_anomaly: record.is_anomaly,
+            })
+            .collect();
+
+        let anomalies_detected = match input.mode {
+            LogQueryMode::Summary | LogQueryMode::Metrics => {
+                metrics.iter().filter(|m| m.is_anomaly).count()
+            }
+            LogQueryMode::Search | LogQueryMode::Tail => self
+                .store
+                .query_metrics(&MetricQuery {
+                    exp_id: input.exp_id.clone(),
+                    names: None,
+                    limit: MAX_LOG_LIMIT,
+                })?
+                .into_iter()
+                .filter(|m| m.is_anomaly)
+                .count(),
+        };
+
+        Ok(LogAndMetricsData {
+            exp_id: input.exp_id,
+            mode: input.mode,
+            compression,
+            log_lines,
+            metrics,
+            anomalies_detected,
+            artifact_ref,
+        })
+    }
+
+    fn spawn_experiment_task(&self, record: ExperimentRecord, executor: Arc<dyn CommandExecutor>) {
+        let cancel_token = CancelToken::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let entry = ActiveTaskEntry {
+            cancel_token: cancel_token.clone(),
+            finished: Arc::clone(&finished),
+            done: Arc::clone(&done),
+        };
+        {
+            let mut guard = lock_unpoisoned(&self.active_tasks);
+            guard.insert(record.exp_id.clone(), entry);
+        }
+
+        let store = Arc::clone(&self.store);
+        let log_processor = Arc::clone(&self.log_processor);
+        let clock = Arc::clone(&self.clock);
+        let config = self.config.clone();
+        let active_tasks = Arc::clone(&self.active_tasks);
+
+        tokio::spawn(async move {
+            let _cleanup = ActiveTaskCleanup {
+                exp_id: record.exp_id.clone(),
+                active_tasks,
+                finished,
+                done,
+            };
+
+            if cancel_token.is_cancelled() {
+                let _ = store.transition_status(&StatusTransition {
+                    exp_id: record.exp_id.clone(),
+                    expected_from: ExperimentStatus::Queued,
+                    to_status: ExperimentStatus::Cancelled,
+                    reason: "cancelled_before_start".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms: clock.now_epoch_ms(),
+                });
+                return;
+            }
+
+            let start_transition = StatusTransition {
+                exp_id: record.exp_id.clone(),
+                expected_from: ExperimentStatus::Queued,
+                to_status: ExperimentStatus::Running,
+                reason: "execution_started".to_owned(),
+                exit_code: None,
+                os_pid: None,
+                now_ms: clock.now_epoch_ms(),
+            };
+            if store.transition_status(&start_transition).is_err() {
+                return;
+            }
+
+            let (artifact_ref, raw_log_path) =
+                build_raw_log_artifact_paths(&config, &record.exp_id);
+            let sink: Arc<dyn LogStreamSink> = Arc::new(StreamingLogSink::new(
+                record.exp_id.clone(),
+                Arc::clone(&store),
+                log_processor,
+                Arc::clone(&clock),
+                artifact_ref,
+                raw_log_path,
+            ));
+
+            let exec_request = ExecRequest {
+                exp_id: record.exp_id.clone(),
+                workspace_root: config.workspace_root.clone(),
+                cwd_rel: record.cwd_rel.clone(),
+                command: record.command.clone(),
+                env: record.env.clone(),
+                target: record.target.clone(),
+                timeout_secs: record.timeout_secs,
+            };
+
+            let outcome = executor
+                .execute(&exec_request, cancel_token.clone(), sink)
+                .await;
+
+            let (to_status, reason, exit_code, os_pid) = match outcome {
+                Ok(exec_outcome) => match exec_outcome.termination {
+                    ExecTermination::Cancelled => (
+                        ExperimentStatus::Cancelled,
+                        "cancelled".to_owned(),
+                        exec_outcome.exit_code,
+                        exec_outcome.os_pid,
+                    ),
+                    ExecTermination::TimedOut => (
+                        ExperimentStatus::TimedOut,
+                        "execution_timeout".to_owned(),
+                        exec_outcome.exit_code,
+                        exec_outcome.os_pid,
+                    ),
+                    ExecTermination::Completed => {
+                        if cancel_token.is_cancelled() {
+                            (
+                                ExperimentStatus::Cancelled,
+                                "cancelled".to_owned(),
+                                exec_outcome.exit_code,
+                                exec_outcome.os_pid,
+                            )
+                        } else if exec_outcome.exit_code == Some(0) {
+                            (
+                                ExperimentStatus::Succeeded,
+                                "completed_zero_exit".to_owned(),
+                                exec_outcome.exit_code,
+                                exec_outcome.os_pid,
+                            )
+                        } else {
+                            let code_label = exec_outcome
+                                .exit_code
+                                .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                            (
+                                ExperimentStatus::Failed,
+                                format!("non_zero_exit:{code_label}"),
+                                exec_outcome.exit_code,
+                                exec_outcome.os_pid,
+                            )
+                        }
+                    }
+                },
+                Err(CoreError::ExecutionTimeout { timeout_secs }) => (
+                    ExperimentStatus::TimedOut,
+                    format!("execution_timeout:{timeout_secs}s"),
+                    None,
+                    None,
+                ),
+                Err(err) => {
+                    if cancel_token.is_cancelled() {
+                        (
+                            ExperimentStatus::Cancelled,
+                            "cancelled".to_owned(),
+                            None,
+                            None,
+                        )
+                    } else {
+                        (
+                            ExperimentStatus::Failed,
+                            truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN),
+                            None,
+                            None,
+                        )
+                    }
+                }
+            };
+
+            let _ = store.transition_status(&StatusTransition {
+                exp_id: record.exp_id.clone(),
+                expected_from: ExperimentStatus::Running,
+                to_status,
+                reason,
+                exit_code,
+                os_pid,
+                now_ms: clock.now_epoch_ms(),
+            });
+        });
+    }
+
+    fn executor_for_target(
+        &self,
+        target: &ExecTargetSpec,
+    ) -> Result<Arc<dyn CommandExecutor>, CoreError> {
+        let kind = target.kind();
+        self.executors.get(&kind).cloned().ok_or_else(|| {
+            CoreError::InvalidInput(format!("no command executor registered for target: {kind}"))
+        })
+    }
+
+    fn allocate_experiment_id(&self) -> Result<ExperimentId, CoreError> {
+        let now_ms = self.clock.now_epoch_ms().max(0);
+        for _ in 0..MAX_ID_ALLOCATION_ATTEMPTS {
+            let seq = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = ExperimentId::new(format!("exp_{now_ms}_{seq}"))?;
+            if self.store.get_experiment(&candidate)?.is_none() {
+                return Ok(candidate);
+            }
+        }
+        Err(CoreError::InternalError(
+            "failed to allocate unique experiment id".to_owned(),
+        ))
+    }
+
+    fn elapsed_since(&self, started_ms: i64, fallback_ms: u64) -> u64 {
+        let delta = self.clock.now_epoch_ms().saturating_sub(started_ms);
+        if delta > 0 {
+            u64::try_from(delta).unwrap_or(fallback_ms)
+        } else {
+            fallback_ms
+        }
+    }
+}
+
+async fn wait_for_entry(entry: &ActiveTaskEntry) {
+    loop {
+        let notified = entry.done.notified();
+        if entry.finished.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn build_raw_log_artifact_paths(
+    config: &WorkerConfig,
+    exp_id: &ExperimentId,
+) -> (Option<ArtifactRef>, Option<PathBuf>) {
+    let Ok(artifacts_dir) = validate_relative_path(&config.workspace.artifacts_rel_dir) else {
+        return (None, None);
+    };
+    let rel = if artifacts_dir == "." {
+        format!("{}.raw.log", exp_id.as_str())
+    } else {
+        format!("{artifacts_dir}/{}.raw.log", exp_id.as_str())
+    };
+    let Ok(artifact_ref) = ArtifactRef::new(&rel) else {
+        return (None, None);
+    };
+    let abs = config.workspace_root.join(artifact_ref.as_str());
+    (Some(artifact_ref), Some(abs))
+}
+
+fn chunks_to_line_views(chunks: &[LogChunkRecord], max_lines: usize) -> Vec<LogLineView> {
+    let mut lines = Vec::new();
+    for chunk in chunks {
+        if chunk.content_text.is_empty() {
+            continue;
+        }
+        for line in chunk.content_text.lines() {
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            lines.push(LogLineView {
+                seq: chunk.seq,
+                stream: chunk.stream,
+                text: truncate_utf8_bytes(line, MAX_LINE_VIEW_BYTES),
+            });
+        }
+    }
+    lines
+}
+
+fn validate_bounded_limit(
+    requested: Option<u32>,
+    default_limit: u32,
+    max_limit: u32,
+    field_name: &str,
+) -> Result<u32, CoreError> {
+    match requested {
+        None => Ok(default_limit),
+        Some(0) => Err(CoreError::InvalidInput(format!(
+            "{field_name} must be at least 1"
+        ))),
+        Some(value) => Ok(value.min(max_limit)),
+    }
+}
+
+fn validate_optional_idempotency_key(key: Option<String>) -> Result<Option<String>, CoreError> {
+    let Some(raw) = key else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "idempotency_key must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_ID_LEN {
+        return Err(CoreError::InvalidInput(format!(
+            "idempotency_key length exceeds limit {MAX_ID_LEN}"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidInput(
+            "idempotency_key must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_optional_reason(reason: Option<String>) -> Result<Option<String>, CoreError> {
+    let Some(raw) = reason else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_REASON_LEN {
+        return Err(CoreError::InvalidInput(format!(
+            "reason exceeds limit {MAX_REASON_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidInput(
+            "reason must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_target_spec(target: &ExecTargetSpec) -> Result<(), CoreError> {
+    if let ExecTargetSpec::Ssh { profile } = target
+        && profile.trim().is_empty()
+    {
+        return Err(CoreError::InvalidInput(
+            "ssh target profile must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_exp_id(exp_id: Option<ExperimentId>, action: &str) -> Result<ExperimentId, CoreError> {
+    exp_id.ok_or_else(|| {
+        CoreError::InvalidInput(format!("exp_id is required for control action: {action}"))
+    })
+}

@@ -1,0 +1,884 @@
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use siftrun_core::{
+    AUDIT_SUMMARY_SCHEMA_VERSION, AuditFinding, AuditRequest, AuditSeverity, AuditSummary,
+    AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError, ExecOutcome,
+    ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief, ExperimentEventRecord,
+    ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore, ExtractedMetric,
+    LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MetricQuery, MetricRecord,
+    NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, StatusCounts, StatusTransition,
+    WorkspaceId, WorkspaceRecord,
+};
+use tokio::sync::Notify;
+
+fn lock_guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub(crate) struct FakeClock {
+    now_ms: AtomicI64,
+}
+
+impl FakeClock {
+    pub(crate) fn new(start_ms: i64) -> Self {
+        Self {
+            now_ms: AtomicI64::new(start_ms),
+        }
+    }
+
+    pub(crate) fn advance(&self, delta_ms: i64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::Relaxed);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_epoch_ms(&self) -> i64 {
+        self.now_ms.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) struct PassingAuditorStub {
+    calls: AtomicU64,
+}
+
+impl PassingAuditorStub {
+    pub(crate) fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn call_count(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl PaperAuditor for PassingAuditorStub {
+    fn auditor_id(&self) -> &'static str {
+        "passing_stub"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _request: &'a AuditRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AuditSummary, CoreError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Ok(AuditSummary {
+                schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+                auditor_id: "passing_stub".to_owned(),
+                auditor_version: Some("1.0.0".to_owned()),
+                verdict: AuditVerdict::Pass,
+                findings_total: 0,
+                findings: Vec::new(),
+                degraded_reason: None,
+                duration_ms: 4,
+            })
+        })
+    }
+}
+
+pub(crate) struct WarningAuditorStub {
+    findings_count: u32,
+}
+
+impl WarningAuditorStub {
+    pub(crate) fn new(findings_count: u32) -> Self {
+        Self { findings_count }
+    }
+}
+
+impl PaperAuditor for WarningAuditorStub {
+    fn auditor_id(&self) -> &'static str {
+        "warning_stub"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _request: &'a AuditRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AuditSummary, CoreError>> + Send + 'a>> {
+        let count = self.findings_count;
+        Box::pin(async move {
+            let mut findings = Vec::new();
+            for idx in 0..count {
+                let severity = match idx % 3 {
+                    0 => AuditSeverity::Info,
+                    1 => AuditSeverity::Warning,
+                    _ => AuditSeverity::Critical,
+                };
+                findings.push(AuditFinding {
+                    rule_id: format!("WARN_{idx:03}"),
+                    severity,
+                    location: Some(format!("paper/section_{idx}.tex:12")),
+                    summary: format!(
+                        "potential metric discrepancy in experiment table row {idx} with detailed context"
+                    ),
+                });
+            }
+            Ok(AuditSummary {
+                schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+                auditor_id: "warning_stub".to_owned(),
+                auditor_version: Some("1.0.0".to_owned()),
+                verdict: AuditVerdict::Warn,
+                findings_total: count,
+                findings,
+                degraded_reason: None,
+                duration_ms: 15,
+            })
+        })
+    }
+}
+
+pub(crate) struct UnavailableAuditorStub {
+    reason: String,
+}
+
+impl UnavailableAuditorStub {
+    pub(crate) fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl PaperAuditor for UnavailableAuditorStub {
+    fn auditor_id(&self) -> &'static str {
+        "unavailable_stub"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _request: &'a AuditRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AuditSummary, CoreError>> + Send + 'a>> {
+        let reason = self.reason.clone();
+        Box::pin(async move { Ok(AuditSummary::unavailable("unavailable_stub", reason, 1)) })
+    }
+}
+
+pub(crate) struct SlowTimeoutAuditorStub {
+    delay: Duration,
+}
+
+impl SlowTimeoutAuditorStub {
+    pub(crate) fn new(delay: Duration) -> Self {
+        Self { delay }
+    }
+}
+
+impl PaperAuditor for SlowTimeoutAuditorStub {
+    fn auditor_id(&self) -> &'static str {
+        "slow_timeout_stub"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _request: &'a AuditRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AuditSummary, CoreError>> + Send + 'a>> {
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(AuditSummary {
+                schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+                auditor_id: "slow_timeout_stub".to_owned(),
+                auditor_version: Some("1.0.0".to_owned()),
+                verdict: AuditVerdict::Pass,
+                findings_total: 0,
+                findings: Vec::new(),
+                degraded_reason: None,
+                duration_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct StoreState {
+    workspaces: HashMap<WorkspaceId, WorkspaceRecord>,
+    experiments: BTreeMap<ExperimentId, ExperimentRecord>,
+    idempotency_index: HashMap<(WorkspaceId, String), ExperimentId>,
+    events: HashMap<ExperimentId, Vec<ExperimentEventRecord>>,
+    next_event_id: i64,
+    chunks: HashMap<ExperimentId, Vec<LogChunkRecord>>,
+    next_chunk_id: i64,
+    metrics: HashMap<ExperimentId, Vec<MetricRecord>>,
+    next_metric_id: i64,
+    audits: HashMap<ExperimentId, Vec<AuditSummary>>,
+}
+
+pub(crate) struct InMemoryStore {
+    state: Mutex<StoreState>,
+}
+
+impl InMemoryStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(StoreState {
+                next_event_id: 1,
+                next_chunk_id: 1,
+                next_metric_id: 1,
+                ..StoreState::default()
+            }),
+        }
+    }
+}
+
+impl ExperimentStore for InMemoryStore {
+    fn ensure_workspace(&self, record: &WorkspaceRecord) -> Result<(), CoreError> {
+        let mut guard = lock_guard(&self.state);
+        guard
+            .workspaces
+            .insert(record.workspace_id.clone(), record.clone());
+        Ok(())
+    }
+
+    fn create_experiment(&self, exp: &NewExperiment) -> Result<ExperimentRecord, CoreError> {
+        let mut guard = lock_guard(&self.state);
+        if !guard.workspaces.contains_key(&exp.workspace_id) {
+            return Err(CoreError::StorageFailure(format!(
+                "workspace does not exist: {}",
+                exp.workspace_id
+            )));
+        }
+        if guard.experiments.contains_key(&exp.exp_id) {
+            return Err(CoreError::StorageFailure(format!(
+                "duplicate exp_id: {}",
+                exp.exp_id
+            )));
+        }
+        if let Some(ref key) = exp.idempotency_key {
+            let index_key = (exp.workspace_id.clone(), key.clone());
+            if guard.idempotency_index.contains_key(&index_key) {
+                return Err(CoreError::StorageFailure(format!(
+                    "duplicate idempotency_key: {key}"
+                )));
+            }
+            guard
+                .idempotency_index
+                .insert(index_key, exp.exp_id.clone());
+        }
+        let record = ExperimentRecord {
+            exp_id: exp.exp_id.clone(),
+            workspace_id: exp.workspace_id.clone(),
+            name: exp.name.clone(),
+            idempotency_key: exp.idempotency_key.clone(),
+            command: exp.command.clone(),
+            cwd_rel: exp.cwd_rel.clone(),
+            env: exp.env.clone(),
+            target: exp.target.clone(),
+            timeout_secs: exp.timeout_secs,
+            status: ExperimentStatus::Queued,
+            exit_code: None,
+            os_pid: None,
+            attempt_number: exp.attempt_number,
+            parent_exp_id: exp.parent_exp_id.clone(),
+            recovery_count: 0,
+            created_at_ms: exp.created_at_ms,
+            started_at_ms: None,
+            finished_at_ms: None,
+            updated_at_ms: exp.created_at_ms,
+        };
+        guard.experiments.insert(exp.exp_id.clone(), record.clone());
+        let event_id = guard.next_event_id;
+        guard.next_event_id += 1;
+        guard
+            .events
+            .entry(exp.exp_id.clone())
+            .or_default()
+            .push(ExperimentEventRecord {
+                event_id,
+                exp_id: exp.exp_id.clone(),
+                seq: 1,
+                from_status: None,
+                to_status: ExperimentStatus::Queued,
+                reason: "created".to_owned(),
+                created_at_ms: exp.created_at_ms,
+            });
+        Ok(record)
+    }
+
+    fn find_by_idempotency_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: &str,
+    ) -> Result<Option<ExperimentRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        let Some(exp_id) = guard
+            .idempotency_index
+            .get(&(workspace_id.clone(), key.to_owned()))
+        else {
+            return Ok(None);
+        };
+        Ok(guard.experiments.get(exp_id).cloned())
+    }
+
+    fn get_experiment(&self, exp_id: &ExperimentId) -> Result<Option<ExperimentRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        Ok(guard.experiments.get(exp_id).cloned())
+    }
+
+    fn list_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentBrief>, CoreError> {
+        let guard = lock_guard(&self.state);
+        let mut items: Vec<ExperimentBrief> = guard
+            .experiments
+            .values()
+            .filter(|rec| &rec.workspace_id == workspace_id)
+            .map(|rec| ExperimentBrief {
+                exp_id: rec.exp_id.clone(),
+                name: rec.name.clone(),
+                status: rec.status,
+                exit_code: rec.exit_code,
+                updated_at_ms: rec.updated_at_ms,
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.exp_id.cmp(&a.exp_id))
+        });
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(items)
+    }
+
+    fn transition_status(
+        &self,
+        transition: &StatusTransition,
+    ) -> Result<ExperimentRecord, CoreError> {
+        let mut guard = lock_guard(&self.state);
+        let current_status = guard
+            .experiments
+            .get(&transition.exp_id)
+            .map(|rec| rec.status)
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("experiment not found: {}", transition.exp_id))
+            })?;
+        if current_status != transition.expected_from {
+            return Err(CoreError::InvalidStateTransition {
+                from: current_status.to_string(),
+                to: transition.to_status.to_string(),
+                reason: format!(
+                    "expected current status {}, found {}",
+                    transition.expected_from, current_status
+                ),
+            });
+        }
+        if !current_status.can_transition_to(transition.to_status) {
+            return Err(CoreError::InvalidStateTransition {
+                from: current_status.to_string(),
+                to: transition.to_status.to_string(),
+                reason: "illegal state transition".to_owned(),
+            });
+        }
+
+        let updated = {
+            let Some(rec) = guard.experiments.get_mut(&transition.exp_id) else {
+                return Err(CoreError::NotFound(format!(
+                    "experiment not found: {}",
+                    transition.exp_id
+                )));
+            };
+            rec.status = transition.to_status;
+            if transition.exit_code.is_some() {
+                rec.exit_code = transition.exit_code;
+            }
+            if transition.os_pid.is_some() {
+                rec.os_pid = transition.os_pid;
+            }
+            if transition.to_status == ExperimentStatus::Running && rec.started_at_ms.is_none() {
+                rec.started_at_ms = Some(transition.now_ms);
+            }
+            if transition.to_status.is_terminal() {
+                rec.finished_at_ms = Some(transition.now_ms);
+            }
+            if transition.to_status == ExperimentStatus::Orphaned {
+                rec.recovery_count = rec.recovery_count.saturating_add(1);
+            }
+            rec.updated_at_ms = transition.now_ms;
+            rec.clone()
+        };
+
+        let event_id = guard.next_event_id;
+        guard.next_event_id += 1;
+        let events = guard.events.entry(transition.exp_id.clone()).or_default();
+        let next_seq = u64::try_from(events.len()).unwrap_or(0).saturating_add(1);
+        events.push(ExperimentEventRecord {
+            event_id,
+            exp_id: transition.exp_id.clone(),
+            seq: next_seq,
+            from_status: Some(current_status),
+            to_status: transition.to_status,
+            reason: transition.reason.clone(),
+            created_at_ms: transition.now_ms,
+        });
+        Ok(updated)
+    }
+
+    fn set_experiment_pid(
+        &self,
+        exp_id: &ExperimentId,
+        os_pid: u32,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut guard = lock_guard(&self.state);
+        let rec = guard
+            .experiments
+            .get_mut(exp_id)
+            .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))?;
+        rec.os_pid = Some(os_pid);
+        rec.updated_at_ms = now_ms;
+        Ok(())
+    }
+
+    fn list_experiment_events(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Vec<ExperimentEventRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        Ok(guard.events.get(exp_id).cloned().unwrap_or_default())
+    }
+
+    fn append_log_chunk(&self, chunk: &NewLogChunk) -> Result<LogChunkRecord, CoreError> {
+        let mut guard = lock_guard(&self.state);
+        let chunk_id = guard.next_chunk_id;
+        guard.next_chunk_id += 1;
+        let record = LogChunkRecord {
+            chunk_id,
+            exp_id: chunk.exp_id.clone(),
+            stream: chunk.stream,
+            seq: chunk.seq,
+            raw_bytes: chunk.raw_bytes,
+            compacted_bytes: chunk.compacted_bytes,
+            raw_line_count: chunk.raw_line_count,
+            compacted_line_count: chunk.compacted_line_count,
+            has_fatal_trace: chunk.has_fatal_trace,
+            content_text: chunk.content_text.clone(),
+            artifact_ref: chunk.artifact_ref.clone(),
+            created_at_ms: chunk.created_at_ms,
+        };
+        guard
+            .chunks
+            .entry(chunk.exp_id.clone())
+            .or_default()
+            .push(record.clone());
+        Ok(record)
+    }
+
+    fn search_logs_fts(
+        &self,
+        exp_id: &ExperimentId,
+        query: &str,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        let needle = query.to_ascii_lowercase();
+        let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+        let chunks = guard.chunks.get(exp_id).cloned().unwrap_or_default();
+        let matches = chunks
+            .into_iter()
+            .filter(|chunk| stream.is_none_or(|s| chunk.stream == s))
+            .filter(|chunk| after_seq.is_none_or(|seq| chunk.seq > seq))
+            .filter(|chunk| chunk.content_text.to_ascii_lowercase().contains(&needle))
+            .take(max_items)
+            .collect();
+        Ok(matches)
+    }
+
+    fn list_log_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+        tail: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut items: Vec<LogChunkRecord> = guard
+            .chunks
+            .get(exp_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|chunk| stream.is_none_or(|s| chunk.stream == s))
+            .filter(|chunk| after_seq.is_none_or(|seq| chunk.seq > seq))
+            .collect();
+        if tail && items.len() > max_items {
+            let start = items.len().saturating_sub(max_items);
+            items = items.split_off(start);
+        } else {
+            items.truncate(max_items);
+        }
+        Ok(items)
+    }
+
+    fn log_compression_stats(&self, exp_id: &ExperimentId) -> Result<CompressionStats, CoreError> {
+        let guard = lock_guard(&self.state);
+        let chunks = guard.chunks.get(exp_id);
+        let mut raw_bytes = 0u64;
+        let mut compacted_bytes = 0u64;
+        let mut has_fatal_trace = false;
+        if let Some(list) = chunks {
+            for chunk in list {
+                raw_bytes = raw_bytes.saturating_add(u64::try_from(chunk.raw_bytes).unwrap_or(0));
+                compacted_bytes = compacted_bytes
+                    .saturating_add(u64::try_from(chunk.compacted_bytes).unwrap_or(0));
+                if chunk.has_fatal_trace {
+                    has_fatal_trace = true;
+                }
+            }
+        }
+        Ok(CompressionStats::from_totals(
+            raw_bytes,
+            compacted_bytes,
+            has_fatal_trace,
+        ))
+    }
+
+    fn record_metrics(
+        &self,
+        exp_id: &ExperimentId,
+        source_seq: u64,
+        recorded_at_ms: i64,
+        metrics: &[ExtractedMetric],
+    ) -> Result<(), CoreError> {
+        let mut guard = lock_guard(&self.state);
+        let mut next_id = guard.next_metric_id;
+        let entry = guard.metrics.entry(exp_id.clone()).or_default();
+        for item in metrics {
+            entry.push(MetricRecord {
+                metric_id: next_id,
+                exp_id: exp_id.clone(),
+                name: item.name.clone(),
+                step: item.step,
+                epoch: item.epoch,
+                value_f64: item.value_f64,
+                special_value: item.special_value,
+                unit: item.unit.clone(),
+                is_anomaly: item.is_anomaly,
+                source_seq,
+                recorded_at_ms,
+            });
+            next_id += 1;
+        }
+        guard.next_metric_id = next_id;
+        Ok(())
+    }
+
+    fn query_metrics(&self, query: &MetricQuery) -> Result<Vec<MetricRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        let max_items = usize::try_from(query.limit).unwrap_or(usize::MAX);
+        let items = guard
+            .metrics
+            .get(&query.exp_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|metric| {
+                query
+                    .names
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.iter().any(|name| name == &metric.name))
+            })
+            .take(max_items)
+            .collect();
+        Ok(items)
+    }
+
+    fn record_audit(
+        &self,
+        exp_id: &ExperimentId,
+        summary: &AuditSummary,
+        _created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut guard = lock_guard(&self.state);
+        guard
+            .audits
+            .entry(exp_id.clone())
+            .or_default()
+            .push(summary.clone());
+        Ok(())
+    }
+
+    fn get_latest_audit(&self, exp_id: &ExperimentId) -> Result<Option<AuditSummary>, CoreError> {
+        let guard = lock_guard(&self.state);
+        Ok(guard
+            .audits
+            .get(exp_id)
+            .and_then(|list| list.last().cloned()))
+    }
+
+    fn mark_stale_running_as_orphaned(
+        &self,
+        workspace_id: &WorkspaceId,
+        exp_id: Option<&ExperimentId>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ExperimentId>, CoreError> {
+        let mut guard = lock_guard(&self.state);
+        let target_ids: Vec<ExperimentId> = guard
+            .experiments
+            .values()
+            .filter(|rec| &rec.workspace_id == workspace_id)
+            .filter(|rec| exp_id.is_none_or(|id| &rec.exp_id == id))
+            .filter(|rec| rec.status == ExperimentStatus::Running)
+            .map(|rec| rec.exp_id.clone())
+            .collect();
+
+        for id in &target_ids {
+            if let Some(rec) = guard.experiments.get_mut(id) {
+                rec.status = ExperimentStatus::Orphaned;
+                rec.recovery_count = rec.recovery_count.saturating_add(1);
+                rec.finished_at_ms = Some(now_ms);
+                rec.updated_at_ms = now_ms;
+            }
+            let event_id = guard.next_event_id;
+            guard.next_event_id += 1;
+            let events = guard.events.entry(id.clone()).or_default();
+            let seq = u64::try_from(events.len()).unwrap_or(0).saturating_add(1);
+            events.push(ExperimentEventRecord {
+                event_id,
+                exp_id: id.clone(),
+                seq,
+                from_status: Some(ExperimentStatus::Running),
+                to_status: ExperimentStatus::Orphaned,
+                reason: reason.to_owned(),
+                created_at_ms: now_ms,
+            });
+        }
+        Ok(target_ids)
+    }
+
+    fn workspace_counts(&self, workspace_id: &WorkspaceId) -> Result<StatusCounts, CoreError> {
+        let guard = lock_guard(&self.state);
+        let mut counts = StatusCounts::default();
+        for rec in guard
+            .experiments
+            .values()
+            .filter(|rec| &rec.workspace_id == workspace_id)
+        {
+            match rec.status {
+                ExperimentStatus::Queued => counts.queued += 1,
+                ExperimentStatus::Running => counts.running += 1,
+                ExperimentStatus::Succeeded => counts.succeeded += 1,
+                ExperimentStatus::Failed => counts.failed += 1,
+                ExperimentStatus::Cancelled => counts.cancelled += 1,
+                ExperimentStatus::Orphaned => counts.orphaned += 1,
+                ExperimentStatus::TimedOut => counts.timed_out += 1,
+            }
+        }
+        Ok(counts)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum FakeExecBehavior {
+    Complete {
+        chunks: Vec<(LogStream, Vec<u8>)>,
+        exit_code: Option<i32>,
+        os_pid: Option<u32>,
+    },
+    WaitForCancel {
+        started: Arc<Notify>,
+        os_pid: u32,
+    },
+    TimedOut {
+        os_pid: Option<u32>,
+    },
+}
+
+pub(crate) struct FakeExecutor {
+    target_kind: ExecTargetKind,
+    behavior: FakeExecBehavior,
+    invocations: AtomicU64,
+}
+
+impl FakeExecutor {
+    pub(crate) fn completing(
+        chunks: Vec<(LogStream, Vec<u8>)>,
+        exit_code: Option<i32>,
+        os_pid: Option<u32>,
+    ) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::Complete {
+                chunks,
+                exit_code,
+                os_pid,
+            },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn wait_for_cancel(started: Arc<Notify>, os_pid: u32) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::WaitForCancel { started, os_pid },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn timed_out(os_pid: Option<u32>) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::TimedOut { os_pid },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn invocation_count(&self) -> u64 {
+        self.invocations.load(Ordering::Relaxed)
+    }
+}
+
+impl CommandExecutor for FakeExecutor {
+    fn target_kind(&self) -> ExecTargetKind {
+        self.target_kind
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _request: &'a ExecRequest,
+        cancel: CancelToken,
+        sink: Arc<dyn LogStreamSink>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExecOutcome, CoreError>> + Send + 'a>> {
+        self.invocations.fetch_add(1, Ordering::Relaxed);
+        let behavior = self.behavior.clone();
+        Box::pin(async move {
+            match behavior {
+                FakeExecBehavior::Complete {
+                    chunks,
+                    exit_code,
+                    os_pid,
+                } => {
+                    if let Some(pid) = os_pid {
+                        sink.on_pid(pid);
+                    }
+                    for (stream, bytes) in chunks {
+                        sink.on_chunk(stream, &bytes);
+                    }
+                    Ok(ExecOutcome {
+                        exit_code,
+                        os_pid,
+                        termination: ExecTermination::Completed,
+                        duration_ms: 10,
+                    })
+                }
+                FakeExecBehavior::WaitForCancel { started, os_pid } => {
+                    sink.on_pid(os_pid);
+                    sink.on_chunk(LogStream::Stdout, b"started long running experiment\n");
+                    started.notify_waiters();
+                    cancel.cancelled().await;
+                    Ok(ExecOutcome {
+                        exit_code: None,
+                        os_pid: Some(os_pid),
+                        termination: ExecTermination::Cancelled,
+                        duration_ms: 25,
+                    })
+                }
+                FakeExecBehavior::TimedOut { os_pid } => {
+                    if let Some(pid) = os_pid {
+                        sink.on_pid(pid);
+                    }
+                    sink.on_chunk(LogStream::Stderr, b"process exceeded timeout\n");
+                    Ok(ExecOutcome {
+                        exit_code: None,
+                        os_pid,
+                        termination: ExecTermination::TimedOut,
+                        duration_ms: 1_000,
+                    })
+                }
+            }
+        })
+    }
+}
+
+pub(crate) struct FakeLogProcessor;
+
+impl LogProcessor for FakeLogProcessor {
+    fn process_chunk(&self, stream: LogStream, raw: &[u8]) -> ProcessedLogChunk {
+        let text = String::from_utf8_lossy(raw);
+        let raw_line_count = text.lines().count();
+        let mut kept_lines = Vec::new();
+        let mut metrics = Vec::new();
+        let mut has_fatal_trace = false;
+        let mut current_step = None;
+
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("NOISE:") {
+                continue;
+            }
+            if trimmed.contains("Traceback") || trimmed.contains("OutOfMemoryError") {
+                has_fatal_trace = true;
+            }
+            for token in trimmed.split_whitespace() {
+                if let Some((key, val)) = token.split_once('=') {
+                    if key == "step" {
+                        current_step = val.parse::<i64>().ok();
+                    } else if key == "loss" || key == "acc" {
+                        let parsed = match val {
+                            "NaN" | "nan" => Some(f64::NAN),
+                            "inf" | "+inf" | "Infinity" => Some(f64::INFINITY),
+                            "-inf" | "-Infinity" => Some(f64::NEG_INFINITY),
+                            other => other.parse::<f64>().ok(),
+                        };
+                        if let Some(v) = parsed {
+                            metrics.push(ExtractedMetric::from_f64(
+                                key,
+                                current_step,
+                                Some(1),
+                                v,
+                                None,
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+            kept_lines.push(line);
+        }
+
+        let compacted_text = kept_lines.join("\n");
+        let compacted_bytes = compacted_text.len();
+        let compacted_line_count = kept_lines.len();
+        ProcessedLogChunk {
+            stream,
+            compacted_text,
+            raw_bytes: raw.len(),
+            compacted_bytes,
+            raw_line_count,
+            compacted_line_count,
+            has_fatal_trace,
+            extracted_metrics: metrics,
+        }
+    }
+}
