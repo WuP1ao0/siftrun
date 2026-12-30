@@ -29,7 +29,7 @@ pub fn extract_metrics(lines: &[String]) -> Vec<ExtractedMetric> {
     let mut active_table_headers: Option<Vec<String>> = None;
     let mut banner_epoch: Option<i64> = None;
 
-    for line in lines {
+    for (line_idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             active_table_headers = None;
@@ -66,7 +66,9 @@ pub fn extract_metrics(lines: &[String]) -> Vec<ExtractedMetric> {
             continue;
         }
 
-        let (kv_metrics, line_epoch, had_metrics) = extract_kv_line(trimmed, banner_epoch);
+        let is_chunk_head_line = line_idx == 0 && lines.len() > 1;
+        let (kv_metrics, line_epoch, had_metrics) =
+            extract_kv_line(trimmed, banner_epoch, is_chunk_head_line);
         if !had_metrics && let Some(ep) = line_epoch {
             banner_epoch = Some(ep);
         }
@@ -278,7 +280,14 @@ fn is_valid_table_header_row(cells: &[String]) -> bool {
         }
         if !cell
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | ' '))
+        {
+            return false;
+        }
+        let normalized = normalize_table_header(cell);
+        if !is_step_key(&normalized)
+            && !is_epoch_key(&normalized)
+            && !is_valid_metric_key(&normalized)
         {
             return false;
         }
@@ -550,7 +559,11 @@ fn collect_json_metrics(
 ) {
     for (raw_key, val) in map {
         let key_lower = raw_key.to_ascii_lowercase();
-        if is_step_key(&key_lower) || is_epoch_key(&key_lower) || is_ignored_key(&key_lower) {
+        if is_step_key(&key_lower)
+            || is_epoch_key(&key_lower)
+            || is_ignored_key(&key_lower)
+            || !is_valid_metric_key(&key_lower)
+        {
             continue;
         }
 
@@ -647,10 +660,15 @@ fn float_to_coord(value: f64) -> Option<i64> {
 fn extract_kv_line(
     line: &str,
     banner_epoch: Option<i64>,
+    is_chunk_head_line: bool,
 ) -> (Vec<ExtractedMetric>, Option<i64>, bool) {
+    if is_system_error_kv_skip_line(line) || is_incomplete_progress_bar_line(line) {
+        return (Vec::new(), None, false);
+    }
+
     let mut line_step = extract_bare_coord(line, "step");
     let mut line_epoch = extract_bare_coord(line, "epoch");
-    let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
+    let mut raw_pairs: Vec<(String, ParsedValue, bool)> = Vec::new();
 
     let bytes = line.as_bytes();
     let n = bytes.len();
@@ -717,10 +735,13 @@ fn extract_kv_line(
                         i = v_end;
                         continue;
                     }
-                    if !is_ignored_key(&key_lower)
+                    if is_valid_metric_key(&key_lower)
+                        && !is_ignored_key(&key_lower)
+                        && !looks_like_user_at_host_port(&key_lower, delim, sep, v_start)
                         && let Some(parsed) = parse_metric_value(val_raw)
                     {
-                        raw_pairs.push((key_lower, parsed));
+                        let at_chunk_start = is_chunk_head_line && key_start == 0;
+                        raw_pairs.push((key_lower, parsed, at_chunk_start));
                         i = v_end;
                         continue;
                     }
@@ -733,8 +754,18 @@ fn extract_kv_line(
     }
 
     let effective_epoch = line_epoch.or(banner_epoch);
-    let had_metrics = !raw_pairs.is_empty();
-    let metrics = raw_pairs
+    let filtered_pairs: Vec<(String, ParsedValue)> = raw_pairs
+        .into_iter()
+        .filter(|(name, _, at_chunk_start)| {
+            !(*at_chunk_start
+                && line_step.is_none()
+                && line_epoch.is_none()
+                && is_truncated_ignored_key_suffix(name))
+        })
+        .map(|(name, parsed, _)| (name, parsed))
+        .collect();
+    let had_metrics = !filtered_pairs.is_empty();
+    let metrics = filtered_pairs
         .into_iter()
         .map(|(name, parsed)| build_metric(name, line_step, effective_epoch, parsed))
         .collect();
@@ -793,7 +824,146 @@ fn is_key_boundary(bytes: &[u8], idx: usize) -> bool {
 }
 
 fn is_key_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@')
+}
+
+fn is_valid_metric_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if key.contains("://") || key.contains("..") || looks_like_filename_key(key) {
+        return false;
+    }
+
+    let mut segment_count = 0usize;
+    for seg in key.split('/') {
+        segment_count += 1;
+        if seg.is_empty() || segment_count > 4 {
+            return false;
+        }
+        let seg_bytes = seg.as_bytes();
+        if !seg_bytes[0].is_ascii_alphabetic() {
+            return false;
+        }
+        if !seg_bytes[seg_bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if let Some(at_pos) = seg.find('@') {
+            let prefix = &seg[..at_pos];
+            let suffix = &seg[at_pos + 1..];
+            if prefix.is_empty() || suffix.is_empty() || suffix.contains('@') {
+                return false;
+            }
+            if !prefix.as_bytes()[prefix.len() - 1].is_ascii_alphanumeric() {
+                return false;
+            }
+            if !suffix.as_bytes()[0].is_ascii_alphanumeric() {
+                return false;
+            }
+            if looks_like_domain_suffix(suffix) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn looks_like_domain_suffix(suffix: &str) -> bool {
+    if let Some(dot_pos) = suffix.find('.') {
+        let after_dot = &suffix[dot_pos + 1..];
+        if after_dot
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_user_at_host_port(key_lower: &str, delim: u8, sep: usize, v_start: usize) -> bool {
+    if delim != b':' || sep + 1 != v_start || key_lower.contains('/') {
+        return false;
+    }
+    if let Some((_, suffix)) = key_lower.split_once('@')
+        && suffix.len() >= 3
+        && suffix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_system_error_kv_skip_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let skip_substrings = [
+        "processgroupnccl",
+        "worknccl(",
+        "watchdog caught",
+        "collective operation timeout",
+        "nccl communicator",
+        "nccl error",
+        "nccl unhandled",
+        "nccl internal error",
+        "nccl system error",
+        "nccl remote error",
+        "slurmstepd:",
+        "srun: error",
+        "due to time limit",
+        "cancelled at",
+        "oom_kill",
+        "oom killed",
+        "oom-killer",
+        "out of memory",
+        "outofmemoryerror",
+        "torch.distributed.elastic",
+        "childfailederror",
+        "traceback (most recent call last):",
+        "runtimeerror:",
+        "segmentation fault",
+        "bus error",
+        "panicked at",
+    ];
+    if skip_substrings.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    has_cpp_bracket_error_tag(line)
+}
+
+fn has_cpp_bracket_error_tag(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'[' && idx + 2 < bytes.len() && matches!(bytes[idx + 1], b'E' | b'F') {
+            let next = bytes[idx + 2];
+            if (next == b' ' || next.is_ascii_digit())
+                && let Some(close_rel) = line[idx..].find(']')
+            {
+                let inner = &line[idx + 1..idx + close_rel];
+                let lower_inner = inner.to_ascii_lowercase();
+                if lower_inner.contains(".cpp:")
+                    || lower_inner.contains(".cc:")
+                    || lower_inner.contains(".cu:")
+                    || lower_inner.contains(".h:")
+                    || lower_inner.contains(".hpp:")
+                    || lower_inner.contains(".c:")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn scan_value_token_end(bytes: &[u8], start: usize) -> usize {
@@ -816,8 +986,47 @@ fn trim_value_punctuation(token: &str) -> &str {
 fn looks_like_filename_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let exts = [
-        ".py", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".sh", ".json", ".toml", ".yaml",
-        ".yml", ".log", ".txt", ".md",
+        ".py",
+        ".rs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".hxx",
+        ".cu",
+        ".cuh",
+        ".sh",
+        ".json",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".log",
+        ".txt",
+        ".md",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".go",
+        ".java",
+        ".js",
+        ".ts",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".safetensors",
+        ".bin",
+        ".onnx",
+        ".parquet",
+        ".csv",
+        ".tsv",
+        ".cfg",
+        ".ini",
+        ".conf",
+        ".out",
+        ".err",
     ];
     exts.iter().any(|ext| lower.ends_with(ext))
 }
@@ -916,80 +1125,196 @@ fn is_epoch_key(key: &str) -> bool {
     key == "epoch"
 }
 
-fn is_ignored_key(key: &str) -> bool {
+fn is_incomplete_progress_bar_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find("%|") {
+        let pct_pos = search_from + rel;
+        let bar_start = pct_pos + 2;
+        if let Some(bar_rel_end) = line[bar_start..].find('|') {
+            let bar_body = &line[bar_start..bar_start + bar_rel_end];
+            if !bar_body.is_empty() && bar_body.chars().all(is_progress_bar_body_char) {
+                let mut d_start = pct_pos;
+                while d_start > 0 && bytes[d_start - 1].is_ascii_digit() {
+                    d_start -= 1;
+                }
+                let boundary_ok = d_start == 0
+                    || matches!(bytes[d_start - 1], b' ' | b'\t' | b':' | b'[' | b'(' | b'|');
+                if boundary_ok
+                    && d_start < pct_pos
+                    && let Ok(pct) = line[d_start..pct_pos].parse::<u32>()
+                    && pct < 100
+                {
+                    return true;
+                }
+            }
+        }
+        search_from = bar_start;
+    }
+    false
+}
+
+fn is_progress_bar_body_char(ch: char) -> bool {
     matches!(
-        key,
-        "pid"
-            | "ppid"
-            | "tid"
-            | "rank"
-            | "local_rank"
-            | "world_size"
-            | "gpu"
-            | "cuda"
-            | "cpu"
-            | "device"
-            | "device_id"
-            | "worker"
-            | "worker_id"
-            | "num_workers"
-            | "seed"
-            | "port"
-            | "host"
-            | "http"
-            | "https"
-            | "file"
-            | "line"
-            | "col"
-            | "column"
-            | "exit_code"
-            | "returncode"
-            | "return_code"
-            | "code"
-            | "errno"
-            | "signal"
-            | "status"
-            | "schema_version"
-            | "config_version"
-            | "envelope_version"
-            | "timestamp"
-            | "ts"
-            | "time_ms"
-            | "created_at"
-            | "updated_at"
-            | "total_steps"
-            | "max_steps"
-            | "total_epochs"
-            | "num_epochs"
-            | "batch"
-            | "batch_idx"
-            | "batch_size"
-            | "micro_batch_size"
-            | "seq"
-            | "chunk_id"
-            | "exp_id"
-            | "workspace_id"
-            | "request_id"
-            | "id"
-            | "split"
-            | "stage"
-            | "phase"
-            | "level"
-            | "msg"
-            | "message"
-            | "event"
-            | "event_type"
-            | "info"
-            | "debug"
-            | "warn"
-            | "warning"
-            | "error"
-            | "fatal"
-            | "critical"
-            | "trace"
-            | "notice"
-            | "note"
-            | "stdout"
-            | "stderr"
+        ch,
+        ' ' | '#' | '=' | '-' | '>' | '_' | '.' | '\u{2501}' | '\u{2580}'..='\u{259F}'
     )
+}
+
+fn is_indexed_system_key(key: &str) -> bool {
+    for prefix in [
+        "rank", "gpu", "node", "worker", "cpu", "cuda", "task", "job",
+    ] {
+        if let Some(rest) = key.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+const IGNORED_KEYS: &[&str] = &[
+    "pid",
+    "ppid",
+    "tid",
+    "uid",
+    "gid",
+    "pgid",
+    "sid",
+    "fd",
+    "rank",
+    "local_rank",
+    "global_rank",
+    "node_rank",
+    "group_rank",
+    "world_size",
+    "local_world_size",
+    "gpu",
+    "gpu_id",
+    "gpuid",
+    "num_gpus",
+    "ngpus",
+    "cuda",
+    "cpu",
+    "node",
+    "node_id",
+    "nodeid",
+    "nnodes",
+    "ntasks",
+    "job",
+    "jobid",
+    "job_id",
+    "task",
+    "taskid",
+    "task_id",
+    "procid",
+    "proc_id",
+    "stepid",
+    "step_id",
+    "seqnum",
+    "seq_num",
+    "seqid",
+    "seq_id",
+    "queue",
+    "queue_len",
+    "queue_size",
+    "qsize",
+    "device",
+    "device_id",
+    "worker",
+    "worker_id",
+    "num_workers",
+    "thread",
+    "thread_id",
+    "seed",
+    "port",
+    "master_port",
+    "master_addr",
+    "rdzv_id",
+    "host",
+    "addr",
+    "ip",
+    "sock",
+    "socket",
+    "http",
+    "https",
+    "file",
+    "line",
+    "col",
+    "column",
+    "exit_code",
+    "exitcode",
+    "returncode",
+    "return_code",
+    "code",
+    "errno",
+    "signal",
+    "status",
+    "schema_version",
+    "config_version",
+    "envelope_version",
+    "timestamp",
+    "ts",
+    "time",
+    "time_ms",
+    "created_at",
+    "updated_at",
+    "total_steps",
+    "max_steps",
+    "total_epochs",
+    "num_epochs",
+    "batch",
+    "batch_idx",
+    "batch_size",
+    "micro_batch_size",
+    "seq",
+    "chunk_id",
+    "exp_id",
+    "workspace_id",
+    "request_id",
+    "id",
+    "comm_id",
+    "commid",
+    "optype",
+    "op_type",
+    "split",
+    "stage",
+    "phase",
+    "level",
+    "msg",
+    "message",
+    "event",
+    "event_type",
+    "info",
+    "debug",
+    "warn",
+    "warning",
+    "error",
+    "fatal",
+    "critical",
+    "trace",
+    "notice",
+    "note",
+    "stdout",
+    "stderr",
+];
+
+fn is_truncated_ignored_key_suffix(key: &str) -> bool {
+    IGNORED_KEYS
+        .iter()
+        .any(|ignored| ignored.len() > key.len() && ignored.ends_with(key))
+}
+
+fn is_ignored_key(key: &str) -> bool {
+    if key.len() < 2
+        || key.starts_with("slurm_")
+        || key.starts_with("nccl_")
+        || key.starts_with("omp_")
+        || is_indexed_system_key(key)
+    {
+        return true;
+    }
+    IGNORED_KEYS.contains(&key)
 }

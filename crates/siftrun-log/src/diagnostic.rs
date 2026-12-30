@@ -135,10 +135,41 @@ pub(crate) fn is_fatal_line(line: &str) -> bool {
     let fatal_substrings = [
         "cuda out of memory",
         "outofmemoryerror",
+        "out of memory",
+        "oom_kill",
+        "oom killed",
+        "oom-kill",
+        "oom-killer",
+        "oom killer",
         "cuda error:",
         "cublas_status_",
         "cudnn_status_",
         "nccl error",
+        "nccl communicator",
+        "nccl unhandled",
+        "nccl internal error",
+        "nccl system error",
+        "nccl remote error",
+        "nccl invalid usage",
+        "nccl timeout",
+        "nccl watchdog",
+        "nccl aborted",
+        "nccl failure",
+        "processgroupnccl",
+        "watchdog caught",
+        "collective operation timeout",
+        "slurmstepd: error",
+        "srun: error",
+        "due to time limit",
+        "cancelled at",
+        "exceeded job memory limit",
+        "exceeded step memory limit",
+        "killed by signal",
+        "killed process",
+        "terminated with signal",
+        "exited with signal",
+        "childfailederror",
+        "torch.distributed.elastic.multiprocessing.errors",
         "panicked at",
         "segmentation fault",
         "bus error",
@@ -164,13 +195,92 @@ pub(crate) fn is_fatal_line(line: &str) -> bool {
             return true;
         }
     }
-    if has_standalone_word(&lower, "panic") {
+    if has_standalone_word(&lower, "panic")
+        || is_slurmstepd_fatal(&lower)
+        || is_torch_elastic_fatal(&lower)
+        || has_shell_killed_message(&lower)
+        || has_fatal_signal_number(&lower)
+    {
         return true;
     }
     if has_error_or_exception_class(trimmed) {
         return true;
     }
     has_log_level_error_prefix(&lower)
+}
+
+fn is_slurmstepd_fatal(lower: &str) -> bool {
+    if !lower.contains("slurmstepd") {
+        return false;
+    }
+    let indicators = [
+        "error", "killed", "oom", "cancel", "limit", "signal", "exceeded", "fail", "abort",
+        "terminat",
+    ];
+    indicators.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_torch_elastic_fatal(lower: &str) -> bool {
+    if !lower.contains("torch.distributed.elastic") {
+        return false;
+    }
+    let indicators = [
+        "error",
+        "failed",
+        "failure",
+        "exitcode",
+        "killed",
+        "signal",
+        "abort",
+        "timeout",
+        "terminat",
+        "exception",
+    ];
+    indicators.iter().any(|needle| lower.contains(needle))
+}
+
+fn has_shell_killed_message(lower: &str) -> bool {
+    if lower == "killed" || lower.starts_with("killed ") || lower.starts_with("killed\t") {
+        return true;
+    }
+    if lower.ends_with(": killed") || lower.ends_with(") killed") {
+        return true;
+    }
+    if let Some(pos) = lower.find(" killed") {
+        let after_idx = pos + " killed".len();
+        let after_ok = after_idx == lower.len()
+            || matches!(
+                lower.as_bytes()[after_idx],
+                b' ' | b'\t' | b'.' | b',' | b':' | b';' | b'(' | b')'
+            );
+        if after_ok {
+            let prefix = lower[..pos].trim_end();
+            if prefix.ends_with(|c: char| c.is_ascii_digit())
+                && (prefix.contains("line ")
+                    || prefix.contains("bash:")
+                    || prefix.contains("sh:")
+                    || prefix.contains("pid")
+                    || prefix.contains("task"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_fatal_signal_number(lower: &str) -> bool {
+    for sig in ["signal 6", "signal 7", "signal 9", "signal 11"] {
+        if let Some(pos) = lower.find(sig) {
+            let left_ok = pos == 0 || !is_word_byte(lower.as_bytes()[pos - 1]);
+            let right_idx = pos + sig.len();
+            let right_ok = right_idx == lower.len() || !is_word_byte(lower.as_bytes()[right_idx]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn is_diagnostic_preserve_line(line: &str) -> bool {
