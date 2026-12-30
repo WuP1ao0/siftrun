@@ -20,6 +20,22 @@ use crate::path_guard::resolve_workspace_cwd;
 const STREAM_READ_BUFFER_BYTES: usize = 8192;
 const COMPLETED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ABORTED_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(any(unix, windows))]
+const TREE_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(unix, windows))]
+const DROP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(unix)]
+const UNIX_TERM_GRACE_TIMEOUT: Duration = Duration::from_millis(150);
+#[cfg(unix)]
+const DROP_CLEANUP_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[cfg(windows)]
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DROP_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalExecutor;
@@ -109,14 +125,208 @@ where
     })
 }
 
-async fn drain_stream_task(task: Option<JoinHandle<()>>, limit: Duration) {
-    let Some(mut handle) = task else {
-        return;
-    };
-    if tokio::time::timeout(limit, &mut handle).await.is_err() {
-        handle.abort();
-        let _ = handle.await;
+struct StreamPumpTask {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StreamPumpTask {
+    fn new(handle: Option<JoinHandle<()>>) -> Self {
+        Self { handle }
     }
+
+    async fn drain(mut self, limit: Duration) {
+        let Some(mut handle) = self.handle.take() else {
+            return;
+        };
+        if tokio::time::timeout(limit, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for StreamPumpTask {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct ChildTreeGuard {
+    pid: Option<u32>,
+    child: Child,
+    disarmed: bool,
+}
+
+impl ChildTreeGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            pid,
+            child,
+            disarmed: false,
+        }
+    }
+
+    fn os_pid(&self) -> Option<u32> {
+        self.child.id().or(self.pid)
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(pid) = self.child.id().or(self.pid).filter(|&p| p > 0) {
+            terminate_process_tree_sync_bounded(pid);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn configure_process_tree(cmd: &mut Command) {
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_tree(_cmd: &mut Command) {}
+
+#[cfg(any(unix, windows))]
+async fn run_helper_command(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+
+    let Ok(mut helper) = cmd.spawn() else {
+        return false;
+    };
+
+    match tokio::time::timeout(timeout, helper.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(_)) => false,
+        Err(_) => {
+            let _ = helper.kill().await;
+            let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, helper.wait()).await;
+            false
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn run_sync_helper_bounded(program: &str, args: &[&str], timeout: Duration) -> bool {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+
+    let Ok(mut helper) = cmd.spawn() else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match helper.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = helper.kill();
+                    let _ = helper.try_wait();
+                    return false;
+                }
+                std::thread::sleep(DROP_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = helper.kill();
+                let _ = helper.try_wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn signal_process_group_async(signal: &str, pgid: u32) {
+    let target = format!("-{pgid}");
+    if !run_helper_command("kill", &[signal, "--", &target], TREE_HELPER_TIMEOUT).await {
+        let _ = run_helper_command("kill", &[signal, &target], TREE_HELPER_TIMEOUT).await;
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group_sync(signal: &str, pgid: u32) {
+    let target = format!("-{pgid}");
+    if !run_sync_helper_bounded("kill", &[signal, "--", &target], DROP_CLEANUP_TIMEOUT) {
+        let _ = run_sync_helper_bounded("kill", &[signal, &target], DROP_CLEANUP_TIMEOUT);
+    }
+}
+
+async fn terminate_process_tree(child: &mut Child, fallback_pid: Option<u32>) {
+    let target_pid = child.id().or(fallback_pid).filter(|&pid| pid > 0);
+
+    #[cfg(unix)]
+    if let Some(pgid) = target_pid {
+        signal_process_group_async("-TERM", pgid).await;
+        tokio::time::sleep(UNIX_TERM_GRACE_TIMEOUT).await;
+        signal_process_group_async("-KILL", pgid).await;
+    }
+
+    #[cfg(windows)]
+    if let Some(pid) = target_pid {
+        let pid_arg = pid.to_string();
+        let _ = run_helper_command(
+            "taskkill",
+            &["/PID", &pid_arg, "/T", "/F"],
+            TREE_HELPER_TIMEOUT,
+        )
+        .await;
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    let _ = target_pid;
+
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+}
+
+fn terminate_process_tree_sync_bounded(pid: u32) {
+    #[cfg(unix)]
+    {
+        signal_process_group_sync("-KILL", pid);
+    }
+
+    #[cfg(windows)]
+    {
+        let pid_arg = pid.to_string();
+        let _ = run_sync_helper_bounded(
+            "taskkill",
+            &["/PID", &pid_arg, "/T", "/F"],
+            DROP_CLEANUP_TIMEOUT,
+        );
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 async fn wait_child_or_abort(
@@ -166,40 +376,51 @@ async fn execute_local(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
+    configure_process_tree(&mut cmd);
     for (key, value) in &request.env {
         cmd.env(key, value);
     }
 
     let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         CoreError::ExecutionFailure(format!(
             "failed to spawn command '{}': {err}",
             request.command[0]
         ))
     })?;
 
-    let os_pid = child.id();
+    let mut child_guard = ChildTreeGuard::new(child);
+    let os_pid = child_guard.os_pid();
     if let Some(pid) = os_pid {
         sink.on_pid(pid);
     }
 
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|reader| spawn_stream_pump(reader, LogStream::Stdout, Arc::clone(&sink)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|reader| spawn_stream_pump(reader, LogStream::Stderr, Arc::clone(&sink)));
+    let stdout_task = StreamPumpTask::new(
+        child_guard
+            .child_mut()
+            .stdout
+            .take()
+            .map(|reader| spawn_stream_pump(reader, LogStream::Stdout, Arc::clone(&sink))),
+    );
+    let stderr_task = StreamPumpTask::new(
+        child_guard
+            .child_mut()
+            .stderr
+            .take()
+            .map(|reader| spawn_stream_pump(reader, LogStream::Stderr, Arc::clone(&sink))),
+    );
 
     let mut cancel_watch = CancelWatch::new(cancel);
     let timeout_dur = Duration::from_secs(request.timeout_secs);
-    let outcome = wait_child_or_abort(&mut child, &mut cancel_watch, timeout_dur).await;
+    let outcome =
+        wait_child_or_abort(child_guard.child_mut(), &mut cancel_watch, timeout_dur).await;
 
     match outcome {
         LocalWaitRace::Exited(Ok(status)) => {
-            drain_stream_task(stdout_task, COMPLETED_DRAIN_TIMEOUT).await;
-            drain_stream_task(stderr_task, COMPLETED_DRAIN_TIMEOUT).await;
+            child_guard.disarm();
+            drop(child_guard);
+            stdout_task.drain(COMPLETED_DRAIN_TIMEOUT).await;
+            stderr_task.drain(COMPLETED_DRAIN_TIMEOUT).await;
             Ok(ExecOutcome {
                 exit_code: status.code(),
                 os_pid,
@@ -208,17 +429,21 @@ async fn execute_local(
             })
         }
         LocalWaitRace::Exited(Err(err)) => {
-            let _ = child.kill().await;
-            drain_stream_task(stdout_task, ABORTED_DRAIN_TIMEOUT).await;
-            drain_stream_task(stderr_task, ABORTED_DRAIN_TIMEOUT).await;
+            terminate_process_tree(child_guard.child_mut(), os_pid).await;
+            child_guard.disarm();
+            drop(child_guard);
+            stdout_task.drain(ABORTED_DRAIN_TIMEOUT).await;
+            stderr_task.drain(ABORTED_DRAIN_TIMEOUT).await;
             Err(CoreError::ExecutionFailure(format!(
                 "failed waiting on child process: {err}"
             )))
         }
         LocalWaitRace::Cancelled => {
-            let _ = child.kill().await;
-            drain_stream_task(stdout_task, ABORTED_DRAIN_TIMEOUT).await;
-            drain_stream_task(stderr_task, ABORTED_DRAIN_TIMEOUT).await;
+            terminate_process_tree(child_guard.child_mut(), os_pid).await;
+            child_guard.disarm();
+            drop(child_guard);
+            stdout_task.drain(ABORTED_DRAIN_TIMEOUT).await;
+            stderr_task.drain(ABORTED_DRAIN_TIMEOUT).await;
             Ok(ExecOutcome {
                 exit_code: None,
                 os_pid,
@@ -227,9 +452,11 @@ async fn execute_local(
             })
         }
         LocalWaitRace::TimedOut => {
-            let _ = child.kill().await;
-            drain_stream_task(stdout_task, ABORTED_DRAIN_TIMEOUT).await;
-            drain_stream_task(stderr_task, ABORTED_DRAIN_TIMEOUT).await;
+            terminate_process_tree(child_guard.child_mut(), os_pid).await;
+            child_guard.disarm();
+            drop(child_guard);
+            stdout_task.drain(ABORTED_DRAIN_TIMEOUT).await;
+            stderr_task.drain(ABORTED_DRAIN_TIMEOUT).await;
             Ok(ExecOutcome {
                 exit_code: None,
                 os_pid,

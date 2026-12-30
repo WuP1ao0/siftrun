@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::pin::pin;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use siftrun_core::{
@@ -189,6 +192,350 @@ fn build_long_running_command() -> Vec<String> {
             "127.0.0.1".to_owned(),
         ]
     }
+}
+
+#[derive(Default)]
+struct PidCleanupGuard {
+    pids: Vec<u32>,
+}
+
+impl PidCleanupGuard {
+    fn track(&mut self, pid: u32) {
+        if pid > 0 && !self.pids.contains(&pid) {
+            self.pids.push(pid);
+        }
+    }
+}
+
+impl Drop for PidCleanupGuard {
+    fn drop(&mut self) {
+        for &pid in &self.pids {
+            if is_pid_alive(pid) {
+                force_kill_pid(pid);
+            }
+        }
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let Ok(output) = StdCommand::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let needle = format!(",\"{pid}\",");
+        text.contains(&needle)
+    }
+
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        StdCommand::new("kill")
+            .args(["-0", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        let pid_str = pid.to_string();
+        let _ = StdCommand::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        let _ = StdCommand::new("kill")
+            .args(["-KILL", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn wait_until_pid_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_pid_alive(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn build_grandchild_spawner_command(pid_file: &Path) -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        let script = "import os, pathlib, subprocess, sys, time\ntarget = pathlib.Path(sys.argv[1])\ntmp = target.with_suffix('.tmp')\nchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\ntmp.write_text(f'{os.getpid()},{child.pid}', encoding='utf-8')\ntmp.replace(target)\nsys.stdout.write(f'SPAWNED parent={os.getpid()} grandchild={child.pid}\\n')\nsys.stdout.flush()\ntime.sleep(60)\n";
+        return vec![
+            python,
+            "-c".to_owned(),
+            script.to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ];
+    }
+
+    #[cfg(unix)]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 60 & gpid=$!; tmp=\"$1.tmp\"; printf '%s,%s' \"$$\" \"$gpid\" > \"$tmp\" && mv \"$tmp\" \"$1\"; printf 'SPAWNED parent=%s grandchild=%s\\n' \"$$\" \"$gpid\"; wait".to_owned(),
+            "--".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "param($f); $c = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; $tmp = $f + '.tmp'; [IO.File]::WriteAllText($tmp, \"$PID,$($c.Id)\"); Move-Item -Force $tmp $f; Start-Sleep -Seconds 60".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ]
+    }
+}
+
+fn parse_pid_pair(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split(',');
+    let parent = parts.next()?.trim().parse::<u32>().ok()?;
+    let grandchild = parts.next()?.trim().parse::<u32>().ok()?;
+    if parts.next().is_some() || parent == 0 || grandchild == 0 {
+        return None;
+    }
+    Some((parent, grandchild))
+}
+
+async fn wait_for_spawned_pids(pid_file: &Path, timeout: Duration) -> Result<(u32, u32), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(content) = std::fs::read_to_string(pid_file)
+            && let Some(pair) = parse_pid_pair(&content)
+        {
+            return Ok(pair);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for spawned pid file '{}'",
+                pid_file.display()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[test]
+fn local_executor_kills_grandchild_process_tree_on_cancel() -> Result<(), Box<dyn Error>> {
+    assert!(is_pid_alive(std::process::id()));
+
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("tree_cancel")?;
+    let pid_file = workspace.path().join("pids_cancel.txt");
+    let mut cleanup = PidCleanupGuard::default();
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_tree_cancel")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_grandchild_spawner_command(&pid_file),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let pid_file_for_task = pid_file.clone();
+
+    let start = Instant::now();
+    let (outcome, observed) = rt.block_on(async {
+        let cancel_task = tokio::spawn(async move {
+            let pair = wait_for_spawned_pids(&pid_file_for_task, Duration::from_secs(10)).await?;
+            let grandchild_alive_before = is_pid_alive(pair.1);
+            trigger.cancel();
+            Ok::<(u32, u32, bool), String>((pair.0, pair.1, grandchild_alive_before))
+        });
+        let exec_res = executor.execute(&req, cancel, sink_dyn).await;
+        let obs_res = cancel_task.await;
+        (exec_res, obs_res)
+    });
+    let wall = start.elapsed();
+
+    let outcome = outcome?;
+    let (script_parent_pid, grandchild_pid, grandchild_alive_before) =
+        observed.map_err(|err| format!("cancel monitor task join failed: {err}"))??;
+
+    let os_pid = outcome.os_pid.ok_or("expected spawned child os_pid")?;
+    cleanup.track(os_pid);
+    cleanup.track(script_parent_pid);
+    cleanup.track(grandchild_pid);
+
+    assert_eq!(outcome.termination, ExecTermination::Cancelled);
+    assert_eq!(outcome.exit_code, None);
+    assert!(grandchild_alive_before);
+    assert!(wall < Duration::from_secs(12));
+    assert!(wait_until_pid_dead(os_pid, Duration::from_secs(3)));
+    assert!(wait_until_pid_dead(
+        script_parent_pid,
+        Duration::from_secs(3)
+    ));
+    assert!(wait_until_pid_dead(grandchild_pid, Duration::from_secs(3)));
+    Ok(())
+}
+
+#[test]
+fn local_executor_kills_grandchild_process_tree_on_timeout() -> Result<(), Box<dyn Error>> {
+    assert!(is_pid_alive(std::process::id()));
+
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("tree_timeout")?;
+    let pid_file = workspace.path().join("pids_timeout.txt");
+    let mut cleanup = PidCleanupGuard::default();
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_tree_timeout")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_grandchild_spawner_command(&pid_file),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 3,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let pid_file_for_task = pid_file.clone();
+
+    let start = Instant::now();
+    let (outcome, observed) = rt.block_on(async {
+        let probe_task = tokio::spawn(async move {
+            let pair = wait_for_spawned_pids(&pid_file_for_task, Duration::from_secs(3)).await?;
+            let grandchild_alive_before = is_pid_alive(pair.1);
+            Ok::<(u32, u32, bool), String>((pair.0, pair.1, grandchild_alive_before))
+        });
+        let exec_res = executor.execute(&req, CancelToken::new(), sink_dyn).await;
+        let obs_res = probe_task.await;
+        (exec_res, obs_res)
+    });
+    let wall = start.elapsed();
+
+    let outcome = outcome?;
+    let (script_parent_pid, grandchild_pid, grandchild_alive_before) =
+        observed.map_err(|err| format!("timeout probe task join failed: {err}"))??;
+
+    let os_pid = outcome.os_pid.ok_or("expected spawned child os_pid")?;
+    cleanup.track(os_pid);
+    cleanup.track(script_parent_pid);
+    cleanup.track(grandchild_pid);
+
+    assert_eq!(outcome.termination, ExecTermination::TimedOut);
+    assert_eq!(outcome.exit_code, None);
+    assert!(grandchild_alive_before);
+    assert!(wall < Duration::from_secs(12));
+    assert!(wait_until_pid_dead(os_pid, Duration::from_secs(3)));
+    assert!(wait_until_pid_dead(
+        script_parent_pid,
+        Duration::from_secs(3)
+    ));
+    assert!(wait_until_pid_dead(grandchild_pid, Duration::from_secs(3)));
+    Ok(())
+}
+
+#[test]
+fn local_executor_kills_grandchild_process_tree_on_future_drop() -> Result<(), Box<dyn Error>> {
+    assert!(is_pid_alive(std::process::id()));
+
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("tree_drop")?;
+    let pid_file = workspace.path().join("pids_drop.txt");
+    let mut cleanup = PidCleanupGuard::default();
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_tree_drop")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_grandchild_spawner_command(&pid_file),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+    let start = Instant::now();
+    let (script_parent_pid, grandchild_pid, grandchild_alive_before) = rt.block_on(async {
+        let mut exec_fut = pin!(executor.execute(&req, CancelToken::new(), sink_dyn));
+        let mut wait_pids_fut = pin!(wait_for_spawned_pids(&pid_file, Duration::from_secs(10)));
+        poll_fn(|cx| {
+            if let Poll::Ready(res) = exec_fut.as_mut().poll(cx) {
+                return Poll::Ready(Err(format!(
+                    "executor exited before grandchild spawned: {res:?}"
+                )));
+            }
+            if let Poll::Ready(res) = wait_pids_fut.as_mut().poll(cx) {
+                return Poll::Ready(res.map(|(p, g)| (p, g, is_pid_alive(g))));
+            }
+            Poll::Pending
+        })
+        .await
+    })?;
+    let wall = start.elapsed();
+
+    for pid in sink.recorded_pids() {
+        cleanup.track(pid);
+    }
+    cleanup.track(script_parent_pid);
+    cleanup.track(grandchild_pid);
+
+    assert!(grandchild_alive_before);
+    assert!(wall < Duration::from_secs(12));
+    for pid in sink.recorded_pids() {
+        assert!(wait_until_pid_dead(pid, Duration::from_secs(3)));
+    }
+    assert!(wait_until_pid_dead(
+        script_parent_pid,
+        Duration::from_secs(3)
+    ));
+    assert!(wait_until_pid_dead(grandchild_pid, Duration::from_secs(3)));
+    Ok(())
 }
 
 #[test]
