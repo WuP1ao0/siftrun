@@ -4,25 +4,34 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if command -v python3 >/dev/null 2>&1; then
-  PYTHON_BIN="python3"
-elif command -v python >/dev/null 2>&1; then
-  PYTHON_BIN="python"
-else
-  echo "[FAIL] SR000: python3 or python is required to run scripts/arch_lint.sh" >&2
+PYTHON_BIN=""
+for cand in python3 python; do
+  if command -v "${cand}" >/dev/null 2>&1; then
+    if "${cand}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+      PYTHON_BIN="${cand}"
+      break
+    fi
+  fi
+done
+
+if [ -z "${PYTHON_BIN}" ]; then
+  echo "[FAIL] SR000: Python 3.11+ (python3 or python) is required to run scripts/arch_lint.sh" >&2
   exit 1
 fi
 
 export SIFTRUN_REPO_ROOT="${REPO_ROOT}"
 
 exec "${PYTHON_BIN}" - "$@" <<'PY'
+import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 REPO_ROOT = pathlib.Path(os.environ["SIFTRUN_REPO_ROOT"]).resolve()
@@ -78,6 +87,31 @@ FORBIDDEN_ALLOW_LINTS = (
     "unsafe_code",
     "unused_must_use",
 )
+
+SR011_MIN_ENTRIES = 14
+
+SR011_REQUIRED_GOVERNANCE_FILES = (
+    ".github/workflows/ci.yml",
+    "evals/.gitattributes",
+    "evals/MANIFEST.sha256",
+    "scripts/arch_lint.sh",
+    "scripts/rsi_eval.sh",
+)
+
+SR011_REQUIRED_DAY1_EVAL_FILES = (
+    "evals/.gitattributes",
+    "evals/baseline_day1.json",
+    "evals/logs/01_pytorch_tqdm_noisy.log",
+    "evals/logs/02_hf_trainer_json_metrics.log",
+    "evals/logs/03_cuda_oom_traceback.log",
+    "evals/logs/04_nan_divergence_table.log",
+    "evals/logs/05_stress_2mb_repetitive.log",
+    "evals/mcp_smoke_transcript.jsonl",
+    "evals/metrics_ground_truth.json",
+    "evals/recovery_scenarios.json",
+)
+
+SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
 def is_ident_char(ch: str) -> bool:
@@ -702,6 +736,346 @@ def check_sr010() -> list[str]:
     return violations
 
 
+def parse_sha256_file(
+    file_path: pathlib.Path,
+    fail_prefix_file: str,
+    fail_prefix_line: str,
+    require_evals_prefix: bool,
+) -> tuple[dict[str, str], list[str]]:
+    violations: list[str] = []
+    raw_bytes = file_path.read_bytes()
+    if b"\r" in raw_bytes:
+        violations.append(f"{fail_prefix_file}: must use LF line endings (found CR byte)")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        violations.append(f"{fail_prefix_file}: invalid UTF-8 encoding")
+        return {}, violations
+
+    entries: dict[str, str] = {}
+    prev_path: str | None = None
+    for lineno, raw_line in enumerate(text.split("\n"), start=1):
+        line = raw_line.rstrip("\r")
+        if line == "":
+            continue
+        match = SHA256_LINE_RE.match(line)
+        if not match:
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: invalid format, expected '<64-lowercase-hex>  <posix-rel-path>'"
+            )
+            continue
+        digest, rel_path = match.group(1), match.group(2)
+        if "\\" in rel_path:
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: path must use POSIX forward slashes: '{rel_path}'"
+            )
+            continue
+        if rel_path.startswith("/") or rel_path.endswith("/") or rel_path != rel_path.strip():
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: illegal path '{rel_path}'"
+            )
+            continue
+        norm = pathlib.PurePosixPath(rel_path)
+        if (
+            norm.is_absolute()
+            or ".." in norm.parts
+            or not norm.parts
+            or norm.as_posix() != rel_path
+            or rel_path == "."
+        ):
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: illegal or non-canonical relative path '{rel_path}'"
+            )
+            continue
+        if require_evals_prefix and (
+            norm.parts[0] != "evals" or rel_path == "evals/MANIFEST.sha256"
+        ):
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: illegal manifest path '{rel_path}'"
+            )
+            continue
+        if rel_path in entries:
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: duplicate path '{rel_path}'"
+            )
+            continue
+        if prev_path is not None and rel_path < prev_path:
+            violations.append(
+                f"{fail_prefix_line.format(lineno=lineno)}: paths must be sorted in ascending lexicographical order ('{rel_path}' after '{prev_path}')"
+            )
+        prev_path = rel_path
+        entries[rel_path] = digest
+
+    if not entries:
+        violations.append(f"{fail_prefix_file}: file contains no valid sha256 entries")
+    return entries, violations
+
+
+def check_sr011_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    lock_path = root / ".siftrun-eval.sha256"
+    if not lock_path.is_file():
+        violations.append(
+            "[FAIL] SR011 .siftrun-eval.sha256: file does not exist at repository root"
+        )
+        return violations
+
+    ign = subprocess.run(
+        ["git", "check-ignore", "-q", ".siftrun-eval.sha256"],
+        cwd=str(root),
+        capture_output=True,
+    )
+    if ign.returncode == 0:
+        violations.append("[FAIL] SR011 .siftrun-eval.sha256: ignored by .gitignore")
+
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", ".siftrun-eval.sha256"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+    )
+    if tracked.returncode != 0:
+        violations.append("[FAIL] SR011 .siftrun-eval.sha256: not tracked by git")
+
+    lock_entries, lock_errs = parse_sha256_file(
+        lock_path,
+        "[FAIL] SR011 .siftrun-eval.sha256",
+        "[FAIL] SR011 .siftrun-eval.sha256:{lineno}",
+        require_evals_prefix=False,
+    )
+    violations.extend(lock_errs)
+
+    if len(lock_entries) < SR011_MIN_ENTRIES:
+        violations.append(
+            f"[FAIL] SR011 coverage: .siftrun-eval.sha256 has {len(lock_entries)} entries, ratchet requires >= {SR011_MIN_ENTRIES}"
+        )
+
+    for req in SR011_REQUIRED_GOVERNANCE_FILES:
+        if req not in lock_entries:
+            violations.append(
+                f"[FAIL] SR011 coverage: missing required governance entry '{req}' in .siftrun-eval.sha256"
+            )
+
+    evals_dir = root / "evals"
+    if not evals_dir.is_dir():
+        violations.append("[FAIL] SR011 coverage: missing evals/ directory")
+    else:
+        actual_eval_files = sorted(
+            p.relative_to(root).as_posix()
+            for p in evals_dir.rglob("*")
+            if p.is_file()
+        )
+        for rel_path in actual_eval_files:
+            if rel_path not in lock_entries:
+                violations.append(
+                    f"[FAIL] SR011 coverage: unregistered file under evals/: '{rel_path}'"
+                )
+
+    for rel_path, expected_hex in sorted(lock_entries.items()):
+        target = root / pathlib.Path(*pathlib.PurePosixPath(rel_path).parts)
+        if not target.is_file():
+            violations.append(f"[FAIL] SR011 checksum mismatch: {rel_path} file is missing")
+            continue
+        actual_hex = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual_hex != expected_hex:
+            violations.append(
+                f"[FAIL] SR011 checksum mismatch: {rel_path} expected {expected_hex}, got {actual_hex}"
+            )
+
+    manifest_path = root / "evals" / "MANIFEST.sha256"
+    if not manifest_path.is_file():
+        violations.append("[FAIL] SR011 manifest sync: evals/MANIFEST.sha256 is missing")
+    else:
+        manifest_entries, manifest_errs = parse_sha256_file(
+            manifest_path,
+            "[FAIL] SR011 manifest sync: evals/MANIFEST.sha256",
+            "[FAIL] SR011 manifest sync: evals/MANIFEST.sha256:{lineno}",
+            require_evals_prefix=True,
+        )
+        violations.extend(manifest_errs)
+        for req in SR011_REQUIRED_DAY1_EVAL_FILES:
+            if req not in manifest_entries:
+                violations.append(
+                    f"[FAIL] SR011 manifest sync: missing required Day 1 fixture '{req}' in evals/MANIFEST.sha256"
+                )
+            if req not in lock_entries:
+                violations.append(
+                    f"[FAIL] SR011 manifest sync: missing required Day 1 fixture '{req}' in .siftrun-eval.sha256"
+                )
+        for rel_path, manifest_hex in sorted(manifest_entries.items()):
+            if rel_path not in lock_entries:
+                violations.append(
+                    f"[FAIL] SR011 manifest sync: '{rel_path}' in evals/MANIFEST.sha256 is missing from .siftrun-eval.sha256"
+                )
+            elif lock_entries[rel_path] != manifest_hex:
+                violations.append(
+                    f"[FAIL] SR011 manifest sync: digest mismatch for '{rel_path}' (MANIFEST={manifest_hex}, lock={lock_entries[rel_path]})"
+                )
+        lock_eval_paths = sorted(
+            p for p in lock_entries if p.startswith("evals/") and p != "evals/MANIFEST.sha256"
+        )
+        for rel_path in lock_eval_paths:
+            if rel_path not in manifest_entries:
+                violations.append(
+                    f"[FAIL] SR011 manifest sync: '{rel_path}' in .siftrun-eval.sha256 is missing from evals/MANIFEST.sha256"
+                )
+
+    return violations
+
+
+def check_sr011() -> list[str]:
+    return check_sr011_in_root(REPO_ROOT)
+
+
+def rmtree_force(path: pathlib.Path) -> None:
+    def handle_remove_readonly(func, target, _exc_info):
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(target)
+
+    if path.exists():
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=handle_remove_readonly)
+        else:
+            shutil.rmtree(path, onerror=handle_remove_readonly)
+
+
+def write_sha256_manifest(target: pathlib.Path, entries: dict[str, str]) -> None:
+    lines = [f"{entries[k]}  {k}" for k in sorted(entries.keys())]
+    target.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def build_synthetic_sr011_repo(root: pathlib.Path) -> dict[str, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    seed_files: dict[str, bytes] = {
+        ".github/workflows/ci.yml": b"name: synthetic-ci\n",
+        "scripts/arch_lint.sh": b"#!/usr/bin/env bash\nexit 0\n",
+        "scripts/rsi_eval.sh": b"#!/usr/bin/env bash\nexit 0\n",
+    }
+    for rel_path in SR011_REQUIRED_DAY1_EVAL_FILES:
+        seed_files[rel_path] = f"synthetic fixture payload for {rel_path}\n".encode("utf-8")
+
+    for rel_path, content in seed_files.items():
+        dest = root / pathlib.Path(*pathlib.PurePosixPath(rel_path).parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+
+    manifest_entries: dict[str, str] = {}
+    for rel_path in SR011_REQUIRED_DAY1_EVAL_FILES:
+        digest = hashlib.sha256(seed_files[rel_path]).hexdigest()
+        manifest_entries[rel_path] = digest
+    manifest_path = root / "evals" / "MANIFEST.sha256"
+    write_sha256_manifest(manifest_path, manifest_entries)
+
+    lock_entries: dict[str, str] = dict(manifest_entries)
+    lock_entries["evals/MANIFEST.sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    for rel_path in (".github/workflows/ci.yml", "scripts/arch_lint.sh", "scripts/rsi_eval.sh"):
+        lock_entries[rel_path] = hashlib.sha256(seed_files[rel_path]).hexdigest()
+    lock_path = root / ".siftrun-eval.sha256"
+    write_sha256_manifest(lock_path, lock_entries)
+
+    init_proc = subprocess.run(
+        ["git", "init", "-q"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+    )
+    if init_proc.returncode != 0:
+        raise RuntimeError(f"git init failed in self-test sandbox: {init_proc.stderr.strip()}")
+    add_proc = subprocess.run(
+        ["git", "add", ".siftrun-eval.sha256"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+    )
+    if add_proc.returncode != 0:
+        raise RuntimeError(f"git add failed in self-test sandbox: {add_proc.stderr.strip()}")
+    return lock_entries
+
+
+def run_sr011_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr011_selftest_"))
+    failures = 0
+    try:
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr011_repo(base_dir)
+        base_errs = check_sr011_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR011 self-test baseline: expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR011 self-test baseline: clean synthetic repo passes")
+
+        case1_dir = sandbox_root / "case1_tamper_byte"
+        build_synthetic_sr011_repo(case1_dir)
+        target1 = case1_dir / "evals" / "logs" / "01_pytorch_tqdm_noisy.log"
+        orig1 = bytearray(target1.read_bytes())
+        orig1[0] ^= 0x01
+        target1.write_bytes(bytes(orig1))
+        errs1 = check_sr011_in_root(case1_dir)
+        if any("SR011 checksum mismatch:" in e and "01_pytorch_tqdm_noisy.log" in e for e in errs1):
+            print("[PASS] SR011 self-test 1/4: single-byte fixture tamper rejected (checksum mismatch)")
+        else:
+            failures += 1
+            print(f"[FAIL] SR011 self-test 1/4: expected checksum mismatch, got {errs1}")
+
+        case2_dir = sandbox_root / "case2_unregistered_eval"
+        build_synthetic_sr011_repo(case2_dir)
+        (case2_dir / "evals" / "unregistered_probe.txt").write_bytes(b"rogue\n")
+        errs2 = check_sr011_in_root(case2_dir)
+        if any("SR011 coverage:" in e and "unregistered_probe.txt" in e for e in errs2):
+            print("[PASS] SR011 self-test 2/4: unregistered file under evals/ rejected (coverage)")
+        else:
+            failures += 1
+            print(f"[FAIL] SR011 self-test 2/4: expected coverage violation, got {errs2}")
+
+        case3_dir = sandbox_root / "case3_ratchet_delete"
+        lock3 = build_synthetic_sr011_repo(case3_dir)
+        del lock3["scripts/rsi_eval.sh"]
+        write_sha256_manifest(case3_dir / ".siftrun-eval.sha256", lock3)
+        errs3 = check_sr011_in_root(case3_dir)
+        has_ratchet = any("SR011 coverage:" in e and "ratchet" in e for e in errs3)
+        has_gov = any("SR011 coverage:" in e and "scripts/rsi_eval.sh" in e for e in errs3)
+        if has_ratchet and has_gov:
+            print("[PASS] SR011 self-test 3/4: deleted governance entry and <14 ratchet rejected (coverage)")
+        else:
+            failures += 1
+            print(f"[FAIL] SR011 self-test 3/4: expected coverage+ratchet violation, got {errs3}")
+
+        case4_dir = sandbox_root / "case4_manifest_desync"
+        lock4 = build_synthetic_sr011_repo(case4_dir)
+        manifest4_path = case4_dir / "evals" / "MANIFEST.sha256"
+        manifest4_lines = manifest4_path.read_text(encoding="utf-8").splitlines()
+        mutated_lines: list[str] = []
+        for ln in manifest4_lines:
+            if ln.endswith("  evals/baseline_day1.json"):
+                flipped = ("0" if ln[0] != "0" else "1") + ln[1:]
+                mutated_lines.append(flipped)
+            else:
+                mutated_lines.append(ln)
+        manifest4_path.write_bytes(("\n".join(mutated_lines) + "\n").encode("utf-8"))
+        lock4["evals/MANIFEST.sha256"] = hashlib.sha256(manifest4_path.read_bytes()).hexdigest()
+        write_sha256_manifest(case4_dir / ".siftrun-eval.sha256", lock4)
+        errs4 = check_sr011_in_root(case4_dir)
+        has_sync = any("SR011 manifest sync:" in e and "evals/baseline_day1.json" in e for e in errs4)
+        has_checksum = any("SR011 checksum mismatch:" in e for e in errs4)
+        if has_sync and not has_checksum:
+            print("[PASS] SR011 self-test 4/4: MANIFEST.sha256 digest desync rejected (manifest sync)")
+        else:
+            failures += 1
+            print(f"[FAIL] SR011 self-test 4/4: expected isolated manifest sync violation, got {errs4}")
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr011 self-test failed with {failures} failure(s)")
+        return 1
+    print("sr011 self-test passed: baseline clean + all 4 negative tamper cases rejected")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[1] == "--sr001-file":
         target = pathlib.Path(argv[2])
@@ -711,6 +1085,13 @@ def main(argv: list[str]) -> int:
         for err in errs:
             print(err)
         return 0 if not errs else 1
+
+    if len(argv) == 2 and argv[1] == "--sr011-self-test":
+        return run_sr011_self_test()
+
+    if len(argv) > 1:
+        print(f"[FAIL] SR000: unrecognized arguments: {argv[1:]}", file=sys.stderr)
+        return 1
 
     rs_files = find_rs_files(REPO_ROOT)
     checks = [
@@ -724,6 +1105,7 @@ def main(argv: list[str]) -> int:
         ("SR008", "Frozen version and envelope constants", check_sr008),
         ("SR009", "Ratchet anti-regression", lambda: check_sr009(rs_files)),
         ("SR010", "Cargo.lock tracked and clean", check_sr010),
+        ("SR011", "Immutable eval and governance lock", check_sr011),
     ]
 
     total_failures = 0
@@ -739,7 +1121,7 @@ def main(argv: list[str]) -> int:
     if total_failures > 0:
         print(f"arch_lint failed with {total_failures} violation(s)")
         return 1
-    print("arch_lint passed: all 10 rules (SR001-SR010) green")
+    print("arch_lint passed: all 11 rules (SR001-SR011) green")
     return 0
 
 
