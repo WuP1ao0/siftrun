@@ -1,1 +1,56 @@
-fn main() {}
+use std::ffi::OsString;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use siftrun_mcp::McpAppError;
+use siftrun_mcp::cli::{
+    CliAction, parse_cli_args, resolve_config_arg, resolve_workspace_arg, usage_text, version_text,
+};
+use siftrun_mcp::config::load_workspace;
+use siftrun_mcp::runtime::bootstrap_runtime;
+use siftrun_mcp::transport::serve_stdio;
+
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
+
+fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), McpAppError> {
+    let options = match parse_cli_args(args)? {
+        CliAction::Help => {
+            eprintln!("{}", usage_text());
+            return Ok(());
+        }
+        CliAction::Version => {
+            eprintln!("{}", version_text());
+            return Ok(());
+        }
+        CliAction::Serve(opts) => opts,
+    };
+
+    let workspace_root = resolve_workspace_arg(options.workspace)?;
+    let explicit_config = resolve_config_arg(options.config);
+    let loaded = load_workspace(&workspace_root, explicit_config.as_deref())?;
+    let bootstrapped = bootstrap_runtime(loaded)?;
+
+    if !bootstrapped.recovered_orphans.is_empty() {
+        eprintln!(
+            "siftrun-mcp recovered {} stale running experiment(s) as orphaned",
+            bootstrapped.recovered_orphans.len()
+        );
+    }
+
+    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let serve_result = tokio_runtime.block_on(serve_stdio(bootstrapped.runtime));
+    tokio_runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    serve_result
+}
+
+fn main() -> ExitCode {
+    match run(std::env::args_os().skip(1)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("siftrun-mcp fatal: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

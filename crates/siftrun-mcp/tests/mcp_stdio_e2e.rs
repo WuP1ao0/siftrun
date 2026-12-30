@@ -1,0 +1,945 @@
+use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use siftrun_core::{
+    ArtifactRef, CONFIG_SCHEMA_VERSION, ENVELOPE_VERSION, ExecTargetSpec, ExperimentId,
+    ExperimentStatus, ExperimentStore, LogStream, MAX_ENVELOPE_BYTES, NewExperiment, NewLogChunk,
+    SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord,
+};
+use siftrun_store::SqliteExperimentStore;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "siftrun_mcp_e2e_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct McpStdioClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_rx: Receiver<Result<String, String>>,
+    stdout_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<String>>,
+    next_id: i64,
+    raw_stdout_lines: Vec<String>,
+    max_envelope_bytes: usize,
+}
+
+impl McpStdioClient {
+    fn spawn(
+        workspace: &Path,
+        extra_args: &[&str],
+        use_env_workspace: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let bin = env!("CARGO_BIN_EXE_siftrun-mcp");
+        let mut cmd = Command::new(bin);
+        if use_env_workspace {
+            cmd.env("SIFTRUN_WORKSPACE", workspace);
+        } else {
+            cmd.arg("--workspace").arg(workspace);
+        }
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or("failed to capture child stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("failed to capture child stdout")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or("failed to capture child stderr")?;
+
+        let (tx, rx) = mpsc::channel();
+        let stdout_thread = std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(text) => {
+                        if tx.send(Ok(text)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut collected = String::new();
+            let _ = std::io::Read::read_to_string(&mut reader, &mut collected);
+            collected
+        });
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout_rx: rx,
+            stdout_thread: Some(stdout_thread),
+            stderr_thread: Some(stderr_thread),
+            next_id: 1,
+            raw_stdout_lines: Vec::new(),
+            max_envelope_bytes: 0,
+        })
+    }
+
+    fn send_json(&mut self, msg: &Value) -> Result<(), Box<dyn Error>> {
+        let stdin = self.stdin.as_mut().ok_or("stdin already closed")?;
+        let line = serde_json::to_string(msg)?;
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn Error>> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        self.send_json(&payload)?;
+        let resp = self.recv_json()?;
+        assert_eq!(resp.get("jsonrpc"), Some(&json!("2.0")));
+        assert_eq!(resp.get("id"), Some(&json!(id)));
+        Ok(resp)
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<(), Box<dyn Error>> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        self.send_json(&payload)
+    }
+
+    fn recv_json(&mut self) -> Result<Value, Box<dyn Error>> {
+        let line = self
+            .stdout_rx
+            .recv_timeout(RPC_TIMEOUT)
+            .map_err(|err| format!("timed out waiting for MCP stdout response: {err}"))?
+            .map_err(|err| format!("stdout read error: {err}"))?;
+        let parsed: Value = serde_json::from_str(&line)
+            .map_err(|err| format!("stdout line is not valid JSON-RPC: {err}; raw={line:?}"))?;
+        assert_eq!(parsed.get("jsonrpc"), Some(&json!("2.0")));
+        self.raw_stdout_lines.push(line);
+        Ok(parsed)
+    }
+
+    fn initialize(&mut self) -> Result<Value, Box<dyn Error>> {
+        let resp = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "siftrun-e2e-test",
+                    "version": "0.1.0"
+                }
+            }),
+        )?;
+        self.notify("notifications/initialized", json!({}))?;
+        Ok(resp)
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<(Value, bool), Box<dyn Error>> {
+        let resp = self.request(
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments
+            }),
+        )?;
+        let result = resp
+            .get("result")
+            .ok_or_else(|| format!("expected result in tools/call response: {resp}"))?;
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text = result
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("expected text content in tools/call result: {result}"))?;
+
+        assert!(
+            text.len() <= MAX_ENVELOPE_BYTES,
+            "envelope exceeded {MAX_ENVELOPE_BYTES} bytes: {}",
+            text.len()
+        );
+        self.max_envelope_bytes = self.max_envelope_bytes.max(text.len());
+
+        let envelope: Value = serde_json::from_str(text)?;
+        assert_eq!(
+            envelope.get("envelope_version"),
+            Some(&json!(ENVELOPE_VERSION))
+        );
+        assert_eq!(envelope.get("tool"), Some(&json!(name)));
+        Ok((envelope, is_error))
+    }
+
+    fn finish(
+        mut self,
+    ) -> Result<(std::process::ExitStatus, String, usize, usize), Box<dyn Error>> {
+        self.stdin.take();
+        while let Ok(item) = self.stdout_rx.recv_timeout(Duration::from_secs(5)) {
+            let line = item.map_err(|err| format!("stdout read error on drain: {err}"))?;
+            let parsed: Value = serde_json::from_str(&line)
+                .map_err(|err| format!("stray non-JSON stdout line: {err}; raw={line:?}"))?;
+            assert_eq!(parsed.get("jsonrpc"), Some(&json!("2.0")));
+            self.raw_stdout_lines.push(line);
+        }
+        let status = self.child.wait()?;
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        let stderr = match self.stderr_thread.take() {
+            Some(handle) => handle.join().unwrap_or_default(),
+            None => String::new(),
+        };
+        Ok((
+            status,
+            stderr,
+            self.raw_stdout_lines.len(),
+            self.max_envelope_bytes,
+        ))
+    }
+}
+
+impl Drop for McpStdioClient {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn find_python_binary() -> Option<String> {
+    let candidates = if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    };
+    for candidate in candidates {
+        let ok = Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn build_noisy_metrics_command() -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        let script = concat!(
+            "import sys;",
+            "sys.stdout.write('\\x1b[33mEpoch 1/1: 50%|###| 50/100\\x1b[0m\\r\\x1b[32mEpoch 1/1: 100%|######| 100/100\\x1b[0m\\n');",
+            "sys.stdout.write('step=100 epoch=1 loss=0.412 acc=89.5%\\n');",
+            "sys.stdout.write('CUDA_MARKER_SEARCH_HIT training_done\\n');",
+            "sys.stdout.flush()"
+        );
+        return vec![python, "-c".to_owned(), script.to_owned()];
+    }
+
+    #[cfg(unix)]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'step=100 epoch=1 loss=0.412 acc=89.5%%\\nCUDA_MARKER_SEARCH_HIT training_done\\n'".to_owned(),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "[Console]::Out.WriteLine('step=100 epoch=1 loss=0.412 acc=89.5%'); [Console]::Out.WriteLine('CUDA_MARKER_SEARCH_HIT training_done')".to_owned(),
+        ]
+    }
+}
+
+fn build_long_running_command() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        vec!["sleep".to_owned(), "30".to_owned()]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "ping".to_owned(),
+            "-n".to_owned(),
+            "30".to_owned(),
+            "127.0.0.1".to_owned(),
+        ]
+    }
+}
+
+fn wait_for_terminal_status(
+    client: &mut McpStdioClient,
+    exp_id: &str,
+    timeout: Duration,
+) -> Result<Value, Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (env, is_err) = client.call_tool(
+            "exp_control",
+            json!({
+                "action": "status",
+                "exp_id": exp_id
+            }),
+        )?;
+        assert!(!is_err, "exp_control(status) failed: {env}");
+        let status = env["data"]["current_status"]
+            .as_str()
+            .ok_or("missing current_status")?;
+        if matches!(
+            status,
+            "succeeded" | "failed" | "cancelled" | "orphaned" | "timed_out"
+        ) {
+            return Ok(env);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for experiment {exp_id} to finish; last status={status}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("full_lifecycle")?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+
+    let init_resp = client.initialize()?;
+    let init_result = init_resp.get("result").ok_or("missing initialize result")?;
+    assert_eq!(init_result["protocolVersion"], json!("2025-11-25"));
+    assert_eq!(init_result["serverInfo"]["name"], json!("siftrun-mcp"));
+    assert!(init_result["capabilities"]["tools"].is_object());
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .ok_or("tools/list result.tools is not an array")?;
+    assert_eq!(tools.len(), 4);
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "workspace_status",
+            "exp_submit",
+            "exp_control",
+            "log_and_metrics",
+        ]
+    );
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], json!("object"));
+        assert!(tool["inputSchema"]["properties"].is_object());
+        assert!(tool["annotations"].is_object());
+    }
+
+    let (ws_env, ws_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_err);
+    assert_eq!(ws_env["status"], json!("ok"));
+    assert_eq!(
+        ws_env["data"]["sqlite_schema_version"],
+        json!(SQLITE_SCHEMA_VERSION)
+    );
+    assert_eq!(
+        ws_env["data"]["config_version"],
+        json!(CONFIG_SCHEMA_VERSION)
+    );
+    assert_eq!(ws_env["data"]["auditor"]["auditor_id"], json!("noop"));
+
+    let submit_cmd = build_noisy_metrics_command();
+    let (submit_env, submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "e2e_train_run",
+            "command": submit_cmd,
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": true,
+            "idempotency_key": "e2e_idem_001"
+        }),
+    )?;
+    assert!(!submit_err);
+    assert_eq!(submit_env["status"], json!("degraded"));
+    assert_eq!(submit_env["data"]["deduplicated"], json!(false));
+    assert_eq!(
+        submit_env["data"]["audit_summary"]["verdict"],
+        json!("unavailable")
+    );
+    let exp_id = submit_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp_id")?
+        .to_owned();
+
+    let (dup_env, dup_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "e2e_train_run",
+            "command": build_noisy_metrics_command(),
+            "target": { "kind": "local" },
+            "idempotency_key": "e2e_idem_001"
+        }),
+    )?;
+    assert!(!dup_err);
+    assert_eq!(dup_env["data"]["exp_id"], json!(exp_id));
+    assert_eq!(dup_env["data"]["deduplicated"], json!(true));
+
+    let final_status = wait_for_terminal_status(&mut client, &exp_id, Duration::from_secs(15))?;
+    assert_eq!(final_status["data"]["current_status"], json!("succeeded"));
+    assert_eq!(final_status["data"]["exit_code"], json!(0));
+
+    let (summary_env, summary_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "summary",
+            "limit": 20
+        }),
+    )?;
+    assert!(!summary_err);
+    assert_eq!(summary_env["status"], json!("ok"));
+    assert!(
+        summary_env["data"]["compression"]["raw_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(summary_env["data"]["artifact_ref"].is_string());
+
+    let (search_env, search_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "search",
+            "query": "CUDA_MARKER_SEARCH_HIT"
+        }),
+    )?;
+    assert!(!search_err);
+    let search_lines = search_env["data"]["log_lines"]
+        .as_array()
+        .ok_or("missing search log_lines")?;
+    assert!(
+        search_lines.iter().any(|line| {
+            line["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("CUDA_MARKER_SEARCH_HIT"))
+        }),
+        "expected FTS5 search hit in {search_env}"
+    );
+
+    let (tail_env, tail_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "tail",
+            "limit": 5
+        }),
+    )?;
+    assert!(!tail_err);
+    assert!(
+        !tail_env["data"]["log_lines"]
+            .as_array()
+            .ok_or("missing tail log_lines")?
+            .is_empty()
+    );
+
+    let (metrics_env, metrics_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "metrics",
+            "metric_names": ["loss", "acc"]
+        }),
+    )?;
+    assert!(!metrics_err);
+    let metrics = metrics_env["data"]["metrics"]
+        .as_array()
+        .ok_or("missing metrics array")?;
+    let loss_val = metrics
+        .iter()
+        .find(|m| m["name"] == json!("loss"))
+        .and_then(|m| m["value_f64"].as_f64())
+        .ok_or("missing loss metric")?;
+    assert!((loss_val - 0.412).abs() <= 1e-6);
+    let acc_val = metrics
+        .iter()
+        .find(|m| m["name"] == json!("acc"))
+        .and_then(|m| m["value_f64"].as_f64())
+        .ok_or("missing acc metric")?;
+    assert!((acc_val - 89.5).abs() <= 1e-6);
+
+    let (long_env, long_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "e2e_cancellable_run",
+            "command": build_long_running_command(),
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false
+        }),
+    )?;
+    assert!(!long_err);
+    assert_eq!(long_env["status"], json!("ok"));
+    let cancel_exp_id = long_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing cancel_exp_id")?
+        .to_owned();
+
+    let (cancel_env, cancel_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "cancel",
+            "exp_id": cancel_exp_id,
+            "reason": "e2e_cancel"
+        }),
+    )?;
+    assert!(!cancel_err);
+    assert_eq!(cancel_env["data"]["current_status"], json!("cancelled"));
+
+    let (retry_env, retry_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "retry",
+            "exp_id": cancel_exp_id
+        }),
+    )?;
+    assert!(!retry_err);
+    let retried_exp_id = retry_env["data"]["new_exp_id"]
+        .as_str()
+        .ok_or("missing new_exp_id on retry")?
+        .to_owned();
+    assert_ne!(retried_exp_id, cancel_exp_id);
+
+    let (cancel_retry_env, cancel_retry_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "cancel",
+            "exp_id": retried_exp_id,
+            "reason": "cleanup_after_retry"
+        }),
+    )?;
+    assert!(!cancel_retry_err);
+    assert_eq!(
+        cancel_retry_env["data"]["current_status"],
+        json!("cancelled")
+    );
+
+    let (bad_id_env, bad_id_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": "../etc/passwd"
+        }),
+    )?;
+    assert!(bad_id_err);
+    assert_eq!(bad_id_env["status"], json!("error"));
+    assert_eq!(bad_id_env["error"]["code"], json!("PATH_TRAVERSAL_DENIED"));
+
+    let unknown_resp = client.request(
+        "tools/call",
+        json!({
+            "name": "nonexistent_tool",
+            "arguments": {}
+        }),
+    )?;
+    assert_eq!(unknown_resp["error"]["code"], json!(-32602));
+
+    let (exit_status, _stderr, line_count, max_env_bytes) = client.finish()?;
+    assert!(
+        exit_status.success(),
+        "server exited non-zero: {exit_status}"
+    );
+    assert!(line_count >= 14);
+    assert!(max_env_bytes > 0 && max_env_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_recovers_orphans_on_startup_and_via_control_tool() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("orphan_recovery")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = SqliteExperimentStore::open(&db_path)?;
+    let ws_id = WorkspaceId::new("default")?;
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: ws_id.clone(),
+        root_path: ws.path().to_string_lossy().into_owned(),
+        config_version: CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    })?;
+
+    let boot_stale_id = ExperimentId::new("exp_stale_boot_01")?;
+    store.create_experiment(&NewExperiment {
+        exp_id: boot_stale_id.clone(),
+        workspace_id: ws_id.clone(),
+        name: "stale_before_boot".to_owned(),
+        idempotency_key: None,
+        command: build_noisy_metrics_command(),
+        cwd_rel: ".".to_owned(),
+        env: std::collections::BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: 1_000,
+    })?;
+    store.transition_status(&StatusTransition {
+        exp_id: boot_stale_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "simulated_crash_before_restart".to_owned(),
+        exit_code: None,
+        os_pid: Some(999_999),
+        now_ms: 1_100,
+    })?;
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let (ws_env, ws_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_err);
+    assert_eq!(ws_env["data"]["counts"]["orphaned"], json!(1));
+    assert_eq!(ws_env["data"]["counts"]["running"], json!(0));
+
+    let manual_stale_id = ExperimentId::new("exp_stale_manual_02")?;
+    store.create_experiment(&NewExperiment {
+        exp_id: manual_stale_id.clone(),
+        workspace_id: ws_id,
+        name: "stale_manual".to_owned(),
+        idempotency_key: None,
+        command: build_noisy_metrics_command(),
+        cwd_rel: ".".to_owned(),
+        env: std::collections::BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: 2_000,
+    })?;
+    store.transition_status(&StatusTransition {
+        exp_id: manual_stale_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "simulated_manual_stale".to_owned(),
+        exit_code: None,
+        os_pid: Some(888_888),
+        now_ms: 2_100,
+    })?;
+
+    let (recover_env, recover_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "recover_orphans",
+            "reason": "manual_sweep"
+        }),
+    )?;
+    assert!(!recover_err);
+    assert_eq!(
+        recover_env["data"]["recovered_exp_ids"],
+        json!([manual_stale_id.as_str()])
+    );
+
+    let (retry_env, retry_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "retry",
+            "exp_id": boot_stale_id.as_str()
+        }),
+    )?;
+    assert!(!retry_err);
+    let retried_id = retry_env["data"]["new_exp_id"]
+        .as_str()
+        .ok_or("missing new_exp_id")?
+        .to_owned();
+    let final_env = wait_for_terminal_status(&mut client, &retried_id, Duration::from_secs(15))?;
+    assert_eq!(final_env["data"]["current_status"], json!("succeeded"));
+
+    let (exit_status, stderr, _, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(stderr.contains("recovered 1 stale running experiment"));
+    assert!(max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_invalid_config_fails_closed_with_zero_stdout() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_siftrun-mcp");
+
+    let ws_bad_ver = TempWorkspace::new("invalid_ver")?;
+    std::fs::write(
+        ws_bad_ver.path().join("siftrun.toml"),
+        "config_version = 99\nworkspace_id = \"bad_ver\"\n",
+    )?;
+    let out_bad_ver = Command::new(bin)
+        .arg("--workspace")
+        .arg(ws_bad_ver.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!out_bad_ver.status.success());
+    assert!(out_bad_ver.stdout.is_empty());
+    assert!(!out_bad_ver.stderr.is_empty());
+
+    let ws_missing_ver = TempWorkspace::new("missing_ver")?;
+    std::fs::write(
+        ws_missing_ver.path().join("siftrun.toml"),
+        "workspace_id = \"missing_ver\"\n",
+    )?;
+    let out_missing_ver = Command::new(bin)
+        .arg("--workspace")
+        .arg(ws_missing_ver.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!out_missing_ver.status.success());
+    assert!(out_missing_ver.stdout.is_empty());
+
+    let ws_trav = TempWorkspace::new("cfg_traversal")?;
+    std::fs::write(
+        ws_trav.path().join("siftrun.toml"),
+        "config_version = 1\nworkspace_id = \"trav\"\ndb_rel_path = \"../escape.sqlite3\"\n",
+    )?;
+    let out_trav = Command::new(bin)
+        .arg("--workspace")
+        .arg(ws_trav.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!out_trav.status.success());
+    assert!(out_trav.stdout.is_empty());
+
+    let ws_missing_explicit = TempWorkspace::new("missing_explicit")?;
+    let out_missing_explicit = Command::new(bin)
+        .arg("--workspace")
+        .arg(ws_missing_explicit.path())
+        .arg("--config")
+        .arg("missing.toml")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!out_missing_explicit.status.success());
+    assert!(out_missing_explicit.stdout.is_empty());
+
+    let out_unknown_flag = Command::new(bin)
+        .arg("--unsupported-flag")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!out_unknown_flag.status.success());
+    assert!(out_unknown_flag.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_help_version_env_workspace_and_immediate_eof_keep_stdout_clean()
+-> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_siftrun-mcp");
+
+    let out_help = Command::new(bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(out_help.status.success());
+    assert!(out_help.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out_help.stderr).contains("--workspace"));
+
+    let out_version = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(out_version.status.success());
+    assert!(out_version.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out_version.stderr).contains("siftrun-mcp"));
+
+    let ws_eof = TempWorkspace::new("immediate_eof")?;
+    let out_eof = Command::new(bin)
+        .arg("--workspace")
+        .arg(ws_eof.path())
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(out_eof.status.success());
+    assert!(out_eof.stdout.is_empty());
+
+    let ws_env = TempWorkspace::new("env_workspace")?;
+    let mut client = McpStdioClient::spawn(ws_env.path(), &[], true)?;
+    let _ = client.initialize()?;
+    let (status_env, status_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!status_err);
+    assert_eq!(status_env["data"]["workspace_id"], json!("default"));
+    let (exit_status, _, _, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_enforces_4096_byte_envelope_bound_under_oversized_logs() -> Result<(), Box<dyn Error>>
+{
+    let ws = TempWorkspace::new("oversized_envelope")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = SqliteExperimentStore::open(&db_path)?;
+    let ws_id = WorkspaceId::new("default")?;
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: ws_id.clone(),
+        root_path: ws.path().to_string_lossy().into_owned(),
+        config_version: CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    })?;
+
+    let exp_id = ExperimentId::new("exp_huge_stdio_01")?;
+    store.create_experiment(&NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id: ws_id,
+        name: "huge_stdio_logs".to_owned(),
+        idempotency_key: None,
+        command: build_noisy_metrics_command(),
+        cwd_rel: ".".to_owned(),
+        env: std::collections::BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: 1_000,
+    })?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_huge_stdio_01.raw.log")?;
+    for seq in 1..=80u64 {
+        let content = format!("seq={seq:03} payload={}", "Q".repeat(200));
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: content.len(),
+            compacted_bytes: content.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: content,
+            artifact_ref: Some(artifact_ref.clone()),
+            created_at_ms: 1_000 + i64::try_from(seq).unwrap_or(0),
+        })?;
+    }
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+    let (log_env, log_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id.as_str(),
+            "mode": "tail",
+            "limit": 100
+        }),
+    )?;
+    assert!(!log_err);
+    assert_eq!(log_env["status"], json!("ok"));
+    assert_eq!(log_env["truncated"], json!(true));
+    assert!(
+        log_env["truncation_meta"]["total_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 4096
+    );
+    assert_eq!(
+        log_env["truncation_meta"]["artifact_ref"],
+        json!(artifact_ref.as_str())
+    );
+
+    let (exit_status, _, _, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(max_bytes > 3000 && max_bytes <= MAX_ENVELOPE_BYTES);
+    eprintln!("mcp_stdio_oversized_max_envelope_bytes={max_bytes}");
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_require_audit_true_blocks_submit_with_noop_auditor() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("require_audit")?;
+    std::fs::write(
+        ws.path().join("siftrun.toml"),
+        "config_version = 1\nworkspace_id = \"strict_lab\"\nrequire_audit = true\n",
+    )?;
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let (ws_env, ws_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_err);
+    assert_eq!(ws_env["status"], json!("degraded"));
+    assert_eq!(ws_env["data"]["workspace_id"], json!("strict_lab"));
+
+    let (submit_env, submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "strict_blocked_run",
+            "command": build_noisy_metrics_command(),
+            "target": { "kind": "local" },
+            "run_audit": true
+        }),
+    )?;
+    assert!(submit_err);
+    assert_eq!(submit_env["status"], json!("error"));
+    assert_eq!(submit_env["error"]["code"], json!("AUDITOR_UNAVAILABLE"));
+
+    let (exit_status, _, _, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
