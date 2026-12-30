@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::future::Future;
 use std::path::PathBuf;
@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siftrun_core::{
-    AuditMode, AuditRequest, AuditVerdict, ControlAction, ENVELOPE_VERSION, EnvelopeStatus,
-    ErrorCode, ExecTargetSpec, ExpControlInput, ExpSubmitInput, ExperimentId, ExperimentStatus,
-    ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogQueryMode, LogStream,
-    MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MetricQuery, MetricSpecialValue, NewExperiment,
-    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, WorkspaceConfig, WorkspaceId,
-    WorkspaceStatusInput,
+    ArtifactRef, AuditMode, AuditRequest, AuditVerdict, ControlAction, ENVELOPE_VERSION,
+    EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlInput, ExpSubmitInput, ExperimentId,
+    ExperimentStatus, ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput,
+    LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MetricQuery,
+    MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope,
+    StatusTransition, WorkspaceConfig, WorkspaceId, WorkspaceStatusInput,
 };
 use tokio::sync::Notify;
 
@@ -929,4 +929,491 @@ fn query_log_and_metrics_cursor_and_validation_work() -> Result<(), Box<dyn Erro
         );
         Ok::<(), Box<dyn Error>>(())
     })?
+}
+
+fn seed_experiment_for_summary_test(
+    store: &InMemoryStore,
+    exp_id: &ExperimentId,
+    name: &str,
+) -> Result<(), Box<dyn Error>> {
+    store.create_experiment(&NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id: WorkspaceId::new("lab_ws")?,
+        name: name.to_owned(),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: 1_700_000_050_000,
+    })?;
+    Ok(())
+}
+
+#[test]
+fn summary_prioritizes_fatal_stderr_and_anomalies_within_4kb_envelope() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempWorkspace::new("summary_fatal_priority")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(710)));
+    let clock = Arc::new(FakeClock::new(1_700_000_050_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_summary_fatal_001")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "ddp_nccl_crash")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_summary_fatal_001.raw.log")?;
+
+    for seq in 1..=25u64 {
+        let mut block = String::new();
+        for row in 0..8u64 {
+            block.push_str(&format!(
+                "[rank0]: prefetch batch {} took 1.2ms payload={}\n",
+                seq * 10 + row,
+                "A".repeat(48)
+            ));
+        }
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: block.len() * 8,
+            compacted_bytes: block.len(),
+            raw_line_count: 64,
+            compacted_line_count: 8,
+            has_fatal_trace: false,
+            content_text: block,
+            artifact_ref: Some(artifact_ref.clone()),
+            created_at_ms: 1_700_000_050_000 + i64::try_from(seq)?,
+        })?;
+    }
+
+    let anomaly_stdout = "[rank0]: Epoch 2/3 | Step 250 | train/loss: NaN | grad_norm: inf\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 26,
+        raw_bytes: anomaly_stdout.len(),
+        compacted_bytes: anomaly_stdout.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: anomaly_stdout.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_050_100,
+    })?;
+
+    let mut recorded_metrics = Vec::new();
+    for step in 1..=2i64 {
+        for idx in 0..16u32 {
+            recorded_metrics.push(ExtractedMetric::from_f64(
+                format!("metric_{idx:02}"),
+                Some(step * 100),
+                Some(step),
+                f64::from(idx) + (step as f64) * 0.25,
+                None,
+                false,
+            ));
+        }
+    }
+    recorded_metrics.push(ExtractedMetric::from_f64(
+        "train/loss",
+        Some(250),
+        Some(2),
+        f64::NAN,
+        None,
+        true,
+    ));
+    recorded_metrics.push(ExtractedMetric::from_f64(
+        "grad_norm",
+        Some(250),
+        Some(2),
+        f64::INFINITY,
+        None,
+        true,
+    ));
+    store.record_metrics(&exp_id, 26, 1_700_000_050_100, &recorded_metrics)?;
+
+    let fatal_stderr = concat!(
+        "[rank0]:[E ProcessGroupNCCL.cpp:1289] [Rank 0] Watchdog caught collective operation timeout: WorkNCCL(SeqNum=42, OpType=ALLREDUCE) ran for 1800000 milliseconds\n",
+        "slurmstepd: error: *** JOB 984122 ON gpu-node-07 CANCELLED AT 2026-12-30T11:10:00 DUE TO TIME LIMIT ***\n",
+        "slurmstepd: error: Detected 1 oom_kill event in StepId=984122.0. Some of the step tasks have been OOM Killed.\n",
+        "RuntimeError: NCCL communicator was aborted on rank 0.\n",
+        "torch.cuda.OutOfMemoryError: CUDA out of memory.\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 27,
+        raw_bytes: fatal_stderr.len(),
+        compacted_bytes: fatal_stderr.len(),
+        raw_line_count: 5,
+        compacted_line_count: 5,
+        has_fatal_trace: true,
+        content_text: fatal_stderr.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_050_200,
+    })?;
+
+    let bounded_summary = runtime.query_log_and_metrics_json(
+        RequestId::new("req_summary_fatal_1")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(100),
+        },
+    );
+    assert!(bounded_summary.len() <= MAX_ENVELOPE_BYTES);
+
+    let parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_summary.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed.data.ok_or("missing summary data")?;
+    assert!(data.compression.has_fatal_trace);
+    assert_eq!(data.anomalies_detected, 2);
+    assert!(data.metrics.len() <= 12);
+    assert_eq!(data.metrics.len(), 12);
+    assert!(data.metrics[0].is_anomaly);
+    assert!(data.metrics[1].is_anomaly);
+    assert_eq!(data.metrics[0].name, "train/loss");
+    assert_eq!(data.metrics[0].special_value, Some(MetricSpecialValue::Nan));
+    assert_eq!(data.metrics[1].name, "grad_norm");
+    assert_eq!(
+        data.metrics[1].special_value,
+        Some(MetricSpecialValue::PosInf)
+    );
+
+    let combined_lines = data
+        .log_lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined_lines.contains("Watchdog caught collective operation timeout"));
+    assert!(combined_lines.contains("DUE TO TIME LIMIT"));
+    assert!(combined_lines.contains("oom_kill"));
+    assert!(combined_lines.contains("RuntimeError: NCCL communicator"));
+    assert!(combined_lines.contains("CUDA out of memory"));
+
+    let first_stdout_pos = data
+        .log_lines
+        .iter()
+        .position(|line| line.stream == LogStream::Stdout);
+    let last_stderr_pos = data
+        .log_lines
+        .iter()
+        .rposition(|line| line.stream == LogStream::Stderr);
+    if let (Some(stdout_idx), Some(stderr_idx)) = (first_stdout_pos, last_stderr_pos) {
+        assert!(stderr_idx < stdout_idx);
+    }
+
+    let full_metrics_env = runtime.query_log_and_metrics(
+        RequestId::new("req_full_metrics_1")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(100),
+        },
+    );
+    assert_eq!(full_metrics_env.status, EnvelopeStatus::Ok);
+    let full_metrics_data = full_metrics_env.data.ok_or("missing full metrics data")?;
+    assert_eq!(full_metrics_data.metrics.len(), 34);
+    assert_eq!(full_metrics_data.anomalies_detected, 2);
+    Ok(())
+}
+
+#[test]
+fn summary_normal_healthy_run_returns_concise_tail_and_latest_metrics_within_4kb()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_healthy")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(711)));
+    let clock = Arc::new(FakeClock::new(1_700_000_060_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_summary_healthy_001")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "healthy_train")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_summary_healthy_001.raw.log")?;
+
+    for seq in 1..=80u64 {
+        let text = format!("Epoch 1 | Step {seq} | train/loss=0.{seq:03} | status=healthy\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: Some(artifact_ref.clone()),
+            created_at_ms: 1_700_000_060_000 + i64::try_from(seq)?,
+        })?;
+    }
+
+    let mut metrics = Vec::new();
+    for step in [10i64, 50i64, 80i64] {
+        for idx in 0..15u32 {
+            metrics.push(ExtractedMetric::from_f64(
+                format!("m_{idx:02}"),
+                Some(step),
+                Some(1),
+                (step as f64) + f64::from(idx) * 0.1,
+                None,
+                false,
+            ));
+        }
+    }
+    store.record_metrics(&exp_id, 80, 1_700_000_060_100, &metrics)?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_summary_healthy")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(50),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed.data.ok_or("missing healthy summary data")?;
+    assert_eq!(data.anomalies_detected, 0);
+    assert_eq!(data.metrics.len(), 12);
+
+    let mut seen_names = HashSet::new();
+    for item in &data.metrics {
+        assert!(!item.is_anomaly);
+        assert!(seen_names.insert(item.name.clone()));
+        assert_eq!(item.step, Some(80));
+    }
+
+    let last_line = data
+        .log_lines
+        .last()
+        .ok_or("expected non-empty summary tail lines")?;
+    assert!(last_line.text.contains("Step 80"));
+    assert_eq!(last_line.seq, 80);
+    Ok(())
+}
+
+#[test]
+fn summary_preserves_earlier_fatal_stderr_after_many_trailing_stdout_chunks()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_early_stderr")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(712)));
+    let clock = Arc::new(FakeClock::new(1_700_000_070_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_summary_early_err")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "early_stderr_then_noise")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_summary_early_err.raw.log")?;
+
+    let err_text = "RuntimeError: NCCL communicator failed on rank 3\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: err_text.len(),
+        compacted_bytes: err_text.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: err_text.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_070_001,
+    })?;
+
+    for seq in 2..=125u64 {
+        let noise = format!("teardown cleanup line {seq}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: noise.len(),
+            compacted_bytes: noise.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: noise,
+            artifact_ref: Some(artifact_ref.clone()),
+            created_at_ms: 1_700_000_070_000 + i64::try_from(seq)?,
+        })?;
+    }
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_summary_early_err")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed.data.ok_or("missing early stderr summary data")?;
+    let first_line = data
+        .log_lines
+        .first()
+        .ok_or("expected fatal stderr line first")?;
+    assert_eq!(first_line.stream, LogStream::Stderr);
+    assert!(first_line.text.contains("RuntimeError: NCCL communicator"));
+    Ok(())
+}
+
+#[test]
+fn summary_counts_all_anomalies_above_cap_and_respects_stream_filter() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempWorkspace::new("summary_anomalies_stream")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(713)));
+    let clock = Arc::new(FakeClock::new(1_700_000_080_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_summary_anom_stream")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "many_anomalies")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_summary_anom_stream.raw.log")?;
+
+    let stdout_tb = concat!(
+        "training step 1 ok\n",
+        "Traceback (most recent call last):\n",
+        "  File \"train.py\", line 42, in main\n",
+        "ValueError: invalid tensor shape\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: stdout_tb.len(),
+        compacted_bytes: stdout_tb.len(),
+        raw_line_count: 4,
+        compacted_line_count: 4,
+        has_fatal_trace: true,
+        content_text: stdout_tb.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_080_001,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 2,
+        raw_bytes: 32,
+        compacted_bytes: 32,
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: "FATAL: stderr only message\n".to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_080_002,
+    })?;
+
+    let mut metrics = Vec::new();
+    for step in 1..=15i64 {
+        metrics.push(ExtractedMetric::from_f64(
+            if step == 15 { "grad_norm" } else { "loss" },
+            Some(step),
+            Some(1),
+            f64::NAN,
+            None,
+            true,
+        ));
+    }
+    for step in 1..=10i64 {
+        metrics.push(ExtractedMetric::from_f64(
+            "lr",
+            Some(step),
+            Some(1),
+            1e-4,
+            None,
+            false,
+        ));
+    }
+    store.record_metrics(&exp_id, 1, 1_700_000_080_003, &metrics)?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_summary_anom_stream")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: Some(LogStream::Stdout),
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed.data.ok_or("missing filtered summary data")?;
+    assert_eq!(data.anomalies_detected, 15);
+    assert_eq!(data.metrics.len(), 12);
+    assert!(data.metrics.iter().all(|m| m.is_anomaly));
+    assert!(data.metrics.iter().any(|m| m.name == "grad_norm"));
+    assert!(data.metrics.iter().any(|m| m.name == "loss"));
+    assert!(
+        data.log_lines
+            .iter()
+            .all(|line| line.stream == LogStream::Stdout)
+    );
+    assert!(
+        data.log_lines
+            .iter()
+            .any(|line| line.text.contains("ValueError: invalid tensor shape"))
+    );
+    Ok(())
 }

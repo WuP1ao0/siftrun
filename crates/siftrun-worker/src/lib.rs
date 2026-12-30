@@ -1,6 +1,7 @@
 pub mod auditor;
 pub mod config;
 pub mod runtime;
+mod summary;
 
 #[cfg(test)]
 mod manusift_tests;

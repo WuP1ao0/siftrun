@@ -21,6 +21,10 @@ use siftrun_core::{
 use tokio::sync::Notify;
 
 use crate::config::WorkerConfig;
+use crate::summary::{
+    SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_METRIC_SCAN_LIMIT, SummaryAssemblyInput,
+    assemble_summary, merge_summary_chunks,
+};
 
 const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 const TOOL_EXP_SUBMIT: &str = "exp_submit";
@@ -783,22 +787,64 @@ impl WorkerRuntime {
         };
         let compression = self.store.log_compression_stats(&input.exp_id)?;
 
-        let (chunks, metric_records) = match input.mode {
-            LogQueryMode::Summary => {
-                let chunks = self.store.list_log_chunks(
+        if input.mode == LogQueryMode::Summary {
+            let chunk_scan_limit = limit.max(SUMMARY_CHUNK_SCAN_MIN_LIMIT);
+            let tail_chunks = self.store.list_log_chunks(
+                &input.exp_id,
+                input.stream,
+                after_seq,
+                chunk_scan_limit,
+                true,
+            )?;
+            let chunks = if input.stream.is_none() {
+                let stderr_chunks = self.store.list_log_chunks(
                     &input.exp_id,
-                    input.stream,
+                    Some(LogStream::Stderr),
                     after_seq,
-                    limit,
+                    chunk_scan_limit,
                     true,
                 )?;
-                let metrics = self.store.query_metrics(&MetricQuery {
-                    exp_id: input.exp_id.clone(),
-                    names: input.metric_names.clone(),
-                    limit,
-                })?;
-                (chunks, metrics)
-            }
+                merge_summary_chunks(tail_chunks, stderr_chunks)
+            } else {
+                tail_chunks
+            };
+            let metric_records = self.store.query_metrics(&MetricQuery {
+                exp_id: input.exp_id.clone(),
+                names: input.metric_names.clone(),
+                limit: SUMMARY_METRIC_SCAN_LIMIT,
+            })?;
+            let artifact_ref = chunks
+                .iter()
+                .find_map(|chunk| chunk.artifact_ref.clone())
+                .or_else(|| {
+                    self.store
+                        .list_log_chunks(&input.exp_id, None, None, 1, true)
+                        .ok()
+                        .and_then(|list| list.into_iter().find_map(|chunk| chunk.artifact_ref))
+                });
+            let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+            let assembled = assemble_summary(SummaryAssemblyInput {
+                exp_id: &input.exp_id,
+                compression: &compression,
+                chunks: &chunks,
+                metric_records: &metric_records,
+                artifact_ref: artifact_ref.as_ref(),
+                line_limit: max_items,
+                metric_limit: max_items,
+            });
+            return Ok(LogAndMetricsData {
+                exp_id: input.exp_id,
+                mode: input.mode,
+                compression,
+                log_lines: assembled.log_lines,
+                metrics: assembled.metrics,
+                anomalies_detected: assembled.anomalies_detected,
+                artifact_ref,
+            });
+        }
+
+        let (chunks, metric_records) = match input.mode {
+            LogQueryMode::Summary => (Vec::new(), Vec::new()),
             LogQueryMode::Search => {
                 let query = input
                     .query
