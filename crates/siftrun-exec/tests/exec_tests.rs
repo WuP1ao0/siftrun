@@ -58,6 +58,22 @@ struct RecordingSink {
 }
 
 impl RecordingSink {
+    fn stdout_bytes(&self) -> Vec<u8> {
+        let guard = match self.stdout.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
+    fn stderr_bytes(&self) -> Vec<u8> {
+        let guard = match self.stderr.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
     fn stdout_string(&self) -> String {
         let guard = match self.stdout.lock() {
             Ok(g) => g,
@@ -801,6 +817,176 @@ fn local_executor_streams_large_concurrent_output_and_nonzero_exit() -> Result<(
     assert_eq!(outcome.exit_code, Some(7));
     assert_eq!(sink.stdout_string().len(), 4096 * 32);
     assert_eq!(sink.stderr_string().len(), 4096 * 32);
+    Ok(())
+}
+
+fn build_multi_megabyte_dual_stream_command(
+    blocks_per_stream: usize,
+    block_bytes: usize,
+) -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        let script = concat!(
+            "import sys, threading\n",
+            "blocks = int(sys.argv[1])\n",
+            "block_size = int(sys.argv[2])\n",
+            "barrier = threading.Barrier(2)\n",
+            "errors = []\n",
+            "def write_all(stream, data):\n",
+            "    view = memoryview(data)\n",
+            "    offset = 0\n",
+            "    while offset < len(view):\n",
+            "        written = stream.write(view[offset:])\n",
+            "        if not written:\n",
+            "            raise RuntimeError('short write on pipe')\n",
+            "        offset += written\n",
+            "def pump(stream, prefix, fill):\n",
+            "    try:\n",
+            "        barrier.wait()\n",
+            "        pad = fill * (block_size - 9)\n",
+            "        for i in range(blocks):\n",
+            "            header = f'{prefix}{i:04d}:'.encode('ascii')\n",
+            "            write_all(stream, header + pad + b'\\n')\n",
+            "        stream.flush()\n",
+            "    except BaseException as exc:\n",
+            "        errors.append(exc)\n",
+            "t_out = threading.Thread(target=pump, args=(sys.stdout.buffer, 'OUT', b'O'))\n",
+            "t_err = threading.Thread(target=pump, args=(sys.stderr.buffer, 'ERR', b'E'))\n",
+            "t_out.start()\n",
+            "t_err.start()\n",
+            "t_out.join()\n",
+            "t_err.join()\n",
+            "if errors:\n",
+            "    raise errors[0]\n",
+        );
+        return vec![
+            python,
+            "-c".to_owned(),
+            script.to_owned(),
+            blocks_per_stream.to_string(),
+            block_bytes.to_string(),
+        ];
+    }
+
+    #[cfg(unix)]
+    {
+        let shell_script = concat!(
+            "blocks=\"$1\"; bsize=\"$2\"; padlen=$((bsize - 9)); ",
+            "pump() { ",
+            "  prefix=\"$1\"; fill=\"$2\"; ",
+            "  awk -v n=\"$blocks\" -v p=\"$prefix\" -v f=\"$fill\" -v plen=\"$padlen\" 'BEGIN { ",
+            "    pad = \"\"; for (k = 0; k < plen; k++) pad = pad f; ",
+            "    for (i = 0; i < n; i++) printf \"%s%04d:%s\\n\", p, i, pad; ",
+            "  }'; ",
+            "}; ",
+            "pump OUT O & p1=$!; ",
+            "pump ERR E >&2 & p2=$!; ",
+            "wait \"$p1\" && wait \"$p2\"",
+        );
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            shell_script.to_owned(),
+            "--".to_owned(),
+            blocks_per_stream.to_string(),
+            block_bytes.to_string(),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        let ps_script = concat!(
+            "param([int]$blocks,[int]$bsize); ",
+            "$out = [Console]::OpenStandardOutput(); ",
+            "$err = [Console]::OpenStandardError(); ",
+            "$padO = [string]::new([char]'O', $bsize - 9); ",
+            "$padE = [string]::new([char]'E', $bsize - 9); ",
+            "$enc = [Text.Encoding]::ASCII; ",
+            "for ($i = 0; $i -lt $blocks; $i++) { ",
+            "  $bo = $enc.GetBytes(('OUT{0:D4}:{1}`n' -f $i, $padO)); ",
+            "  $be = $enc.GetBytes(('ERR{0:D4}:{1}`n' -f $i, $padE)); ",
+            "  $out.Write($bo, 0, $bo.Length); ",
+            "  $err.Write($be, 0, $be.Length); ",
+            "} ",
+            "$out.Flush(); $err.Flush()",
+        );
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            ps_script.to_owned(),
+            blocks_per_stream.to_string(),
+            block_bytes.to_string(),
+        ]
+    }
+}
+
+fn assert_expected_stream_blocks(
+    actual: &[u8],
+    prefix: &str,
+    fill: u8,
+    blocks_per_stream: usize,
+    block_bytes: usize,
+) {
+    assert_eq!(actual.len(), blocks_per_stream * block_bytes);
+    let mut chunks = actual.chunks_exact(block_bytes);
+    assert!(chunks.remainder().is_empty());
+    let mut expected_block = vec![fill; block_bytes];
+    expected_block[block_bytes - 1] = b'\n';
+    for (idx, chunk) in chunks.by_ref().enumerate() {
+        let header = format!("{prefix}{idx:04}:");
+        let header_bytes = header.as_bytes();
+        expected_block[..header_bytes.len()].copy_from_slice(header_bytes);
+        assert_eq!(chunk, expected_block.as_slice());
+    }
+}
+
+#[test]
+fn local_executor_streams_multi_megabyte_output_without_loss() -> Result<(), Box<dyn Error>> {
+    const BLOCKS_PER_STREAM: usize = 24;
+    const BLOCK_BYTES: usize = 65_536;
+    const EXPECTED_STREAM_BYTES: usize = BLOCKS_PER_STREAM * BLOCK_BYTES;
+
+    const { assert!(siftrun_exec::local::STREAM_READ_BUFFER_BYTES == 65_536) };
+    const { assert!(EXPECTED_STREAM_BYTES * 2 >= 2 * 1024 * 1024) };
+
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("multi_mb_dual_streams")?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_multi_mb_dual_streams")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_multi_megabyte_dual_stream_command(BLOCKS_PER_STREAM, BLOCK_BYTES),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+    let start = Instant::now();
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink_dyn))?;
+    let wall = start.elapsed();
+
+    assert_eq!(outcome.termination, ExecTermination::Completed);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(outcome.os_pid.is_some());
+    assert!(wall < Duration::from_secs(20));
+
+    let stdout_bytes = sink.stdout_bytes();
+    let stderr_bytes = sink.stderr_bytes();
+    assert_eq!(stdout_bytes.len(), EXPECTED_STREAM_BYTES);
+    assert_eq!(stderr_bytes.len(), EXPECTED_STREAM_BYTES);
+    assert_eq!(
+        stdout_bytes.len().saturating_add(stderr_bytes.len()),
+        EXPECTED_STREAM_BYTES * 2
+    );
+
+    assert_expected_stream_blocks(&stdout_bytes, "OUT", b'O', BLOCKS_PER_STREAM, BLOCK_BYTES);
+    assert_expected_stream_blocks(&stderr_bytes, "ERR", b'E', BLOCKS_PER_STREAM, BLOCK_BYTES);
     Ok(())
 }
 

@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::path_guard::resolve_workspace_cwd;
 
-const STREAM_READ_BUFFER_BYTES: usize = 8192;
+pub const STREAM_READ_BUFFER_BYTES: usize = 65_536;
 const COMPLETED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ABORTED_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
