@@ -1,0 +1,812 @@
+#![cfg(feature = "ssh")]
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use russh::keys::PrivateKey;
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::server::{
+    Auth, ChannelOpenHandle, Config as ServerConfig, Handler, Msg, RunningServerHandle, Server,
+    Session, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId, Sig};
+use siftrun_core::{
+    CancelToken, CommandExecutor, ErrorCode, ExecRequest, ExecTargetSpec, ExecTermination,
+    ExperimentId, LogStream, LogStreamSink, SshProfileConfig,
+};
+use siftrun_exec::SshExecutor;
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, oneshot};
+
+const TEST_SSH_USER: &str = "siftrun_tester";
+const SERVER_HOST_KEY_SEED: u8 = 0x11;
+const MISMATCHED_HOST_KEY_SEED: u8 = 0x22;
+const AUTHORIZED_CLIENT_KEY_SEED: u8 = 0x33;
+const UNAUTHORIZED_CLIENT_KEY_SEED: u8 = 0x44;
+const HANG_READY_LINE: &str = "hang-stream-ready\n";
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "siftrun_ssh_loopback_{prefix}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct RecordingSink {
+    stdout: Mutex<Vec<u8>>,
+    stderr: Mutex<Vec<u8>>,
+    stdout_notify: Notify,
+}
+
+impl Default for RecordingSink {
+    fn default() -> Self {
+        Self {
+            stdout: Mutex::new(Vec::new()),
+            stderr: Mutex::new(Vec::new()),
+            stdout_notify: Notify::new(),
+        }
+    }
+}
+
+impl RecordingSink {
+    fn stdout_string(&self) -> String {
+        let guard = match self.stdout.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    fn stderr_string(&self) -> String {
+        let guard = match self.stderr.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    async fn wait_for_stdout_substring(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut notified = pin!(self.stdout_notify.notified());
+            notified.as_mut().enable();
+            if self.stdout_string().contains(needle) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.stdout_string().contains(needle);
+            }
+        }
+    }
+}
+
+impl LogStreamSink for RecordingSink {
+    fn on_chunk(&self, stream: LogStream, bytes: &[u8]) {
+        let target = match stream {
+            LogStream::Stdout => &self.stdout,
+            LogStream::Stderr => &self.stderr,
+        };
+        let mut guard = match target.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.extend_from_slice(bytes);
+        drop(guard);
+        if stream == LogStream::Stdout {
+            self.stdout_notify.notify_waiters();
+        }
+    }
+}
+
+struct ServerState {
+    expected_user: String,
+    authorized_client_key: russh::keys::PublicKey,
+    auth_attempts: AtomicUsize,
+    exec_attempts: AtomicUsize,
+    signal_term_received: AtomicBool,
+    channel_closed: AtomicBool,
+    termination_notify: Notify,
+    last_command: Mutex<Option<String>>,
+}
+
+impl ServerState {
+    fn new(expected_user: &str, authorized_client_key: russh::keys::PublicKey) -> Self {
+        Self {
+            expected_user: expected_user.to_owned(),
+            authorized_client_key,
+            auth_attempts: AtomicUsize::new(0),
+            exec_attempts: AtomicUsize::new(0),
+            signal_term_received: AtomicBool::new(false),
+            channel_closed: AtomicBool::new(false),
+            termination_notify: Notify::new(),
+            last_command: Mutex::new(None),
+        }
+    }
+
+    fn auth_attempts(&self) -> usize {
+        self.auth_attempts.load(Ordering::SeqCst)
+    }
+
+    fn exec_attempts(&self) -> usize {
+        self.exec_attempts.load(Ordering::SeqCst)
+    }
+
+    fn signal_or_close_observed(&self) -> bool {
+        self.signal_term_received.load(Ordering::SeqCst)
+            || self.channel_closed.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_signal_or_close(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut notified = pin!(self.termination_notify.notified());
+            notified.as_mut().enable();
+            if self.signal_or_close_observed() {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.signal_or_close_observed();
+            }
+        }
+    }
+
+    fn last_command(&self) -> Option<String> {
+        let guard = match self.last_command.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
+    fn record_command(&self, command: String) {
+        let mut guard = match self.last_command.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(command);
+    }
+}
+
+struct LoopbackServerFactory {
+    state: Arc<ServerState>,
+}
+
+struct LoopbackSessionHandler {
+    state: Arc<ServerState>,
+}
+
+impl Server for LoopbackServerFactory {
+    type Handler = LoopbackSessionHandler;
+
+    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+        LoopbackSessionHandler {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Handler for LoopbackSessionHandler {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.state.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        if user == self.state.expected_user
+            && key.public_key.key_data() == self.state.authorized_client_key.key_data()
+        {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.channel_closed.store(true, Ordering::SeqCst);
+        self.state.termination_notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        _channel: ChannelId,
+        signal: Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if matches!(signal, Sig::TERM) {
+            self.state
+                .signal_term_received
+                .store(true, Ordering::SeqCst);
+            self.state.termination_notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.exec_attempts.fetch_add(1, Ordering::SeqCst);
+        let command = String::from_utf8_lossy(data).into_owned();
+        self.state.record_command(command.clone());
+        session.channel_success(channel)?;
+
+        if command.contains("SIFTRUN_TEST_STREAM_OK") {
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let _ = handle.data(channel, b"stdout-chunk-1\n".to_vec()).await;
+                let _ = handle
+                    .extended_data(channel, 1, b"stderr-chunk-1\n".to_vec())
+                    .await;
+                tokio::task::yield_now().await;
+                let _ = handle.data(channel, b"stdout-chunk-2\n".to_vec()).await;
+                let _ = handle
+                    .extended_data(channel, 1, b"stderr-chunk-2\n".to_vec())
+                    .await;
+                tokio::task::yield_now().await;
+                let _ = handle.data(channel, b"stdout-chunk-3\n".to_vec()).await;
+                let _ = handle
+                    .extended_data(channel, 1, b"stderr-chunk-3\n".to_vec())
+                    .await;
+                let _ = handle.exit_status_request(channel, 0).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+        } else if command.contains("SIFTRUN_TEST_EXIT_7") {
+            session.extended_data(channel, 1, b"fatal: simulated remote failure\n".to_vec())?;
+            session.eof(channel)?;
+            session.exit_status_request(channel, 7)?;
+            session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_HANG") {
+            session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
+        } else {
+            session.extended_data(channel, 1, b"unexpected test command\n".to_vec())?;
+            session.exit_status_request(channel, 127)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
+
+        Ok(())
+    }
+}
+
+struct LoopbackServer {
+    port: u16,
+    state: Arc<ServerState>,
+    shutdown_handle: Option<RunningServerHandle>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LoopbackServer {
+    async fn start(
+        host_key: PrivateKey,
+        authorized_client_key: russh::keys::PublicKey,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut config = ServerConfig::default();
+        config.keys.push(host_key);
+        config.auth_rejection_time = Duration::from_millis(50);
+        config.auth_rejection_time_initial = Some(Duration::from_millis(10));
+        config.inactivity_timeout = Some(Duration::from_secs(30));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let state = Arc::new(ServerState::new(TEST_SSH_USER, authorized_client_key));
+        let factory_state = Arc::clone(&state);
+
+        let (handle_tx, handle_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut factory = LoopbackServerFactory {
+                state: factory_state,
+            };
+            let running = factory.run_on_socket(Arc::new(config), &listener);
+            let _ = handle_tx.send(running.handle());
+            let _ = running.await;
+        });
+
+        let shutdown_handle = handle_rx.await?;
+        Ok(Self {
+            port,
+            state,
+            shutdown_handle: Some(shutdown_handle),
+            server_task: Some(server_task),
+        })
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn state(&self) -> &Arc<ServerState> {
+        &self.state
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(handle) = self.shutdown_handle.take() {
+            handle.shutdown("test_complete".to_owned());
+        }
+        if let Some(mut task) = self.server_task.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.shutdown_handle.take() {
+            handle.shutdown("test_drop".to_owned());
+        }
+        if let Some(task) = self.server_task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn build_test_runtime() -> Result<tokio::runtime::Runtime, Box<dyn Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(rt)
+}
+
+fn deterministic_ed25519_key(seed_byte: u8) -> PrivateKey {
+    PrivateKey::from(Ed25519Keypair::from_seed(&[seed_byte; 32]))
+}
+
+fn write_private_key_file(
+    dir: &Path,
+    filename: &str,
+    key: &PrivateKey,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let path = dir.join(filename);
+    let openssh = key.to_openssh(LineEnding::LF)?;
+    std::fs::write(&path, openssh.as_bytes())?;
+    Ok(path)
+}
+
+fn write_known_hosts_entry(
+    dir: &Path,
+    filename: &str,
+    port: u16,
+    host_pubkey: &russh::keys::PublicKey,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let path = dir.join(filename);
+    let pubkey_line = host_pubkey.to_openssh()?;
+    let content = format!("[127.0.0.1]:{port} {pubkey_line}\n");
+    std::fs::write(&path, content)?;
+    Ok(path)
+}
+
+fn build_executor(port: u16, key_path: PathBuf, known_hosts_path: PathBuf) -> SshExecutor {
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "loopback".to_owned(),
+        SshProfileConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            user: TEST_SSH_USER.to_owned(),
+            key_path,
+            known_hosts_path,
+            remote_workdir: "/workspace/remote".to_owned(),
+        },
+    );
+    SshExecutor::new(profiles).with_connect_timeout(Duration::from_secs(5))
+}
+
+fn build_exec_request(
+    workspace_root: &Path,
+    exp_id: &str,
+    marker: &str,
+    timeout_secs: u64,
+) -> Result<ExecRequest, Box<dyn Error>> {
+    let mut env = BTreeMap::new();
+    env.insert("SIFTRUN_LOOPBACK_ENV".to_owned(), "verified_v2".to_owned());
+    Ok(ExecRequest {
+        exp_id: ExperimentId::new(exp_id)?,
+        workspace_root: workspace_root.to_path_buf(),
+        cwd_rel: "runs".to_owned(),
+        command: vec!["runner".to_owned(), marker.to_owned()],
+        env,
+        target: ExecTargetSpec::Ssh {
+            profile: "loopback".to_owned(),
+        },
+        timeout_secs,
+    })
+}
+
+#[test]
+fn ssh_loopback_streams_stdout_stderr_and_returns_exit_zero() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("stream_ok")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_stream_ok",
+            "SIFTRUN_TEST_STREAM_OK",
+            15,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.os_pid, None);
+        assert_eq!(
+            sink.stdout_string(),
+            "stdout-chunk-1\nstdout-chunk-2\nstdout-chunk-3\n"
+        );
+        assert_eq!(
+            sink.stderr_string(),
+            "stderr-chunk-1\nstderr-chunk-2\nstderr-chunk-3\n"
+        );
+        assert!(!sink.stdout_string().contains("stderr-chunk"));
+        assert!(!sink.stderr_string().contains("stdout-chunk"));
+
+        let last_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record executed command")?;
+        assert!(last_cmd.contains("cd -- '/workspace/remote/runs'"));
+        assert!(last_cmd.contains("SIFTRUN_LOOPBACK_ENV='verified_v2'"));
+        assert!(last_cmd.contains("SIFTRUN_TEST_STREAM_OK"));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_propagates_nonzero_exit_code() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("exit_7")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(temp.path(), "exp_ssh_exit_7", "SIFTRUN_TEST_EXIT_7", 15)?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(7));
+        assert!(sink.stdout_string().is_empty());
+        assert_eq!(sink.stderr_string(), "fatal: simulated remote failure\n");
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_rejects_mismatched_host_key() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("mismatched_host_key")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let mismatched_key = deterministic_ed25519_key(MISMATCHED_HOST_KEY_SEED);
+    let mismatched_pub = mismatched_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &mismatched_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_host_mismatch",
+            "SIFTRUN_TEST_STREAM_OK",
+            15,
+        )?;
+        let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+
+        let err = executor
+            .execute(&request, CancelToken::new(), sink)
+            .await
+            .err()
+            .ok_or("expected mismatched host key rejection")?;
+
+        assert_eq!(err.code(), ErrorCode::ExecutionFailure);
+        assert!(err.to_string().contains("mismatch"));
+        assert_eq!(server.state().auth_attempts(), 0);
+        assert_eq!(server.state().exec_attempts(), 0);
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_rejects_unknown_host_entry() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("unknown_host")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+    let empty_known_hosts_path = temp.path().join("known_hosts_empty");
+    std::fs::write(&empty_known_hosts_path, "")?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let wrong_port = if server.port() == u16::MAX {
+            server.port() - 1
+        } else {
+            server.port() + 1
+        };
+        let other_port_known_hosts_path = write_known_hosts_entry(
+            temp.path(),
+            "known_hosts_other_port",
+            wrong_port,
+            &server_pub,
+        )?;
+
+        let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_unknown_host",
+            "SIFTRUN_TEST_STREAM_OK",
+            15,
+        )?;
+
+        let executor_empty =
+            build_executor(server.port(), key_path.clone(), empty_known_hosts_path);
+        let err_empty = executor_empty
+            .execute(&request, CancelToken::new(), Arc::clone(&sink))
+            .await
+            .err()
+            .ok_or("expected unknown host rejection with empty known_hosts")?;
+        assert_eq!(err_empty.code(), ErrorCode::ExecutionFailure);
+        assert!(err_empty.to_string().contains("unknown host"));
+
+        let executor_other_port =
+            build_executor(server.port(), key_path, other_port_known_hosts_path);
+        let err_other_port = executor_other_port
+            .execute(&request, CancelToken::new(), sink)
+            .await
+            .err()
+            .ok_or("expected unknown host rejection with wrong port entry")?;
+        assert_eq!(err_other_port.code(), ErrorCode::ExecutionFailure);
+        assert!(err_other_port.to_string().contains("unknown host"));
+
+        assert_eq!(server.state().auth_attempts(), 0);
+        assert_eq!(server.state().exec_attempts(), 0);
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_rejects_unauthorized_client_key() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("unauthorized_client")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let authorized_client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let authorized_client_pub = authorized_client_key.public_key().clone();
+    let unauthorized_client_key = deterministic_ed25519_key(UNAUTHORIZED_CLIENT_KEY_SEED);
+
+    let key_path = write_private_key_file(
+        temp.path(),
+        "unauthorized_id_ed25519",
+        &unauthorized_client_key,
+    )?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, authorized_client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_unauth_client",
+            "SIFTRUN_TEST_STREAM_OK",
+            15,
+        )?;
+        let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+
+        let err = executor
+            .execute(&request, CancelToken::new(), sink)
+            .await
+            .err()
+            .ok_or("expected unauthorized client key rejection")?;
+
+        assert_eq!(err.code(), ErrorCode::ExecutionFailure);
+        assert!(err.to_string().contains("authentication rejected"));
+        assert!(server.state().auth_attempts() >= 1);
+        assert_eq!(server.state().exec_attempts(), 0);
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_cancels_running_command_cleanly() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("cancel")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(temp.path(), "exp_ssh_cancel", "SIFTRUN_TEST_HANG", 30)?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_for_wait = Arc::clone(&sink);
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let cancel_task = tokio::spawn(async move {
+            let saw_first_line = sink_for_wait
+                .wait_for_stdout_substring(HANG_READY_LINE, Duration::from_secs(5))
+                .await;
+            trigger.cancel();
+            saw_first_line
+        });
+
+        let start = Instant::now();
+        let outcome = executor.execute(&request, cancel, sink_dyn).await?;
+        let wall = start.elapsed();
+        let saw_first_line = cancel_task.await?;
+
+        assert!(saw_first_line);
+        assert_eq!(outcome.termination, ExecTermination::Cancelled);
+        assert_eq!(outcome.exit_code, None);
+        assert!(wall < Duration::from_secs(2));
+        assert!(sink.stdout_string().contains(HANG_READY_LINE));
+
+        assert!(
+            server
+                .state()
+                .wait_for_signal_or_close(Duration::from_secs(1))
+                .await
+        );
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_enforces_execution_timeout() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("timeout")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(temp.path(), "exp_ssh_timeout", "SIFTRUN_TEST_HANG", 1)?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let start = Instant::now();
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+        let wall = start.elapsed();
+
+        assert_eq!(outcome.termination, ExecTermination::TimedOut);
+        assert_eq!(outcome.exit_code, None);
+        assert!(wall < Duration::from_secs(3));
+        assert!(sink.stdout_string().contains(HANG_READY_LINE));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}

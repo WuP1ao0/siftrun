@@ -332,7 +332,7 @@ async fn execute_ssh(
     };
 
     let mut config = russh::client::Config::default();
-    config.inactivity_timeout = Some(Duration::from_secs(request.timeout_secs));
+    config.inactivity_timeout = Some(Duration::from_secs(request.timeout_secs.saturating_add(5)));
     let config = Arc::new(config);
 
     let mut cancel_watch = CancelWatch::new(cancel);
