@@ -8,10 +8,12 @@ use siftrun_exec::LocalExecutor;
 use siftrun_exec::SshExecutor;
 use siftrun_log::DeterministicLogProcessor;
 use siftrun_store::SqliteExperimentStore;
-use siftrun_worker::{NoopPaperAuditor, WorkerConfig, WorkerRuntime, executors_from_iter};
+use siftrun_worker::{
+    ManuSiftAdapter, NoopPaperAuditor, WorkerConfig, WorkerRuntime, executors_from_iter,
+};
 
 use crate::McpAppError;
-use crate::config::LoadedWorkspace;
+use crate::config::{ExternalAuditorConfig, LoadedWorkspace};
 
 pub struct BootstrappedRuntime {
     pub runtime: Arc<WorkerRuntime>,
@@ -23,10 +25,13 @@ pub fn bootstrap_runtime(loaded: LoadedWorkspace) -> Result<BootstrappedRuntime,
     let executors = build_executors(&loaded);
 
     let log_processor: Arc<dyn LogProcessor> = Arc::new(DeterministicLogProcessor::new());
-    let auditor: Arc<dyn PaperAuditor> = Arc::new(NoopPaperAuditor);
+    let auditor = build_auditor(&loaded.auditor);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
-    let worker_config = WorkerConfig::from_workspace(loaded.workspace_root, loaded.config);
+    let mut worker_config = WorkerConfig::from_workspace(loaded.workspace_root, loaded.config);
+    if let Some(timeout_ms) = loaded.auditor.timeout_ms {
+        worker_config = worker_config.with_audit_timeout_ms(timeout_ms);
+    }
     let runtime = Arc::new(WorkerRuntime::new(
         store,
         executors,
@@ -42,6 +47,13 @@ pub fn bootstrap_runtime(loaded: LoadedWorkspace) -> Result<BootstrappedRuntime,
         runtime,
         recovered_orphans,
     })
+}
+
+fn build_auditor(config: &ExternalAuditorConfig) -> Arc<dyn PaperAuditor> {
+    match config.to_manusift_adapter_config() {
+        Some(adapter_cfg) => Arc::new(ManuSiftAdapter::new(adapter_cfg)),
+        None => Arc::new(NoopPaperAuditor),
+    }
 }
 
 #[cfg(feature = "ssh")]

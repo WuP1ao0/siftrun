@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use siftrun_mcp::McpAppError;
 use siftrun_mcp::cli::{
-    CliAction, parse_cli_args, resolve_config_arg, resolve_workspace_arg, usage_text, version_text,
+    CliAction, parse_cli_args, resolve_auditor_overrides, resolve_config_arg,
+    resolve_workspace_arg, usage_text, version_text,
 };
-use siftrun_mcp::config::load_workspace;
+use siftrun_mcp::config::load_workspace_with_overrides;
 use siftrun_mcp::runtime::bootstrap_runtime;
 use siftrun_mcp::transport::serve_stdio;
 
@@ -25,9 +26,14 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), McpAppError> {
         CliAction::Serve(opts) => opts,
     };
 
+    let auditor_overrides = resolve_auditor_overrides(&options)?;
     let workspace_root = resolve_workspace_arg(options.workspace)?;
     let explicit_config = resolve_config_arg(options.config);
-    let loaded = load_workspace(&workspace_root, explicit_config.as_deref())?;
+    let loaded = load_workspace_with_overrides(
+        &workspace_root,
+        explicit_config.as_deref(),
+        &auditor_overrides,
+    )?;
     let bootstrapped = bootstrap_runtime(loaded)?;
 
     if !bootstrapped.recovered_orphans.is_empty() {
