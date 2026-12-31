@@ -546,12 +546,11 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
-        if !feats.has_lparen
-            && feats.pipe_count == 0
+        if feats.pipe_count == 0
             && !feats.has_lbrace
             && !feats.has_rbrace
             && let Some(multiword_metrics) =
-                try_extract_multiword_metric_colon_line(trimmed, banner_epoch)
+                try_extract_multiword_metric_line(trimmed, banner_epoch, feats.has_lparen)
         {
             for metric in multiword_metrics {
                 push_deduped(
@@ -1579,27 +1578,44 @@ fn is_labeled_unit_forbidden_lead(first_word: &str) -> bool {
     )
 }
 
-fn try_extract_multiword_metric_colon_line(
+fn try_extract_multiword_metric_line(
     line: &str,
     banner_epoch: Option<i64>,
+    has_lparen: bool,
 ) -> Option<Vec<ExtractedMetric>> {
     if is_system_error_kv_skip_line(line)
         || starts_with_error_class_prefix(line)
         || line.contains("://")
-        || line.contains('=')
         || line.contains('|')
     {
         return None;
     }
-    let (raw_lhs, raw_rhs) = line.split_once(':')?;
-    if raw_rhs.contains(':') {
+    let (raw_lhs, raw_rhs) = if let Some((l, r)) = line.split_once(':') {
+        if line.contains('=') || r.contains(':') {
+            return None;
+        }
+        (l, r)
+    } else if let Some((l, r)) = line.split_once('=') {
+        if r.contains('=') {
+            return None;
+        }
+        (l, r)
+    } else {
         return None;
-    }
+    };
     let rhs = raw_rhs.trim();
     if rhs.is_empty() {
         return None;
     }
-    let parsed = parse_metric_value(rhs)?;
+    let parsed = if has_lparen {
+        let (frac_val, consumed_end) = try_parse_kv_fraction_percent(rhs, rhs.as_bytes(), 0)?;
+        if consumed_end != rhs.len() {
+            return None;
+        }
+        frac_val
+    } else {
+        parse_metric_value(rhs)?
+    };
 
     let lhs = raw_lhs.trim();
     if lhs.is_empty() || lhs.contains(['(', ')']) {

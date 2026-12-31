@@ -367,6 +367,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"collective operation timeout")
                     || starts_with_ascii_ci(rest, b"core dumped")
                     || starts_with_ascii_ci(rest, b"corrupt archive")
+                    || starts_with_ascii_ci(rest, b"corrupted size vs. prev_size")
                     || (starts_with_ascii_ci(rest, b"command not found")
                         && i >= 2
                         && bytes[i - 2] == b':'
@@ -402,6 +403,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'd', b'a') => {
                 if starts_with_ascii_ci(rest, b"data_loss:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'd', b'o') => {
+                if starts_with_ascii_ci(rest, b"double free or corruption") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -477,6 +483,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     return LineDiagnosticKind::Fatal;
                 }
             }
+            (b'f', b'r') => {
+                if starts_with_ascii_ci(rest, b"free(): invalid ") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'g', b'r') => {
                 if !preserve && starts_with_ascii_ci(rest, b"gradient overflow") {
                     preserve = true;
@@ -542,13 +553,20 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     preserve = true;
                 }
             }
+            (b'm', b'a') => {
+                if starts_with_ascii_ci(rest, b"malloc(): ") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'm', b'e') => {
                 if starts_with_ascii_ci(rest, b"memorysanitizer:") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
             (b'm', b'u') => {
-                if starts_with_ascii_ci(rest, b"multiple definition of ") {
+                if starts_with_ascii_ci(rest, b"multiple definition of ")
+                    || starts_with_ascii_ci(rest, b"munmap_chunk(): ")
+                {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -567,6 +585,8 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'n', b'o') => {
                 if starts_with_ascii_ci(rest, b"no module named ")
                     || starts_with_ascii_ci(rest, b"no space left on device")
+                    || starts_with_ascii_ci(rest, b"no solution found when resolving dependencies")
+                    || starts_with_ascii_ci(rest, b"no matching distribution found for ")
                     || (starts_with_ascii_ci(rest, b"no such file or directory")
                         && i >= 2
                         && matches!(bytes[i - 2], b':' | b']')
@@ -637,6 +657,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     || starts_with_ascii_ci(rest, b"panic:")
                     || matches_standalone_word_at(bytes, i, b"panic")
                 {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'p', b'u') => {
+                if starts_with_ascii_ci(rest, b"pure virtual method called") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -753,7 +778,9 @@ fn fatal_continuation_for_line(line: &str) -> FatalContinuation {
             remaining: MAX_TEX_CONTINUATION_LINES,
         };
     }
-    if contains_cpp_or_compiler_exception_header(bytes) || contains_resolve_package_not_found(bytes)
+    if contains_cpp_or_compiler_exception_header(bytes)
+        || contains_resolve_package_not_found(bytes)
+        || contains_ascii_ci(bytes, b"no solution found when resolving dependencies")
     {
         return FatalContinuation::ExceptionDetail {
             remaining: MAX_FATAL_CONTINUATION_LINES,

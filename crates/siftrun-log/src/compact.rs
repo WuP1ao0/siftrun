@@ -130,7 +130,7 @@ fn fold_consecutive<S: AsRef<str>>(
                 continue;
             }
             line_template_into(candidate, &mut next_tmpl);
-            if next_tmpl == cur_tmpl {
+            if templates_match_for_folding(&cur_tmpl, &next_tmpl) {
                 tmpl_end += 1;
             } else {
                 next_cached_idx = Some(tmpl_end);
@@ -485,6 +485,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             return Some("<DOCKER_BUILD_STEP>");
         }
         b'0'..=b'9' => {
+            if is_ray_timestamped_info_line(trimmed) {
+                return Some("<RAY_INFO>");
+            }
             if is_xla_tf_info_chatter_line(trimmed) {
                 return Some("<XLA_TF_INFO>");
             }
@@ -614,8 +617,16 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         {
             return Some("<HF_INIT_INFO>");
         }
-        b'G' if is_apt_get_line(bytes) && !contains_build_error_keyword(bytes) => {
-            return Some("<APT_GET>");
+        b'G' => {
+            if is_lightning_init_boilerplate_line(trimmed) {
+                return Some("<LIGHTNING_INIT>");
+            }
+            if is_apt_get_line(bytes) && !contains_build_error_keyword(bytes) {
+                return Some("<APT_GET>");
+            }
+        }
+        b'H' | b'M' | b'T' if is_lightning_init_boilerplate_line(trimmed) => {
+            return Some("<LIGHTNING_INIT>");
         }
         b'[' if !contains_build_error_keyword(bytes) => {
             if is_deepspeed_info_chatter_line(trimmed) {
@@ -628,8 +639,13 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
                 return Some("<PIP_NOTICE>");
             }
         }
-        b'(' if is_vllm_info_chatter_line(trimmed) => {
-            return Some("<VLLM_INFO>");
+        b'(' => {
+            if is_vllm_info_chatter_line(trimmed) {
+                return Some("<VLLM_INFO>");
+            }
+            if is_ray_actor_info_chatter_line(trimmed) {
+                return Some("<RAY_INFO>");
+            }
         }
         b'B' if !contains_build_error_keyword(bytes) => {
             if is_bare_build_object_step(trimmed) {
@@ -642,10 +658,18 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
                 return Some("<PIP_WHEEL>");
             }
         }
-        b'L' if is_bare_link_step(trimmed) && !contains_build_error_keyword(bytes) => {
-            return Some("<BUILD_STEP>");
+        b'L' => {
+            if is_lightning_init_boilerplate_line(trimmed) {
+                return Some("<LIGHTNING_INIT>");
+            }
+            if is_bare_link_step(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<BUILD_STEP>");
+            }
         }
         b'I' => {
+            if is_lightning_init_boilerplate_line(trimmed) {
+                return Some("<LIGHTNING_INIT>");
+            }
             if is_xla_tf_info_chatter_line(trimmed) {
                 return Some("<XLA_TF_INFO>");
             }
@@ -709,6 +733,14 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     None
 }
 
+fn templates_match_for_folding(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            ("<RAY_INFO>", "<VLLM_INFO>") | ("<VLLM_INFO>", "<RAY_INFO>")
+        )
+}
+
 fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
     matches!(
         tmpl,
@@ -718,7 +750,132 @@ fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
             | "<INDUCTOR_AUTOTUNE>"
             | "<DEEPSPEED_INFO>"
             | "<VLLM_INFO>"
+            | "<RAY_INFO>"
+            | "<LIGHTNING_INIT>"
     )
+}
+
+fn is_ray_timestamped_info_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 32
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    if !(bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[17..19].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let mut i = 19;
+    if i < bytes.len() && matches!(bytes[i], b',' | b'.') {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    let ws_start = i;
+    while i < bytes.len() && matches!(bytes[i], b'\t' | b' ') {
+        i += 1;
+    }
+    if i == ws_start || !bytes[i..].starts_with(b"INFO") {
+        return false;
+    }
+    i += 4;
+    let ws2_start = i;
+    while i < bytes.len() && matches!(bytes[i], b'\t' | b' ') {
+        i += 1;
+    }
+    if i == ws2_start {
+        return false;
+    }
+    let file_start = i;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b':' {
+        i += 1;
+    }
+    if i < file_start + 4
+        || i >= bytes.len()
+        || bytes[i] != b':'
+        || !trimmed[file_start..i].ends_with(".py")
+    {
+        return false;
+    }
+    i += 1;
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == line_start || !bytes[i..].starts_with(b" -- ") {
+        return false;
+    }
+    !contains_deepspeed_vllm_excluded_keyword(bytes)
+}
+
+fn is_ray_actor_info_chatter_line(trimmed: &str) -> bool {
+    if !trimmed.starts_with('(') {
+        return false;
+    }
+    let Some(close_pos) = trimmed.find(')') else {
+        return false;
+    };
+    if !(6..=96).contains(&close_pos) {
+        return false;
+    }
+    let tag = &trimmed[1..close_pos];
+    if tag.contains(['[', ']']) {
+        return false;
+    }
+    let Some(pid_pos) = tag.find("pid=") else {
+        return false;
+    };
+    if pid_pos == 0
+        || tag.as_bytes()[pid_pos - 1] != b' '
+        || !tag
+            .as_bytes()
+            .get(pid_pos + 4)
+            .is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let rest = trimmed[close_pos + 1..].trim_start_matches([' ', '\t']);
+    if !(rest.starts_with("INFO ") || rest.starts_with("INFO\t")) {
+        return false;
+    }
+    !contains_deepspeed_vllm_excluded_keyword(trimmed.as_bytes())
+}
+
+fn is_lightning_init_boilerplate_line(trimmed: &str) -> bool {
+    let matched = trimmed.starts_with("GPU available: ")
+        || trimmed.starts_with("TPU available: ")
+        || trimmed.starts_with("HPU available: ")
+        || trimmed.starts_with("MPS available: ")
+        || trimmed.starts_with("Initializing distributed: GLOBAL_RANK:")
+        || is_lightning_local_rank_line(trimmed);
+    matched && !contains_deepspeed_vllm_excluded_keyword(trimmed.as_bytes())
+}
+
+fn is_lightning_local_rank_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("LOCAL_RANK: ") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && rest[i..].starts_with(" - CUDA_VISIBLE_DEVICES:")
 }
 
 fn is_deepspeed_info_chatter_line(trimmed: &str) -> bool {
@@ -2394,6 +2551,56 @@ mod tests {
         ] {
             line_template_into(vllm_line, &mut tmpl);
             assert_eq!(tmpl, "<VLLM_INFO>", "expected <VLLM_INFO> for: {vllm_line}");
+        }
+
+        for ray_line in [
+            "2026-12-31 07:40:01,123\tINFO worker.py:1749 -- Started a local Ray instance. View the dashboard at 127.0.0.1:8265",
+            "2026-12-31 07:40:01 INFO worker.py:1749 -- Connecting to existing Ray cluster",
+            "(RayWorkerWrapper pid=18493) INFO Initializing worker process on node 0",
+            "(TrainActor pid=22101, ip=10.0.0.2) INFO Synchronized shard table",
+        ] {
+            line_template_into(ray_line, &mut tmpl);
+            assert_eq!(tmpl, "<RAY_INFO>", "expected <RAY_INFO> for: {ray_line}");
+        }
+
+        for ray_preserved in [
+            "(RayWorkerWrapper pid=12303) WARNING 12-31 07:40:05 worker.py:310] Slow interconnect on rank 2",
+            "2026-12-31 07:40:01,123\tERROR worker.py:1749 -- Worker crashed",
+            "2026-12-31 07:40:01,123\tINFO worker.py:1749 -- step=10 loss=0.412",
+            "(RayWorkerWrapper pid=12303) INFO 12-31 07:40:05 worker.py:310] OOM during cache init",
+        ] {
+            line_template_into(ray_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<RAY_INFO>",
+                "must NOT fold Ray alert or metric line: {ray_preserved}"
+            );
+        }
+
+        for pl_line in [
+            "GPU available: True (cuda), used: True",
+            "TPU available: False, using: 0 TPU cores",
+            "HPU available: False, using: 0 HPUs",
+            "MPS available: False, using: 0 MPS devices",
+            "Initializing distributed: GLOBAL_RANK: 0, MEMBER: 1/8",
+            "LOCAL_RANK: 0 - CUDA_VISIBLE_DEVICES: [0,1,2,3,4,5,6,7]",
+        ] {
+            line_template_into(pl_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<LIGHTNING_INIT>",
+                "expected <LIGHTNING_INIT> for: {pl_line}"
+            );
+        }
+
+        for pl_preserved in [
+            "GPU available: False, WARNING: falling back to CPU",
+            "LOCAL_RANK: 0 - CUDA_VISIBLE_DEVICES: [0] ERROR: failed to bind",
+            "Initializing distributed: GLOBAL_RANK: 0 failed with timeout",
+        ] {
+            line_template_into(pl_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<LIGHTNING_INIT>",
+                "must NOT fold Lightning alert line: {pl_preserved}"
+            );
         }
 
         for vllm_preserved in [
