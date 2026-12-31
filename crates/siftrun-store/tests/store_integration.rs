@@ -2847,3 +2847,164 @@ fn zero_seq_camelcase_hit_is_never_skipped_when_fts_fills_limit() -> Result<(), 
     assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
     Ok(())
 }
+
+#[test]
+fn query_metrics_trims_padded_names_skips_blank_entries_and_retains_rare_series()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c18_trimmed_names")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c18_trimmed_names",
+        "exp_c18_trimmed",
+        None,
+        1000,
+    )?)?;
+
+    store.record_metrics(
+        &exp.exp_id,
+        1,
+        2000,
+        &[
+            ExtractedMetric::from_f64("train/loss", Some(10), Some(1), 0.61, None, false),
+            ExtractedMetric::from_f64(
+                "val/acc@1",
+                Some(10),
+                Some(1),
+                83.5,
+                Some("%".to_owned()),
+                false,
+            ),
+            ExtractedMetric::from_f64("grad_norm", Some(10), Some(1), 1.4, None, false),
+        ],
+    )?;
+
+    let padded = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: Some(vec!["  Train/Loss ".to_owned(), " Val/Acc@1 ".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(
+        padded
+            .iter()
+            .map(|m| (m.name.as_str(), m.value_f64))
+            .collect::<Vec<_>>(),
+        vec![("train/loss", Some(0.61)), ("val/acc@1", Some(83.5))]
+    );
+
+    let all_blank = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: Some(vec!["   ".to_owned(), "\t".to_owned(), "".to_owned()]),
+        limit: 20,
+    })?;
+    assert!(all_blank.is_empty());
+
+    let mixed_blank = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id,
+        names: Some(vec![
+            "  ".to_owned(),
+            " Train/Loss ".to_owned(),
+            "".to_owned(),
+        ]),
+        limit: 20,
+    })?;
+    assert_eq!(mixed_blank.len(), 1);
+    assert_eq!(mixed_blank[0].name, "train/loss");
+    assert_eq!(mixed_blank[0].value_f64, Some(0.61));
+
+    let sat_exp = store.create_experiment(&sample_experiment(
+        "ws_c18_trimmed_names",
+        "exp_c18_saturated_5000",
+        None,
+        3000,
+    )?)?;
+    let mut batch = Vec::with_capacity(5002);
+    for step in 1..=5000i64 {
+        let epoch = Some((step - 1) / 1000 + 1);
+        batch.push(ExtractedMetric::from_f64(
+            "train/loss",
+            Some(step),
+            epoch,
+            2.2 - (step as f64) * 0.0003,
+            None,
+            false,
+        ));
+        if step == 100 {
+            batch.push(ExtractedMetric::from_f64(
+                "val/acc@1",
+                Some(100),
+                epoch,
+                72.0,
+                Some("%".to_owned()),
+                false,
+            ));
+        }
+        if step == 500 {
+            batch.push(ExtractedMetric::from_f64(
+                "val/acc@1",
+                Some(500),
+                epoch,
+                92.5,
+                Some("%".to_owned()),
+                false,
+            ));
+        }
+    }
+    store.record_metrics(&sat_exp.exp_id, 1, 3100, &batch)?;
+
+    let sat_20 = store.query_metrics(&MetricQuery {
+        exp_id: sat_exp.exp_id.clone(),
+        names: Some(vec!["  Train/Loss ".to_owned(), " Val/Acc@1 ".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(sat_20.len(), 20);
+    assert!(
+        sat_20
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert!(
+        sat_20
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(500) && m.value_f64 == Some(92.5))
+    );
+    assert!(
+        sat_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(5000))
+    );
+
+    let sat_4096 = store.query_metrics(&MetricQuery {
+        exp_id: sat_exp.exp_id,
+        names: Some(vec!["  Train/Loss ".to_owned(), " Val/Acc@1 ".to_owned()]),
+        limit: 4096,
+    })?;
+    assert_eq!(sat_4096.len(), 4096);
+    assert!(
+        sat_4096
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert!(
+        sat_4096
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(1))
+    );
+    assert!(
+        sat_4096
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(5000))
+    );
+    assert!(
+        sat_4096
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(100) && m.value_f64 == Some(72.0))
+    );
+    assert!(
+        sat_4096
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(500) && m.value_f64 == Some(92.5))
+    );
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}

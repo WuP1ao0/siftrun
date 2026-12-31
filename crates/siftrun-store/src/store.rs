@@ -737,8 +737,13 @@ impl ExperimentStore for SqliteExperimentStore {
             return Ok(Vec::new());
         }
         let expanded_names = match &query.names {
-            Some(names) if names.is_empty() => return Ok(Vec::new()),
-            Some(names) => Some(expand_metric_query_names(names)),
+            Some(names) => {
+                let expanded = expand_metric_query_names(names);
+                if expanded.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(expanded)
+            }
             None => None,
         };
 
@@ -959,11 +964,15 @@ struct MetricsSqlPlan {
 fn expand_metric_query_names(names: &[String]) -> Vec<String> {
     let mut expanded_names = Vec::with_capacity(names.len());
     for name in names {
-        if !expanded_names.contains(name) {
-            expanded_names.push(name.clone());
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        let lowered = name.to_ascii_lowercase();
-        if lowered != *name && !expanded_names.contains(&lowered) {
+        if !expanded_names.iter().any(|existing| existing == trimmed) {
+            expanded_names.push(trimmed.to_owned());
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        if lowered != trimmed && !expanded_names.contains(&lowered) {
             expanded_names.push(lowered);
         }
     }
@@ -3104,6 +3113,253 @@ mod tests {
             vec![10, 11]
         );
         assert!(stderr_page2.iter().all(|c| c.stream == LogStream::Stderr));
+        Ok(())
+    }
+
+    #[test]
+    fn trimmed_metric_query_names_expand_filter_skip_blanks_and_use_index()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::BTreeMap;
+
+        use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
+        use siftrun_core::{
+            CONFIG_SCHEMA_VERSION, ExecTargetSpec, ExperimentId, ExperimentStore, ExtractedMetric,
+            MetricQuery, NewExperiment, SQLITE_SCHEMA_VERSION, WorkspaceId, WorkspaceRecord,
+        };
+
+        use super::{
+            build_earliest_series_sql_plan, build_latest_series_and_anomalies_sql_plan,
+            build_metrics_sql_plan, expand_metric_query_names,
+        };
+
+        assert_eq!(
+            expand_metric_query_names(&[
+                "   ".to_owned(),
+                "  Train/Loss ".to_owned(),
+                "\t".to_owned(),
+                " Val/Acc@1 ".to_owned(),
+                "".to_owned(),
+                "train/loss".to_owned(),
+                "\tTrain/Loss\r\n".to_owned(),
+            ]),
+            vec![
+                "Train/Loss".to_owned(),
+                "train/loss".to_owned(),
+                "Val/Acc@1".to_owned(),
+                "val/acc@1".to_owned(),
+            ]
+        );
+        assert!(
+            expand_metric_query_names(&["   ".to_owned(), "\t".to_owned(), "".to_owned()])
+                .is_empty()
+        );
+
+        let exp_id = ExperimentId::new("exp_trimmed_plan")?;
+        let padded_names = vec!["  Train/Loss ".to_owned(), " Val/Acc@1 ".to_owned()];
+        let expanded = expand_metric_query_names(&padded_names);
+        let main_plan = build_metrics_sql_plan(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: Some(padded_names.clone()),
+            limit: 20,
+        });
+        assert!(
+            main_plan
+                .sql
+                .contains("AND name IN (?2, ?3, ?4, ?5) ORDER BY metric_id DESC LIMIT ?6;")
+        );
+        assert_eq!(
+            main_plan.bound_values,
+            vec![
+                Value::Text("exp_trimmed_plan".to_owned()),
+                Value::Text("Train/Loss".to_owned()),
+                Value::Text("train/loss".to_owned()),
+                Value::Text("Val/Acc@1".to_owned()),
+                Value::Text("val/acc@1".to_owned()),
+                Value::Integer(20),
+            ]
+        );
+
+        let latest_plan = build_latest_series_and_anomalies_sql_plan(&exp_id, Some(&expanded));
+        let earliest_plan = build_earliest_series_sql_plan(&exp_id, Some(&expanded));
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        {
+            let conn = store.lock_conn()?;
+            for (label, plan) in [
+                ("trimmed_main", main_plan),
+                ("trimmed_latest", latest_plan),
+                ("trimmed_earliest", earliest_plan),
+            ] {
+                let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+                let mut stmt = conn.prepare(&explain_sql)?;
+                let mut rows = stmt.query(params_from_iter(plan.bound_values.iter()))?;
+                let mut details = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let detail: String = row.get(3)?;
+                    details.push(detail);
+                }
+                let combined = details.join(" | ");
+                assert!(
+                    combined.contains("idx_metrics_exp_name_step"),
+                    "expected {label} to use idx_metrics_exp_name_step, got: {combined}"
+                );
+                assert!(
+                    !combined.contains("SCAN metrics"),
+                    "expected {label} to avoid full table scan, got: {combined}"
+                );
+            }
+        }
+
+        let ws = WorkspaceRecord {
+            workspace_id: WorkspaceId::new("ws_trimmed_names")?,
+            root_path: "/workspace/trimmed".to_owned(),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        store.ensure_workspace(&ws)?;
+        let exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_trimmed_5000")?,
+            workspace_id: ws.workspace_id,
+            name: "trimmed-5000".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1000,
+        })?;
+
+        let mut batch = Vec::with_capacity(5003);
+        for step in 1..=5000i64 {
+            let epoch = Some((step - 1) / 1000 + 1);
+            batch.push(ExtractedMetric::from_f64(
+                "train/loss",
+                Some(step),
+                epoch,
+                2.0 - (step as f64) * 0.0003,
+                None,
+                false,
+            ));
+            if step == 100 {
+                batch.push(ExtractedMetric::from_f64(
+                    "val/acc@1",
+                    Some(100),
+                    epoch,
+                    68.5,
+                    Some("%".to_owned()),
+                    false,
+                ));
+            }
+            if step == 500 {
+                batch.push(ExtractedMetric::from_f64(
+                    "val/acc@1",
+                    Some(500),
+                    epoch,
+                    90.25,
+                    Some("%".to_owned()),
+                    false,
+                ));
+            }
+            if step == 250 {
+                batch.push(ExtractedMetric::from_f64(
+                    "grad_norm",
+                    Some(250),
+                    epoch,
+                    f64::NAN,
+                    None,
+                    false,
+                ));
+            }
+        }
+        store.record_metrics(&exp.exp_id, 1, 2000, &batch)?;
+
+        let blank_only = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec!["   ".to_owned(), "\t".to_owned(), "".to_owned()]),
+            limit: 20,
+        })?;
+        assert!(blank_only.is_empty());
+
+        let mixed_valid_and_blank = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec![
+                "  ".to_owned(),
+                " Train/Loss ".to_owned(),
+                "".to_owned(),
+            ]),
+            limit: 5,
+        })?;
+        assert_eq!(mixed_valid_and_blank.len(), 5);
+        assert!(mixed_valid_and_blank.iter().all(|m| m.name == "train/loss"));
+        assert_eq!(
+            mixed_valid_and_blank
+                .iter()
+                .map(|m| m.step)
+                .collect::<Vec<_>>(),
+            vec![Some(4996), Some(4997), Some(4998), Some(4999), Some(5000)]
+        );
+
+        let padded_20 = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(padded_names.clone()),
+            limit: 20,
+        })?;
+        assert_eq!(padded_20.len(), 20);
+        assert!(
+            padded_20
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        assert!(
+            padded_20.iter().any(|m| m.name == "val/acc@1"
+                && m.step == Some(500)
+                && m.value_f64 == Some(90.25))
+        );
+        assert!(
+            padded_20
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(5000))
+        );
+        assert!(!padded_20.iter().any(|m| m.name == "grad_norm"));
+
+        let padded_4096 = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id,
+            names: Some(padded_names),
+            limit: 4096,
+        })?;
+        assert_eq!(padded_4096.len(), 4096);
+        assert!(
+            padded_4096
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        assert!(
+            padded_4096
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(1))
+        );
+        assert!(
+            padded_4096
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(5000))
+        );
+        assert!(
+            padded_4096
+                .iter()
+                .any(|m| m.name == "val/acc@1" && m.step == Some(100) && m.value_f64 == Some(68.5))
+        );
+        assert!(
+            padded_4096.iter().any(|m| m.name == "val/acc@1"
+                && m.step == Some(500)
+                && m.value_f64 == Some(90.25))
+        );
+        assert!(!padded_4096.iter().any(|m| m.name == "grad_norm"));
+        assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
         Ok(())
     }
 }
