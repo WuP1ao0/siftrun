@@ -88,6 +88,40 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+pub fn describe_crash_exit_code(code: i32) -> Option<&'static str> {
+    match code {
+        134 => Some("SIGABRT"),
+        136 => Some("SIGFPE"),
+        137 => Some("SIGKILL (likely OOM killer)"),
+        139 => Some("SIGSEGV (segmentation fault)"),
+        143 => Some("SIGTERM"),
+        -1073741819 => Some("STATUS_ACCESS_VIOLATION"),
+        -1073741571 => Some("STATUS_STACK_OVERFLOW"),
+        -1073740791 => Some("STATUS_STACK_BUFFER_OVERRUN"),
+        _ => None,
+    }
+}
+
+fn extract_exit_code_and_signal(status: std::process::ExitStatus) -> (Option<i32>, Option<i32>) {
+    if let Some(code) = status.code() {
+        return (Some(code), None);
+    }
+    #[cfg(unix)]
+    if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return (Some(128i32.saturating_add(sig)), Some(sig));
+    }
+    (None, None)
+}
+
+pub fn format_signal_termination_line(signal: i32, exit_code: i32) -> String {
+    match describe_crash_exit_code(exit_code) {
+        Some(desc) => format!(
+            "[siftrun] terminated_by_signal: signal {signal}, exit_code {exit_code} ({desc})\n"
+        ),
+        None => format!("[siftrun] terminated_by_signal: signal {signal}, exit_code {exit_code}\n"),
+    }
+}
+
 fn validate_local_request(request: &ExecRequest) -> Result<(), CoreError> {
     if request.target != ExecTargetSpec::Local {
         return Err(CoreError::InvalidInput(
@@ -443,10 +477,15 @@ async fn execute_local(
         LocalWaitRace::Exited(Ok(status)) => {
             child_guard.disarm();
             drop(child_guard);
+            let (exit_code, term_signal) = extract_exit_code_and_signal(status);
             stdout_task.drain(COMPLETED_DRAIN_TIMEOUT).await;
             stderr_task.drain(COMPLETED_DRAIN_TIMEOUT).await;
+            if let (Some(sig), Some(code)) = (term_signal, exit_code) {
+                let line = format_signal_termination_line(sig, code);
+                sink.on_chunk(LogStream::Stderr, line.as_bytes());
+            }
             Ok(ExecOutcome {
-                exit_code: status.code(),
+                exit_code,
                 os_pid,
                 termination: ExecTermination::Completed,
                 duration_ms: elapsed_ms(start),
@@ -503,5 +542,96 @@ impl CommandExecutor for LocalExecutor {
         sink: Arc<dyn LogStreamSink>,
     ) -> Pin<Box<dyn Future<Output = Result<ExecOutcome, CoreError>> + Send + 'a>> {
         Box::pin(execute_local(request, cancel, sink))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        describe_crash_exit_code, extract_exit_code_and_signal, format_signal_termination_line,
+    };
+
+    #[test]
+    fn describe_crash_exit_code_maps_known_and_ignores_normal_codes() {
+        assert_eq!(describe_crash_exit_code(134), Some("SIGABRT"));
+        assert_eq!(describe_crash_exit_code(136), Some("SIGFPE"));
+        assert_eq!(
+            describe_crash_exit_code(137),
+            Some("SIGKILL (likely OOM killer)")
+        );
+        assert_eq!(
+            describe_crash_exit_code(139),
+            Some("SIGSEGV (segmentation fault)")
+        );
+        assert_eq!(describe_crash_exit_code(143), Some("SIGTERM"));
+        assert_eq!(
+            describe_crash_exit_code(-1073741819),
+            Some("STATUS_ACCESS_VIOLATION")
+        );
+        assert_eq!(
+            describe_crash_exit_code(-1073741571),
+            Some("STATUS_STACK_OVERFLOW")
+        );
+        assert_eq!(
+            describe_crash_exit_code(-1073740791),
+            Some("STATUS_STACK_BUFFER_OVERRUN")
+        );
+
+        for normal in [0, 1, 2, 127, -1, 138] {
+            assert_eq!(describe_crash_exit_code(normal), None);
+        }
+    }
+
+    #[test]
+    fn format_signal_termination_line_formats_known_and_unknown_signals() {
+        assert_eq!(
+            format_signal_termination_line(9, 137),
+            "[siftrun] terminated_by_signal: signal 9, exit_code 137 (SIGKILL (likely OOM killer))\n"
+        );
+        assert_eq!(
+            format_signal_termination_line(11, 139),
+            "[siftrun] terminated_by_signal: signal 11, exit_code 139 (SIGSEGV (segmentation fault))\n"
+        );
+        assert_eq!(
+            format_signal_termination_line(6, 134),
+            "[siftrun] terminated_by_signal: signal 6, exit_code 134 (SIGABRT)\n"
+        );
+        assert_eq!(
+            format_signal_termination_line(10, 138),
+            "[siftrun] terminated_by_signal: signal 10, exit_code 138\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extract_exit_code_and_signal_preserves_windows_exit_codes() {
+        use std::os::windows::process::ExitStatusExt as _;
+
+        let status_137 = std::process::ExitStatus::from_raw(137);
+        assert_eq!(extract_exit_code_and_signal(status_137), (Some(137), None));
+
+        let status_av = std::process::ExitStatus::from_raw(0xC000_0005);
+        assert_eq!(
+            extract_exit_code_and_signal(status_av),
+            (Some(-1073741819), None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_exit_code_and_signal_maps_unix_signals_and_normal_exits() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let status_sigkill = std::process::ExitStatus::from_raw(9);
+        assert_eq!(
+            extract_exit_code_and_signal(status_sigkill),
+            (Some(137), Some(9))
+        );
+
+        let status_normal_137 = std::process::ExitStatus::from_raw(137 << 8);
+        assert_eq!(
+            extract_exit_code_and_signal(status_normal_137),
+            (Some(137), None)
+        );
     }
 }

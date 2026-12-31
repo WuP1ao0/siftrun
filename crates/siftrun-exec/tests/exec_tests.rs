@@ -13,8 +13,10 @@ use siftrun_core::{
     CancelToken, CommandExecutor, ErrorCode, ExecRequest, ExecTargetKind, ExecTargetSpec,
     ExecTermination, ExperimentId, LogStream, LogStreamSink,
 };
+use siftrun_exec::local::format_signal_termination_line;
 use siftrun_exec::{
-    LocalExecutor, build_remote_exec_command, posix_shell_quote, resolve_workspace_cwd,
+    LocalExecutor, build_remote_exec_command, describe_crash_exit_code, posix_shell_quote,
+    resolve_workspace_cwd,
 };
 use tokio::sync::Notify;
 
@@ -1386,5 +1388,150 @@ fn local_executor_streams_unflushed_python_output_before_exit() -> Result<(), Bo
     assert_eq!(outcome.exit_code, None);
     assert!(wall < Duration::from_secs(10));
     assert!(sink.stdout_string().contains(expected_marker));
+    Ok(())
+}
+
+fn build_exit_code_command(code: i32) -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        return vec![
+            python,
+            "-c".to_owned(),
+            format!("import sys; sys.exit({code})"),
+        ];
+    }
+
+    #[cfg(unix)]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("exit {code}"),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            format!("exit {code}"),
+        ]
+    }
+}
+
+#[test]
+fn describe_crash_exit_code_and_signal_line_cover_posix_and_windows_codes() {
+    let expected_cases = [
+        (134, "SIGABRT"),
+        (136, "SIGFPE"),
+        (137, "SIGKILL (likely OOM killer)"),
+        (139, "SIGSEGV (segmentation fault)"),
+        (143, "SIGTERM"),
+        (-1073741819, "STATUS_ACCESS_VIOLATION"),
+        (-1073741571, "STATUS_STACK_OVERFLOW"),
+        (-1073740791, "STATUS_STACK_BUFFER_OVERRUN"),
+    ];
+    for (code, desc) in expected_cases {
+        assert_eq!(describe_crash_exit_code(code), Some(desc));
+    }
+
+    for normal_code in [0, 1, 2, 127, -1] {
+        assert_eq!(describe_crash_exit_code(normal_code), None);
+    }
+
+    assert_eq!(
+        format_signal_termination_line(9, 137),
+        "[siftrun] terminated_by_signal: signal 9, exit_code 137 (SIGKILL (likely OOM killer))\n"
+    );
+    assert_eq!(
+        format_signal_termination_line(11, 139),
+        "[siftrun] terminated_by_signal: signal 11, exit_code 139 (SIGSEGV (segmentation fault))\n"
+    );
+    assert_eq!(
+        format_signal_termination_line(6, 134),
+        "[siftrun] terminated_by_signal: signal 6, exit_code 134 (SIGABRT)\n"
+    );
+    assert_eq!(
+        format_signal_termination_line(10, 138),
+        "[siftrun] terminated_by_signal: signal 10, exit_code 138\n"
+    );
+}
+
+#[test]
+fn local_executor_preserves_exit_code_137_without_extra_signal_line() -> Result<(), Box<dyn Error>>
+{
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("exit_137")?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_exit_137")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: build_exit_code_command(137),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink_dyn))?;
+
+    assert_eq!(outcome.termination, ExecTermination::Completed);
+    assert_eq!(outcome.exit_code, Some(137));
+    assert!(sink.stderr_string().is_empty());
+    let pid = outcome.os_pid.ok_or("expected spawned child pid")?;
+    assert!(wait_until_pid_dead(pid, Duration::from_secs(3)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn local_executor_maps_unix_sigkill_to_137_and_emits_stderr_diagnostic()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("unix_sigkill")?;
+
+    let command = if let Some(python) = find_python_binary() {
+        vec![
+            python,
+            "-c".to_owned(),
+            "import os, signal; os.kill(os.getpid(), signal.SIGKILL)".to_owned(),
+        ]
+    } else {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "kill -KILL $$".to_owned(),
+        ]
+    };
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_unix_sigkill")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command,
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink_dyn))?;
+
+    assert_eq!(outcome.termination, ExecTermination::Completed);
+    assert_eq!(outcome.exit_code, Some(137));
+    let stderr = sink.stderr_string();
+    assert!(stderr.contains("terminated_by_signal"));
+    assert!(stderr.contains("signal 9"));
+    assert!(stderr.contains("exit_code 137"));
+    assert!(stderr.contains("SIGKILL (likely OOM killer)"));
+    let pid = outcome.os_pid.ok_or("expected spawned child pid")?;
+    assert!(wait_until_pid_dead(pid, Duration::from_secs(3)));
     Ok(())
 }

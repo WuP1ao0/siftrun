@@ -9,7 +9,7 @@ pub const CRATE_NAME: &str = "siftrun-exec";
 #[cfg(feature = "ssh")]
 pub const SSH_FEATURE_ENABLED: bool = true;
 
-pub use local::LocalExecutor;
+pub use local::{LocalExecutor, describe_crash_exit_code};
 pub use path_guard::resolve_workspace_cwd;
 pub use posix::{build_remote_exec_command, is_valid_posix_env_key, posix_shell_quote};
 #[cfg(feature = "ssh")]
