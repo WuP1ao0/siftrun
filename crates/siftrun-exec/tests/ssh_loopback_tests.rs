@@ -1,6 +1,6 @@
 #![cfg(feature = "ssh")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -30,6 +30,7 @@ const MISMATCHED_HOST_KEY_SEED: u8 = 0x22;
 const AUTHORIZED_CLIENT_KEY_SEED: u8 = 0x33;
 const UNAUTHORIZED_CLIENT_KEY_SEED: u8 = 0x44;
 const HANG_READY_LINE: &str = "hang-stream-ready\n";
+const GRACEFUL_TERM_STDERR_LINE: &str = "graceful-term-flushed-stderr\n";
 
 struct TempDirGuard {
     path: PathBuf,
@@ -138,6 +139,7 @@ struct ServerState {
     auth_attempts: AtomicUsize,
     exec_attempts: AtomicUsize,
     signal_term_received: AtomicBool,
+    signal_kill_received: AtomicBool,
     channel_closed: AtomicBool,
     termination_notify: Notify,
     last_command: Mutex<Option<String>>,
@@ -151,6 +153,7 @@ impl ServerState {
             auth_attempts: AtomicUsize::new(0),
             exec_attempts: AtomicUsize::new(0),
             signal_term_received: AtomicBool::new(false),
+            signal_kill_received: AtomicBool::new(false),
             channel_closed: AtomicBool::new(false),
             termination_notify: Notify::new(),
             last_command: Mutex::new(None),
@@ -165,8 +168,17 @@ impl ServerState {
         self.exec_attempts.load(Ordering::SeqCst)
     }
 
+    fn signal_term_received(&self) -> bool {
+        self.signal_term_received.load(Ordering::SeqCst)
+    }
+
+    fn signal_kill_received(&self) -> bool {
+        self.signal_kill_received.load(Ordering::SeqCst)
+    }
+
     fn signal_or_close_observed(&self) -> bool {
         self.signal_term_received.load(Ordering::SeqCst)
+            || self.signal_kill_received.load(Ordering::SeqCst)
             || self.channel_closed.load(Ordering::SeqCst)
     }
 
@@ -185,6 +197,25 @@ impl ServerState {
             let remaining = deadline.saturating_duration_since(now);
             if tokio::time::timeout(remaining, notified).await.is_err() {
                 return self.signal_or_close_observed();
+            }
+        }
+    }
+
+    async fn wait_for_signal_kill(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut notified = pin!(self.termination_notify.notified());
+            notified.as_mut().enable();
+            if self.signal_kill_received() {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.signal_kill_received();
             }
         }
     }
@@ -212,6 +243,7 @@ struct LoopbackServerFactory {
 
 struct LoopbackSessionHandler {
     state: Arc<ServerState>,
+    graceful_term_channels: HashSet<ChannelId>,
 }
 
 impl Server for LoopbackServerFactory {
@@ -220,6 +252,7 @@ impl Server for LoopbackServerFactory {
     fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
         LoopbackSessionHandler {
             state: Arc::clone(&self.state),
+            graceful_term_channels: HashSet::new(),
         }
     }
 }
@@ -264,15 +297,34 @@ impl Handler for LoopbackSessionHandler {
 
     async fn signal(
         &mut self,
-        _channel: ChannelId,
+        channel: ChannelId,
         signal: Sig,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if matches!(signal, Sig::TERM) {
-            self.state
-                .signal_term_received
-                .store(true, Ordering::SeqCst);
-            self.state.termination_notify.notify_waiters();
+        match signal {
+            Sig::TERM => {
+                self.state
+                    .signal_term_received
+                    .store(true, Ordering::SeqCst);
+                self.state.termination_notify.notify_waiters();
+                if self.graceful_term_channels.remove(&channel) {
+                    session.extended_data(
+                        channel,
+                        1,
+                        GRACEFUL_TERM_STDERR_LINE.as_bytes().to_vec(),
+                    )?;
+                    session.exit_status_request(channel, 143)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+            }
+            Sig::KILL => {
+                self.state
+                    .signal_kill_received
+                    .store(true, Ordering::SeqCst);
+                self.state.termination_notify.notify_waiters();
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -314,6 +366,21 @@ impl Handler for LoopbackSessionHandler {
             session.eof(channel)?;
             session.exit_status_request(channel, 7)?;
             session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_SIGNAL_KILL") {
+            session.exit_signal_request(channel, Sig::KILL, false, "", "")?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_SIGNAL_SEGV") {
+            session.exit_signal_request(channel, Sig::SEGV, true, "cuda illegal address", "")?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_SIGNAL_BUS") {
+            session.exit_signal_request(channel, Sig::Custom("BUS".to_owned()), false, "", "")?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_GRACEFUL_TERM") {
+            self.graceful_term_channels.insert(channel);
+            session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
         } else if command.contains("SIFTRUN_TEST_HANG") {
             session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
         } else {
@@ -805,6 +872,14 @@ fn ssh_loopback_enforces_execution_timeout() -> Result<(), Box<dyn Error>> {
         assert_eq!(outcome.exit_code, None);
         assert!(wall < Duration::from_secs(3));
         assert!(sink.stdout_string().contains(HANG_READY_LINE));
+        assert!(
+            server
+                .state()
+                .wait_for_signal_kill(Duration::from_secs(2))
+                .await
+        );
+        assert!(server.state().signal_term_received());
+        assert!(server.state().signal_kill_received());
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())
@@ -913,6 +988,249 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             partial_cmd
                 .contains("&& export PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='0' && exec --")
         );
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_maps_exit_signal_kill_to_137_and_oom_diagnostic() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("signal_kill")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_signal_kill",
+            "SIFTRUN_TEST_SIGNAL_KILL",
+            15,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(137));
+        let stderr = sink.stderr_string();
+        assert!(stderr.contains("[siftrun] terminated_by_signal"));
+        assert!(stderr.contains("SIGKILL (likely OOM killer)"));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_maps_exit_signal_segv_with_core_dump_and_error_message()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("signal_segv")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_signal_segv",
+            "SIFTRUN_TEST_SIGNAL_SEGV",
+            15,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(139));
+        let stderr = sink.stderr_string();
+        assert!(stderr.contains("[siftrun] terminated_by_signal"));
+        assert!(stderr.contains("SIGSEGV"));
+        assert!(stderr.contains("core_dumped"));
+        assert!(stderr.contains("cuda illegal address"));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_maps_custom_bus_exit_signal_to_135() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("signal_bus")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_signal_bus",
+            "SIFTRUN_TEST_SIGNAL_BUS",
+            15,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(135));
+        let stderr = sink.stderr_string();
+        assert!(stderr.contains("[siftrun] terminated_by_signal"));
+        assert!(stderr.contains("SIGBUS"));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_escalates_cancel_from_sigterm_to_sigkill_on_hang() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("cancel_escalate_kill")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path)
+            .with_term_grace_timeout(Duration::from_millis(80));
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_escalate_kill",
+            "SIFTRUN_TEST_HANG",
+            30,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_for_wait = Arc::clone(&sink);
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let cancel_task = tokio::spawn(async move {
+            let saw_ready = sink_for_wait
+                .wait_for_stdout_substring(HANG_READY_LINE, Duration::from_secs(5))
+                .await;
+            trigger.cancel();
+            saw_ready
+        });
+
+        let start = Instant::now();
+        let outcome = executor.execute(&request, cancel, sink_dyn).await?;
+        let wall = start.elapsed();
+        let saw_ready = cancel_task.await?;
+
+        assert!(saw_ready);
+        assert_eq!(outcome.termination, ExecTermination::Cancelled);
+        assert_eq!(outcome.exit_code, None);
+        assert!(wall < Duration::from_secs(2));
+        assert!(
+            server
+                .state()
+                .wait_for_signal_kill(Duration::from_secs(2))
+                .await
+        );
+        assert!(server.state().signal_term_received());
+        assert!(server.state().signal_kill_received());
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_flushes_stderr_on_graceful_sigterm_without_sigkill() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("graceful_term")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path)
+            .with_term_grace_timeout(Duration::from_millis(500));
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_graceful_term",
+            "SIFTRUN_TEST_GRACEFUL_TERM",
+            30,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_for_wait = Arc::clone(&sink);
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let cancel_task = tokio::spawn(async move {
+            let saw_ready = sink_for_wait
+                .wait_for_stdout_substring(HANG_READY_LINE, Duration::from_secs(5))
+                .await;
+            trigger.cancel();
+            saw_ready
+        });
+
+        let start = Instant::now();
+        let outcome = executor.execute(&request, cancel, sink_dyn).await?;
+        let wall = start.elapsed();
+        let saw_ready = cancel_task.await?;
+
+        assert!(saw_ready);
+        assert_eq!(outcome.termination, ExecTermination::Cancelled);
+        assert_eq!(outcome.exit_code, None);
+        assert!(wall < Duration::from_secs(2));
+        assert!(sink.stderr_string().contains(GRACEFUL_TERM_STDERR_LINE));
+        assert!(server.state().signal_term_received());
+        assert!(!server.state().signal_kill_received());
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())
