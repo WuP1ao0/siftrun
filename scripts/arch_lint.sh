@@ -1181,6 +1181,174 @@ def find_loop_blocks(prod: str) -> list[tuple[int, str]]:
     return blocks
 
 
+def find_loop_blocks_with_kw(prod: str) -> list[tuple[int, int, str]]:
+    blocks: list[tuple[int, int, str]] = []
+    for match in re.finditer(r"\b(loop|while)\b", prod):
+        open_pos = find_loop_body_open(prod, match.group(1), match.end())
+        if open_pos is None:
+            continue
+        extracted = extract_balanced_block(prod, open_pos, "{", "}")
+        if extracted is not None:
+            blocks.append((match.start(), open_pos, extracted[0]))
+    return blocks
+
+
+def strip_rust_comments(source: str) -> str:
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        prev_is_ident = i > 0 and is_ident_char(source[i - 1])
+
+        if not prev_is_ident and ch in ("r", "b", "c"):
+            j = i
+            prefix_len = 0
+            if source[j : j + 2] in ("br", "cr"):
+                prefix_len = 2
+            elif ch == "r":
+                prefix_len = 1
+            if prefix_len > 0:
+                j += prefix_len
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    out.append(source[i : j + 1])
+                    i = j + 1
+                    end_delim = '"' + ("#" * hashes)
+                    while i < n:
+                        if source.startswith(end_delim, i):
+                            out.append(end_delim)
+                            i += len(end_delim)
+                            break
+                        out.append(source[i])
+                        i += 1
+                    continue
+            if source[i : i + 2] in ('b"', 'c"'):
+                out.append(source[i : i + 2])
+                i += 2
+                while i < n:
+                    c2 = source[i]
+                    out.append(c2)
+                    i += 1
+                    if c2 == "\\" and i < n:
+                        out.append(source[i])
+                        i += 1
+                    elif c2 == '"':
+                        break
+                continue
+            if source[i : i + 2] == "b'":
+                out.append(source[i : i + 2])
+                i += 2
+                if i < n and source[i] == "\\":
+                    out.append(source[i])
+                    i += 1
+                    while i < n and source[i] not in ("'", "\n"):
+                        out.append(source[i])
+                        i += 1
+                    if i < n and source[i] == "'":
+                        out.append(source[i])
+                        i += 1
+                elif i + 1 < n and source[i + 1] == "'":
+                    out.append(source[i : i + 2])
+                    i += 2
+                continue
+
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c2 = source[i]
+                out.append(c2)
+                i += 1
+                if c2 == "\\" and i < n:
+                    out.append(source[i])
+                    i += 1
+                elif c2 == '"':
+                    break
+            continue
+
+        if ch == "'":
+            if i + 1 < n and source[i + 1] == "\\":
+                j = i + 2
+                while j < n and source[j] not in ("'", "\n") and (j - i) <= 12:
+                    j += 1
+                if j < n and source[j] == "'":
+                    out.append(source[i : j + 1])
+                    i = j + 1
+                    continue
+            elif i + 2 < n and source[i + 1] not in ("'", "\n") and source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if source[i : i + 2] == "/*":
+                    out.append("  ")
+                    i += 2
+                    depth += 1
+                elif source[i : i + 2] == "*/":
+                    out.append("  ")
+                    i += 2
+                    depth -= 1
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_impl_block(clean: str, trait_name: str, type_name: str) -> tuple[int, str] | None:
+    pat = re.compile(
+        rf"\bimpl\s+(?:[A-Za-z0-9_]+::)*{re.escape(trait_name)}\s+for\s+{re.escape(type_name)}\b[^{{;]*\{{"
+    )
+    match = pat.search(clean)
+    if not match:
+        return None
+    open_pos = match.end() - 1
+    block = extract_balanced_block(clean, open_pos, "{", "}")
+    if block is None:
+        return None
+    return open_pos, block[0]
+
+
+def find_composite_seq_chunk_id_sort(fn_body: str) -> tuple[int | None, bool]:
+    saw_seq_only = False
+    sort_re = re.compile(r"\.(sort_by_key|sort_by|sort_unstable_by_key|sort_unstable_by)\s*\(")
+    for match in sort_re.finditer(fn_body):
+        args_block = extract_balanced_block(fn_body, match.end() - 1, "(", ")")
+        if args_block is None:
+            continue
+        args_text = args_block[0]
+        seq_m = re.search(r"\.\s*seq\b", args_text)
+        cid_m = re.search(r"\.\s*chunk_id\b", args_text)
+        if seq_m is not None and cid_m is not None and seq_m.start() < cid_m.start():
+            return match.start(), saw_seq_only
+        if seq_m is not None:
+            saw_seq_only = True
+    return None, saw_seq_only
+
+
 def extract_fn_body(prod: str, fn_name: str) -> tuple[int, str] | None:
     pat = re.compile(rf"\bfn\s+{re.escape(fn_name)}\s*(?:<[^>]*>)?\s*\(")
     for match in pat.finditer(prod):
@@ -1889,6 +2057,421 @@ fn unrelated_worker_streams() {
     return 0
 
 
+def check_sr013_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+
+    td_path = root / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+    if not td_path.is_file():
+        violations.append(
+            "[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs: missing test_doubles.rs"
+        )
+    else:
+        td_clean = strip_rust_string_literals(
+            strip_rust_comments(td_path.read_text(encoding="utf-8"))
+        )
+        impl_res = extract_impl_block(td_clean, "ExperimentStore", "InMemoryStore")
+        if impl_res is None:
+            violations.append(
+                "[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs: missing impl ExperimentStore for InMemoryStore"
+            )
+        else:
+            impl_start, impl_body = impl_res
+            limit_re = re.compile(r"\.(truncate|split_off|take)\s*\(")
+            for method_name in ("list_log_chunks", "search_logs_fts"):
+                fn_res = extract_fn_body(impl_body, method_name)
+                if fn_res is None:
+                    violations.append(
+                        f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs: missing fn {method_name} in impl ExperimentStore for InMemoryStore"
+                    )
+                    continue
+                fn_rel_start, fn_body = fn_res
+                fn_abs_start = impl_start + fn_rel_start
+                fn_lineno = td_clean.count("\n", 0, fn_abs_start) + 1
+                composite_sort_pos, saw_seq_only = find_composite_seq_chunk_id_sort(fn_body)
+                if composite_sort_pos is None:
+                    if saw_seq_only:
+                        violations.append(
+                            f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs:{fn_lineno}: InMemoryStore::{method_name} uses seq-only sort; must perform composite (seq, chunk_id) sort for SQLite parity"
+                        )
+                    else:
+                        violations.append(
+                            f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs:{fn_lineno}: InMemoryStore::{method_name} must perform composite (seq, chunk_id) sort for SQLite parity"
+                        )
+                else:
+                    for lim_match in limit_re.finditer(fn_body):
+                        if lim_match.start() < composite_sort_pos:
+                            lim_lineno = (
+                                td_clean.count("\n", 0, fn_abs_start + lim_match.start()) + 1
+                            )
+                            violations.append(
+                                f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs:{lim_lineno}: InMemoryStore::{method_name} applies .{lim_match.group(1)}() before composite (seq, chunk_id) sort"
+                            )
+
+    summary_path = root / "crates" / "siftrun-worker" / "src" / "summary.rs"
+    if not summary_path.is_file():
+        violations.append(
+            "[FAIL] SR013.2 crates/siftrun-worker/src/summary.rs: missing summary.rs"
+        )
+    else:
+        summary_no_cfg = strip_cfg_test_blocks(
+            strip_rust_comments(summary_path.read_text(encoding="utf-8"))
+        )
+        summary_clean = strip_rust_string_literals(summary_no_cfg)
+        haf_res = extract_fn_body(summary_clean, "has_assertion_failed")
+        if haf_res is None:
+            violations.append(
+                "[FAIL] SR013.2 crates/siftrun-worker/src/summary.rs: missing production fn has_assertion_failed"
+            )
+        else:
+            haf_start, haf_body_clean = haf_res
+            haf_body_raw = summary_no_cfg[haf_start : haf_start + len(haf_body_clean)]
+            haf_lineno = summary_clean.count("\n", 0, haf_start) + 1
+            loops = find_loop_blocks_with_kw(haf_body_clean)
+            matched_inner = False
+            has_early_return_false = False
+            for outer_kw, outer_open, outer_block in loops:
+                outer_end = outer_open + len(outer_block)
+                for inner_kw, inner_open, inner_block in loops:
+                    inner_end = inner_open + len(inner_block)
+                    if not (outer_open < inner_kw and inner_end < outer_end):
+                        continue
+                    header_raw = haf_body_raw[inner_kw:inner_open]
+                    if '" failed"' not in header_raw:
+                        continue
+                    matched_inner = True
+                    after_inner = haf_body_clean[inner_end : outer_end - 1]
+                    if re.match(r"\s*return\s+false\s*;", after_inner):
+                        has_early_return_false = True
+                        break
+                if has_early_return_false:
+                    break
+            if not matched_inner:
+                violations.append(
+                    f"[FAIL] SR013.2 crates/siftrun-worker/src/summary.rs:{haf_lineno}: fn has_assertion_failed missing inner \" failed\" search loop with single-pass early return false"
+                )
+            elif not has_early_return_false:
+                violations.append(
+                    f"[FAIL] SR013.2 crates/siftrun-worker/src/summary.rs:{haf_lineno}: fn has_assertion_failed must execute early 'return false;' immediately after the inner \" failed\" search loop"
+                )
+
+    diag_path = root / "crates" / "siftrun-log" / "src" / "diagnostic.rs"
+    if not diag_path.is_file():
+        violations.append(
+            "[FAIL] SR013.2 crates/siftrun-log/src/diagnostic.rs: missing diagnostic.rs"
+        )
+    else:
+        diag_clean = strip_rust_string_literals(
+            strip_cfg_test_blocks(
+                strip_rust_comments(diag_path.read_text(encoding="utf-8"))
+            )
+        )
+        cls_res = extract_fn_body(diag_clean, "classify_non_traceback_line")
+        if cls_res is None:
+            violations.append(
+                "[FAIL] SR013.2 crates/siftrun-log/src/diagnostic.rs: missing production fn classify_non_traceback_line"
+            )
+        else:
+            cls_start, cls_body = cls_res
+            cls_lineno = diag_clean.count("\n", 0, cls_start) + 1
+            has_init = bool(
+                re.search(r"\blet\s+mut\s+checked_assertion_failed\s*=\s*false\s*;", cls_body)
+            )
+            has_guard = bool(re.search(r"!\s*checked_assertion_failed\b", cls_body))
+            has_set = bool(re.search(r"\bchecked_assertion_failed\s*=\s*true\s*;", cls_body))
+            if not (has_init and has_guard and has_set):
+                violations.append(
+                    f"[FAIL] SR013.2 crates/siftrun-log/src/diagnostic.rs:{cls_lineno}: fn classify_non_traceback_line must preserve single-pass checked_assertion_failed guard (init false, check !checked_assertion_failed, set true)"
+                )
+
+    worker_tests_path = root / "crates" / "siftrun-worker" / "src" / "tests.rs"
+    if not worker_tests_path.is_file():
+        violations.append(
+            "[FAIL] SR013.3 crates/siftrun-worker/src/tests.rs: missing worker tests.rs"
+        )
+    else:
+        test_funcs: list[tuple[str, str]] = []
+        for candidate_path in (worker_tests_path, td_path):
+            if candidate_path.is_file():
+                test_funcs.extend(
+                    extract_test_functions(
+                        strip_rust_comments(candidate_path.read_text(encoding="utf-8"))
+                    )
+                )
+        has_inmemory_order_test = any(
+            ("InMemoryStore" in body or "in_memory_store" in fn_name)
+            and bool(re.search(r"\.(?:list_log_chunks|search_logs_fts)\s*\(", body))
+            and bool(re.search(r"\.\s*seq\b", body))
+            and bool(re.search(r"\.\s*chunk_id\b", body))
+            for fn_name, body in test_funcs
+        )
+        if not has_inmemory_order_test:
+            violations.append(
+                "[FAIL] SR013.3 crates/siftrun-worker/src/tests.rs: missing permanent InMemoryStore (seq, chunk_id) ordering regression test for list_log_chunks/search_logs_fts"
+            )
+        has_linear_assertion_test = any(
+            bool(re.search(r"\bhas_assertion_failed\s*\(", body))
+            and (bool(re.search(r"\.repeat\s*\(", body)) or "linear" in fn_name)
+            for fn_name, body in test_funcs
+        )
+        if not has_linear_assertion_test:
+            violations.append(
+                "[FAIL] SR013.3 crates/siftrun-worker/src/tests.rs: missing permanent linear-time has_assertion_failed regression test on repeated assertion prefix"
+            )
+
+    return violations
+
+
+def check_sr013() -> list[str]:
+    return check_sr013_in_root(REPO_ROOT)
+
+
+def build_synthetic_sr013_repo(root: pathlib.Path) -> None:
+    files = {
+        "crates/siftrun-worker/src/test_doubles.rs": """
+impl ExperimentStore for InMemoryStore {
+    fn search_logs_fts(
+        &self,
+        exp_id: &ExperimentId,
+        query: &str,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut matches: Vec<LogChunkRecord> = Vec::new();
+        matches.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));
+        matches.truncate(max_items);
+        Ok(matches)
+    }
+
+    fn list_log_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+        tail: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut items: Vec<LogChunkRecord> = Vec::new();
+        items.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));
+        if tail && items.len() > max_items {
+            let start = items.len().saturating_sub(max_items);
+            items = items.split_off(start);
+        } else {
+            items.truncate(max_items);
+        }
+        Ok(items)
+    }
+}
+""",
+        "crates/siftrun-worker/src/summary.rs": """
+pub(crate) fn has_assertion_failed(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("assertion ") {
+        let pos = search_from + rel;
+        let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+        if left_ok {
+            let tail = &lower[pos + "assertion".len()..];
+            let tail_bytes = tail.as_bytes();
+            let mut f_pos = 0usize;
+            while let Some(f_rel) = tail[f_pos..].find(" failed") {
+                let idx = f_pos + f_rel;
+                let end_idx = idx + " failed".len();
+                let right_ok = match tail_bytes.get(end_idx) {
+                    None => true,
+                    Some(&b) => matches!(b, b'.' | b':' | b',') || b.is_ascii_whitespace(),
+                };
+                if right_ok {
+                    return true;
+                }
+                f_pos = end_idx;
+            }
+            return false;
+        }
+        search_from = pos + "assertion ".len();
+    }
+    false
+}
+""",
+        "crates/siftrun-log/src/diagnostic.rs": """
+fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
+    let mut checked_assertion_failed = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !checked_assertion_failed && bytes[i] == b'a' {
+            if has_failed_after_assertion(&bytes[i..]) {
+                return LineDiagnosticKind::Fatal;
+            }
+            checked_assertion_failed = true;
+        }
+        i += 1;
+    }
+    LineDiagnosticKind::Normal
+}
+""",
+        "crates/siftrun-worker/src/tests.rs": """
+#[test]
+fn has_assertion_failed_is_linear_on_repeated_assertion_prefix() {
+    let repeated = "assertion ".repeat(4096);
+    assert!(!has_assertion_failed(&repeated));
+}
+
+#[test]
+fn in_memory_store_search_logs_fts_sorts_by_seq_and_chunk_id_before_limit() {
+    let store = InMemoryStore::new();
+    let top_two = store.search_logs_fts(&exp_id, "C++", None, None, 2).unwrap();
+    assert_eq!(top_two[0].seq, 0);
+    assert!(top_two[0].chunk_id < top_two[1].chunk_id);
+}
+""",
+    }
+    for rel_path, content in files.items():
+        dest = root / pathlib.Path(*pathlib.PurePosixPath(rel_path).parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content.lstrip("\n").encode("utf-8"))
+
+
+def run_sr013_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr013_selftest_"))
+    failures = 0
+    try:
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr013_repo(base_dir)
+        base_errs = check_sr013_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR013 self-test baseline: expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR013 self-test baseline: clean synthetic repo passes")
+
+        case1_dir = sandbox_root / "case1_remove_list_sort"
+        build_synthetic_sr013_repo(case1_dir)
+        td1 = case1_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+        td1.write_bytes(
+            td1.read_text(encoding="utf-8")
+            .replace("        items.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));\n", "")
+            .encode("utf-8")
+        )
+        errs1 = check_sr013_in_root(case1_dir)
+        if any("SR013.1" in e and "list_log_chunks" in e for e in errs1):
+            print(
+                "[PASS] SR013 self-test 1/4: removing (seq, chunk_id) sort from InMemoryStore::list_log_chunks rejected"
+            )
+        else:
+            failures += 1
+            print(f"[FAIL] SR013 self-test 1/4: expected SR013.1 violation on list_log_chunks, got {errs1}")
+
+        case2_dir = sandbox_root / "case2_truncate_before_sort"
+        build_synthetic_sr013_repo(case2_dir)
+        td2 = case2_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+        td2.write_bytes(
+            td2.read_text(encoding="utf-8")
+            .replace(
+                "        matches.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));\n        matches.truncate(max_items);",
+                "        matches.truncate(max_items);\n        matches.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));",
+            )
+            .encode("utf-8")
+        )
+        errs2 = check_sr013_in_root(case2_dir)
+        if any("SR013.1" in e and "search_logs_fts" in e and "before" in e for e in errs2):
+            print(
+                "[PASS] SR013 self-test 2/4: placing .truncate(...) before sort_by_key in InMemoryStore::search_logs_fts rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test 2/4: expected SR013.1 truncation-before-sort violation on search_logs_fts, got {errs2}"
+            )
+
+        case3_dir = sandbox_root / "case3_seq_only_sort"
+        build_synthetic_sr013_repo(case3_dir)
+        td3 = case3_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+        td3.write_bytes(
+            td3.read_text(encoding="utf-8")
+            .replace(
+                "matches.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));",
+                "matches.sort_by_key(|chunk| chunk.seq);",
+            )
+            .encode("utf-8")
+        )
+        errs3 = check_sr013_in_root(case3_dir)
+        if any("SR013.1" in e and "search_logs_fts" in e and "seq-only" in e for e in errs3):
+            print(
+                "[PASS] SR013 self-test 3/4: weakening InMemoryStore::search_logs_fts sort to seq-only rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test 3/4: expected SR013.1 seq-only sort violation on search_logs_fts, got {errs3}"
+            )
+
+        case4_dir = sandbox_root / "case4_remove_early_return_false"
+        build_synthetic_sr013_repo(case4_dir)
+        sum4 = case4_dir / "crates" / "siftrun-worker" / "src" / "summary.rs"
+        sum4.write_bytes(
+            sum4.read_text(encoding="utf-8")
+            .replace("            return false;\n", "")
+            .encode("utf-8")
+        )
+        errs4 = check_sr013_in_root(case4_dir)
+        if any("SR013.2" in e and "has_assertion_failed" in e for e in errs4):
+            print(
+                "[PASS] SR013 self-test 4/4: removing early return false after inner \" failed\" loop in summary.rs has_assertion_failed rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test 4/4: expected SR013.2 early return false violation on has_assertion_failed, got {errs4}"
+            )
+
+        diag_dir = sandbox_root / "case5_remove_diagnostic_guard"
+        build_synthetic_sr013_repo(diag_dir)
+        diag5 = diag_dir / "crates" / "siftrun-log" / "src" / "diagnostic.rs"
+        diag5.write_bytes(
+            diag5.read_text(encoding="utf-8")
+            .replace("checked_assertion_failed = true;\n", "")
+            .encode("utf-8")
+        )
+        errs5 = check_sr013_in_root(diag_dir)
+        if any("SR013.2" in e and "checked_assertion_failed" in e for e in errs5):
+            print(
+                "[PASS] SR013 self-test diagnostic: removing checked_assertion_failed guard in diagnostic.rs rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test diagnostic: expected SR013.2 checked_assertion_failed violation, got {errs5}"
+            )
+
+        tests_dir = sandbox_root / "case6_remove_regression_tests"
+        build_synthetic_sr013_repo(tests_dir)
+        tests6 = tests_dir / "crates" / "siftrun-worker" / "src" / "tests.rs"
+        tests6.write_bytes(b"#[test]\nfn unrelated_test() {\n    assert_eq!(1, 1);\n}\n")
+        errs6 = check_sr013_in_root(tests_dir)
+        has_order_err = any("SR013.3" in e and "(seq, chunk_id)" in e for e in errs6)
+        has_linear_err = any("SR013.3" in e and "has_assertion_failed" in e for e in errs6)
+        if has_order_err and has_linear_err:
+            print(
+                "[PASS] SR013 self-test tests: deleting InMemoryStore ordering and linear-time assertion tests rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test tests: expected both SR013.3 violations, got {errs6}"
+            )
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr013 self-test failed with {failures} failure(s)")
+        return 1
+    print("sr013 self-test passed: baseline clean + all 4 negative regression cases rejected")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[1] == "--sr001-file":
         target = pathlib.Path(argv[2])
@@ -1904,6 +2487,9 @@ def main(argv: list[str]) -> int:
 
     if len(argv) == 2 and argv[1] == "--sr012-self-test":
         return run_sr012_self_test()
+
+    if len(argv) == 2 and argv[1] == "--sr013-self-test":
+        return run_sr013_self_test()
 
     if len(argv) > 1:
         print(f"[FAIL] SR000: unrecognized arguments: {argv[1:]}", file=sys.stderr)
@@ -1923,6 +2509,7 @@ def main(argv: list[str]) -> int:
         ("SR010", "Cargo.lock tracked and clean", check_sr010),
         ("SR011", "Immutable eval and governance lock", check_sr011),
         ("SR012", "Multi-stream log_chunks UNIQUE(exp_id, stream, seq) invariant", check_sr012),
+        ("SR013", "InMemoryStore (seq, chunk_id) SQLite parity and linear-time assertion scan invariant", check_sr013),
     ]
 
     total_failures = 0
@@ -1938,7 +2525,7 @@ def main(argv: list[str]) -> int:
     if total_failures > 0:
         print(f"arch_lint failed with {total_failures} violation(s)")
         return 1
-    print("arch_lint passed: all 12 rules (SR001-SR012) green")
+    print("arch_lint passed: all 13 rules (SR001-SR013) green")
     return 0
 
 
