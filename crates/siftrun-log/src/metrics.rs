@@ -428,6 +428,12 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             active_csv_headers = None;
         }
 
+        if feats.has_eq_or_colon && is_hf_trainer_startup_banner_line(trimmed) {
+            active_csv_headers = None;
+            prev_fast_skip_line = Some(trimmed);
+            continue;
+        }
+
         if feats.has_tab
             && feats.has_eq_or_colon
             && let Some(gbdt_metrics) = try_extract_gbdt_line(trimmed, banner_epoch)
@@ -1622,13 +1628,16 @@ fn try_extract_multiword_metric_line(
         return None;
     }
     let words: Vec<&str> = lhs.split_ascii_whitespace().collect();
-    if !(2..=3).contains(&words.len()) {
+    if !(2..=4).contains(&words.len()) {
         return None;
     }
 
     let normalized = normalize_labeled_unit_metric_name(lhs)?;
     if is_ignored_key(&normalized) || is_step_key(&normalized) || is_epoch_key(&normalized) {
         return Some(Vec::new());
+    }
+    if words.len() > 3 {
+        return None;
     }
 
     let first_lower = words[0].to_ascii_lowercase();
@@ -4465,8 +4474,8 @@ fn scan_kv_pairs(
             while k_end < n && is_key_char(bytes[k_end]) {
                 k_end += 1;
             }
-            let key_len = k_end - key_start;
-            let key_raw = &line[key_start..k_end];
+            let mut key_len = k_end - key_start;
+            let mut key_raw = &line[key_start..k_end];
 
             if let Some(max_rparen) = last_rparen
                 && let Some(split_prefix) = canonical_split_paren_prefix(key_raw)
@@ -4517,13 +4526,29 @@ fn scan_kv_pairs(
             }
 
             if sep < n && (bytes[sep] == b'=' || bytes[sep] == b':') {
-                let delim = bytes[sep];
+                let mut delim = bytes[sep];
                 if delim == b':' && bytes[sep..].starts_with(b"://") {
                     i = sep + 3;
                     while i < n && !bytes[i].is_ascii_whitespace() {
                         i += 1;
                     }
                     continue;
+                }
+                if !trailing_pct && delim == b':' && sep == k_end {
+                    match scan_iou_range_key(line, bytes, key_start, k_end) {
+                        IouRangeScan::NotApplicable => {}
+                        IouRangeScan::Matched { key_end, real_sep } => {
+                            k_end = key_end;
+                            key_len = k_end - key_start;
+                            key_raw = &line[key_start..k_end];
+                            sep = real_sep;
+                            delim = bytes[sep];
+                        }
+                        IouRangeScan::Malformed { skip_to } => {
+                            i = skip_to;
+                            continue;
+                        }
+                    }
                 }
                 if delim == b':'
                     && (looks_like_filename_key(key_raw) || looks_like_error_key(key_raw))
@@ -4540,6 +4565,14 @@ fn scan_kv_pairs(
                 if v_start < n && (2..=max_key_len).contains(&key_len) {
                     let v_end = scan_value_token_end(bytes, v_start);
                     let val_raw = trim_value_punctuation(&line[v_start..v_end]);
+
+                    if delim == b'='
+                        && !trailing_pct
+                        && matches_multiword_eq_ignored_key(bytes, key_start, k_end)
+                    {
+                        i = v_end;
+                        continue;
+                    }
 
                     let key_lower = lowercase_ascii_into(key_raw.as_bytes(), &mut key_buf);
 
@@ -4768,6 +4801,236 @@ fn is_key_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@')
 }
 
+enum IouRangeScan {
+    NotApplicable,
+    Matched { key_end: usize, real_sep: usize },
+    Malformed { skip_to: usize },
+}
+
+fn is_iou_threshold_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > 8 {
+        return false;
+    }
+    let mut dot_pos: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_digit() {
+            continue;
+        }
+        if b == b'.' && dot_pos.is_none() {
+            dot_pos = Some(idx);
+            continue;
+        }
+        return false;
+    }
+    match dot_pos {
+        None => true,
+        Some(pos) => pos > 0 && pos + 1 < bytes.len(),
+    }
+}
+
+fn looks_like_ipv4_suffix(suffix: &str) -> bool {
+    let mut dots = 0u8;
+    let mut seg_len = 0usize;
+    for &b in suffix.as_bytes() {
+        if b.is_ascii_digit() {
+            seg_len += 1;
+        } else if b == b'.' {
+            if seg_len == 0 {
+                return false;
+            }
+            dots = dots.saturating_add(1);
+            seg_len = 0;
+        } else {
+            return false;
+        }
+    }
+    dots >= 2 && seg_len > 0
+}
+
+fn scan_iou_range_key(line: &str, bytes: &[u8], key_start: usize, k_end: usize) -> IouRangeScan {
+    let n = bytes.len();
+    let key_raw = &line[key_start..k_end];
+    let Some(at_rel) = key_raw.rfind('@') else {
+        return IouRangeScan::NotApplicable;
+    };
+    if at_rel == 0 || key_raw[..at_rel].contains('@') {
+        return IouRangeScan::NotApplicable;
+    }
+    let low = &key_raw[at_rel + 1..];
+    if !is_iou_threshold_token(low) {
+        return IouRangeScan::NotApplicable;
+    }
+    let high_start = k_end + 1;
+    if high_start >= n || !bytes[high_start].is_ascii_digit() {
+        return IouRangeScan::NotApplicable;
+    }
+    let mut high_end = high_start;
+    while high_end < n && (bytes[high_end].is_ascii_digit() || bytes[high_end] == b'.') {
+        high_end += 1;
+    }
+    let high = &line[high_start..high_end];
+    if !is_iou_threshold_token(high) {
+        return IouRangeScan::NotApplicable;
+    }
+
+    let next_sep = skip_ascii_hspaces(bytes, high_end);
+    if next_sep >= n {
+        return IouRangeScan::NotApplicable;
+    }
+    let next_byte = bytes[next_sep];
+    if next_byte == b'=' {
+        return IouRangeScan::Matched {
+            key_end: high_end,
+            real_sep: next_sep,
+        };
+    }
+    if next_byte == b':' {
+        if bytes[next_sep..].starts_with(b"://") {
+            return IouRangeScan::NotApplicable;
+        }
+        let after_colon = next_sep + 1;
+        if after_colon >= n {
+            return IouRangeScan::Malformed { skip_to: n };
+        }
+        if matches!(bytes[after_colon], b' ' | b'\t') {
+            return IouRangeScan::Matched {
+                key_end: high_end,
+                real_sep: next_sep,
+            };
+        }
+        let val_end = scan_value_token_end(bytes, after_colon);
+        let raw_after = &line[after_colon..val_end];
+        if raw_after.contains([':', '=']) {
+            return IouRangeScan::Malformed { skip_to: val_end };
+        }
+        let trimmed_after = trim_value_punctuation(raw_after);
+        if parse_metric_value(trimmed_after).is_some() {
+            return IouRangeScan::Matched {
+                key_end: high_end,
+                real_sep: next_sep,
+            };
+        }
+        return IouRangeScan::Malformed { skip_to: val_end };
+    }
+
+    IouRangeScan::NotApplicable
+}
+
+fn is_hf_trainer_startup_banner_line(line: &str) -> bool {
+    let Some((raw_lhs, raw_rhs)) = line.split_once('=') else {
+        return false;
+    };
+    let rhs = raw_rhs.trim();
+    if rhs.is_empty() || rhs.contains(['=', ':']) {
+        return false;
+    }
+    let rhs_has_single_token = !rhs.bytes().any(|b| b.is_ascii_whitespace());
+    if !rhs_has_single_token && parse_metric_value(rhs).is_none() {
+        return false;
+    }
+    let mut lhs = raw_lhs.trim_end();
+    if lhs.ends_with(')')
+        && let Some(open_idx) = lhs.rfind('(')
+    {
+        lhs = lhs[..open_idx].trim_end();
+    }
+    let lhs_bytes = lhs.as_bytes();
+    const HF_BANNER_SUFFIXES: [&[u8]; 8] = [
+        b"num examples",
+        b"num epochs",
+        b"instantaneous batch size per device",
+        b"total train batch size",
+        b"total eval batch size",
+        b"gradient accumulation steps",
+        b"total optimization steps",
+        b"number of trainable parameters",
+    ];
+    for suffix in HF_BANNER_SUFFIXES {
+        if lhs_bytes.len() >= suffix.len() {
+            let start = lhs_bytes.len() - suffix.len();
+            if (start == 0 || !is_key_char(lhs_bytes[start - 1]))
+                && lhs_bytes[start..].eq_ignore_ascii_case(suffix)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_multiword_eq_ignored_key(bytes: &[u8], key_start: usize, k_end: usize) -> bool {
+    let mut word_spans: [(usize, usize); 4] = [(key_start, k_end); 4];
+    let mut count = 1usize;
+    let mut pos = key_start;
+
+    while count < 4 {
+        let mut ws_start = pos;
+        while ws_start > 0 && matches!(bytes[ws_start - 1], b' ' | b'\t') {
+            ws_start -= 1;
+        }
+        if ws_start == pos || ws_start == 0 {
+            break;
+        }
+        let w_end = ws_start;
+        let mut w_start = w_end;
+        while w_start > 0
+            && (bytes[w_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[w_start - 1], b'_' | b'-'))
+        {
+            w_start -= 1;
+        }
+        let left_boundary_ok =
+            is_key_boundary(bytes, w_start) || (w_start > 0 && bytes[w_start - 1] == b':');
+        if w_start == w_end || !left_boundary_ok {
+            break;
+        }
+        word_spans[count] = (w_start, w_end);
+        count += 1;
+        pos = w_start;
+
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        let mut fits = true;
+        let mut idx = count;
+        while idx > 0 {
+            idx -= 1;
+            if len > 0 {
+                if len >= buf.len() {
+                    fits = false;
+                    break;
+                }
+                buf[len] = b'_';
+                len += 1;
+            }
+            let (s, e) = word_spans[idx];
+            if len + (e - s) > buf.len() {
+                fits = false;
+                break;
+            }
+            let mut k = s;
+            while k < e {
+                let b = bytes[k];
+                buf[len] = if b == b'-' {
+                    b'_'
+                } else {
+                    b.to_ascii_lowercase()
+                };
+                len += 1;
+                k += 1;
+            }
+        }
+        if fits
+            && let Ok(candidate) = std::str::from_utf8(&buf[..len])
+            && is_ignored_key(candidate)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn is_valid_metric_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     if bytes.len() < 2 || bytes.len() > 64 {
@@ -4784,7 +5047,11 @@ fn is_valid_metric_key(key: &str) -> bool {
     }
 
     let mut segment_count = 0usize;
+    let mut saw_iou_range = false;
     for seg in key.split('/') {
+        if saw_iou_range {
+            return false;
+        }
         segment_count += 1;
         if seg.is_empty() || segment_count > 4 {
             return false;
@@ -4799,7 +5066,11 @@ fn is_valid_metric_key(key: &str) -> bool {
         if let Some(at_pos) = seg.find('@') {
             let prefix = &seg[..at_pos];
             let suffix = &seg[at_pos + 1..];
-            if prefix.is_empty() || suffix.is_empty() || suffix.contains('@') {
+            if prefix.is_empty()
+                || suffix.is_empty()
+                || prefix.contains(':')
+                || suffix.contains('@')
+            {
                 return false;
             }
             if !prefix.as_bytes()[prefix.len() - 1].is_ascii_alphanumeric() {
@@ -4808,9 +5079,16 @@ fn is_valid_metric_key(key: &str) -> bool {
             if !suffix.as_bytes()[0].is_ascii_alphanumeric() {
                 return false;
             }
-            if looks_like_domain_suffix(suffix) {
+            if let Some((low, high)) = suffix.split_once(':') {
+                if !is_iou_threshold_token(low) || !is_iou_threshold_token(high) {
+                    return false;
+                }
+                saw_iou_range = true;
+            } else if looks_like_domain_suffix(suffix) || looks_like_ipv4_suffix(suffix) {
                 return false;
             }
+        } else if seg.contains(':') {
+            return false;
         }
     }
     true
@@ -4834,14 +5112,18 @@ fn looks_like_user_at_host_port(key_lower: &str, delim: u8, sep: usize, v_start:
     if delim != b':' || sep + 1 != v_start || key_lower.contains('/') {
         return false;
     }
-    if let Some((_, suffix)) = key_lower.split_once('@')
-        && suffix.len() >= 3
-        && suffix
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-    {
-        return true;
+    if let Some((_, suffix)) = key_lower.split_once('@') {
+        if looks_like_ipv4_suffix(suffix) {
+            return true;
+        }
+        if suffix.len() >= 3
+            && suffix
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+        {
+            return true;
+        }
     }
     false
 }
@@ -4908,7 +5190,10 @@ fn is_system_error_kv_skip_line(line: &str) -> bool {
                 }
             }
             (b'd', b'u') => {
-                if starts_with_ascii_ci(rest, b"due to time limit") {
+                if starts_with_ascii_ci(rest, b"due to time limit")
+                    || starts_with_ascii_ci(rest, b"due to preemption")
+                    || starts_with_ascii_ci(rest, b"due to node failure")
+                {
                     return true;
                 }
             }
@@ -5755,6 +6040,7 @@ const IGNORED_KEYS: &[&str] = &[
     "gpu",
     "gpu_id",
     "gpuid",
+    "gradient_accumulation_steps",
     "group_rank",
     "host",
     "http",
@@ -5785,6 +6071,7 @@ const IGNORED_KEYS: &[&str] = &[
     "notice",
     "ntasks",
     "num_epochs",
+    "num_examples",
     "num_gpus",
     "num_steps",
     "num_workers",
@@ -5835,8 +6122,10 @@ const IGNORED_KEYS: &[&str] = &[
     "time_ms",
     "timestamp",
     "total_epochs",
+    "total_optimization_steps",
     "total_steps",
     "trace",
+    "trainable_parameters",
     "ts",
     "uid",
     "updated_at",

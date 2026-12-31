@@ -259,6 +259,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         || trimmed.starts_with("I couldn't open file name ")
         || trimmed.starts_with("Latexmk: Errors,")
         || is_apt_error_prefix(trimmed)
+        || is_npm_error_prefix(trimmed)
         || is_latex_fatal_header(trimmed)
         || starts_with_ascii_ci(bytes, b"error:")
         || (starts_with_ascii_ci(bytes, b"error[") && contains_ascii_ci(bytes, b"]:"))
@@ -295,8 +296,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 || (b1_lo == b'c' && starts_with_ascii_ci(rest, b"[critical]"))
                 || (b1_lo == b'p' && starts_with_ascii_ci(rest, b"[panic]"))
                 || (b1_lo == b'e'
-                    && starts_with_ascii_ci(rest, b"[error]")
-                    && (i == 0 || (bytes[i - 1] == b' ' && i + 7 < n && bytes[i + 7] == b' ')))
+                    && ((starts_with_ascii_ci(rest, b"[error]")
+                        && (i == 0
+                            || (bytes[i - 1] == b' ' && i + 7 < n && bytes[i + 7] == b' ')))
+                        || starts_with_ascii_ci(rest, b"[e:onnxruntime:")))
                 || (b1_lo == b's' && matches_siftrun_fatal_tag(rest))
             {
                 return LineDiagnosticKind::Fatal;
@@ -412,7 +415,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'd', b'u') => {
-                if starts_with_ascii_ci(rest, b"due to time limit") {
+                if starts_with_ascii_ci(rest, b"due to time limit")
+                    || starts_with_ascii_ci(rest, b"due to preemption")
+                    || starts_with_ascii_ci(rest, b"due to node failure")
+                {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -667,6 +673,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'r', b'e') => {
                 if starts_with_ascii_ci(rest, b"resource_exhausted:")
+                    || starts_with_ascii_ci(rest, b"read-only file system")
                     || matches_resolve_package_not_found_at(bytes, i)
                 {
                     return LineDiagnosticKind::Fatal;
@@ -724,6 +731,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"terminated with signal")
                     || starts_with_ascii_ci(rest, b"terminate called after throwing")
                     || starts_with_ascii_ci(rest, b"terminate called without an active exception")
+                    || starts_with_ascii_ci(rest, b"temporary failure in name resolution")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -902,6 +910,19 @@ fn is_apt_error_prefix(trimmed: &str) -> bool {
         && first_word
             .bytes()
             .all(|b| b.is_ascii_alphabetic() || b == b'-')
+}
+
+fn is_npm_error_prefix(trimmed: &str) -> bool {
+    if trimmed.starts_with("npm ERR!") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if starts_with_ascii_ci(bytes, b"npm error") {
+        return bytes
+            .get(9)
+            .is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b':' | b'!'));
+    }
+    false
 }
 
 fn matches_fatal_colon_at(bytes: &[u8], idx: usize) -> bool {
@@ -1400,7 +1421,7 @@ fn matches_nccl_fatal_after_prefix(after_space: &[u8]) -> bool {
 }
 
 fn has_slurmstepd_indicator(bytes: &[u8]) -> bool {
-    let indicators: [&[u8]; 10] = [
+    let indicators: [&[u8]; 11] = [
         b"error",
         b"killed",
         b"oom",
@@ -1411,6 +1432,7 @@ fn has_slurmstepd_indicator(bytes: &[u8]) -> bool {
         b"fail",
         b"abort",
         b"terminat",
+        b"preempt",
     ];
     indicators
         .iter()
