@@ -1185,3 +1185,169 @@ fn manusift_rolls_up_portability_hazards_per_kind_preventing_eviction_and_keepin
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+#[test]
+fn manusift_rolls_up_twelve_dirty_notebooks_without_evicting_risk_flags()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempDirGuard::new("notebook_rollup")?;
+        let audit_tmp = temp.path.join("audit_tmp");
+        std::fs::create_dir_all(&audit_tmp)?;
+        let request = AuditRequest {
+            workspace_root: temp.path.clone(),
+            target_paths: vec![temp.path.clone()],
+            mode: AuditMode::DeterministicStatic,
+            timeout_ms: 5_000,
+        };
+
+        let mut notebooks_12 = Vec::new();
+        for idx in (0..12u32).rev() {
+            notebooks_12.push(format!(
+                r#"{{"file":"nb_{idx:02}.ipynb","has_hazards":true}}"#
+            ));
+        }
+        notebooks_12.push(r#"{"file":"nb_00.ipynb","has_hazards":true}"#.to_owned());
+        notebooks_12.push(r#"{"file":"clean.ipynb","has_hazards":false}"#.to_owned());
+
+        let crowded_json = format!(
+            r#"{{
+                "ok": true,
+                "result": {{
+                    "portability_hazards": [
+                        {{"kind": "hardcoded_path", "file": "train.py", "line": 2, "raw": "/home/alice/data"}}
+                    ],
+                    "undeclared_imports": ["einops"],
+                    "notebook_audit": [{}],
+                    "risk_flags": [
+                        "hardcoded_paths",
+                        "missing_dependency_manifest",
+                        "no_lockfile",
+                        "notebook_state_hazard",
+                        "undeclared_imports"
+                    ]
+                }}
+            }}"#,
+            notebooks_12.join(",")
+        );
+        let crowded_fixture = temp.path.join("crowded_notebooks.json");
+        std::fs::write(&crowded_fixture, crowded_json)?;
+        let crowded_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_crowded_notebooks",
+            Some(&crowded_fixture),
+            None,
+            None,
+            0,
+        )?;
+        let crowded_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&crowded_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let crowded_summary = crowded_adapter.audit(&request).await?;
+        assert_eq!(crowded_summary.verdict, AuditVerdict::Warn);
+        assert_eq!(crowded_summary.findings.len(), 6);
+        assert_eq!(crowded_summary.findings_total, 6);
+
+        let nb_findings: Vec<_> = crowded_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "notebook.state_hazard")
+            .collect();
+        assert_eq!(nb_findings.len(), 2);
+        assert!(nb_findings.len() <= 4);
+        assert_eq!(nb_findings[0].location.as_deref(), Some("nb_00.ipynb"));
+        assert_eq!(nb_findings[0].summary, "notebook hazard in nb_00.ipynb");
+        assert!(nb_findings[1].location.is_none());
+        assert!(nb_findings[1].summary.len() <= 140);
+        assert!(
+            nb_findings[1]
+                .summary
+                .starts_with("11 additional notebooks with state hazards (nb_01.ipynb")
+        );
+
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "portability.hardcoded_path"
+                    && f.location.as_deref() == Some("train.py:2"))
+        );
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "dependency.undeclared_import"
+                    && f.summary == "undeclared import: einops")
+        );
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "risk_flag.missing_dependency_manifest")
+        );
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "risk_flag.no_lockfile")
+        );
+
+        let serialized_compact = serde_json::to_string(&crowded_summary)?;
+        assert!(
+            serialized_compact.len() <= 950,
+            "12-notebook AuditSummary exceeded 950 B budget: {} B ({serialized_compact})",
+            serialized_compact.len()
+        );
+        let python_style_extra_spaces = serialized_compact
+            .bytes()
+            .filter(|&b| b == b',' || b == b':')
+            .count();
+        assert!(
+            serialized_compact.len() + python_style_extra_spaces <= 950,
+            "12-notebook AuditSummary with JSON spacing exceeded 950 B budget: {} B",
+            serialized_compact.len() + python_style_extra_spaces
+        );
+
+        let exact_three_json = r#"{
+            "ok": true,
+            "result": {
+                "notebook_audit": [
+                    {"file": "c.ipynb", "has_hazards": true},
+                    {"file": "a.ipynb", "has_hazards": true},
+                    {"file": "b.ipynb", "has_hazards": true},
+                    {"file": "clean.ipynb", "has_hazards": false}
+                ],
+                "risk_flags": ["no_lockfile", "notebook_state_hazard"]
+            }
+        }"#;
+        let three_fixture = temp.path.join("three_notebooks.json");
+        std::fs::write(&three_fixture, exact_three_json)?;
+        let three_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_three_notebooks",
+            Some(&three_fixture),
+            None,
+            None,
+            0,
+        )?;
+        let three_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&three_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let three_summary = three_adapter.audit(&request).await?;
+        let three_nb: Vec<_> = three_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "notebook.state_hazard")
+            .collect();
+        assert_eq!(three_nb.len(), 3);
+        assert_eq!(three_nb[0].location.as_deref(), Some("a.ipynb"));
+        assert_eq!(three_nb[1].location.as_deref(), Some("b.ipynb"));
+        assert_eq!(three_nb[2].location.as_deref(), Some("c.ipynb"));
+        assert!(
+            three_nb
+                .iter()
+                .all(|f| !f.summary.contains("additional") && f.location.is_some())
+        );
+        assert_eq!(count_dir_entries(&audit_tmp)?, 0);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}

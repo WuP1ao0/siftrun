@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::future::Future;
@@ -35,6 +35,10 @@ const MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES: usize = 180;
 const MAX_PORTABILITY_FINDINGS_PER_KIND: usize = 3;
 const MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES: usize = 160;
 const MAX_PORTABILITY_ROLLUP_SAMPLE_LOCATIONS: usize = 3;
+const MAX_INDIVIDUAL_NOTEBOOK_HAZARDS: usize = 3;
+const MAX_DETAILED_NOTEBOOK_HAZARDS_WHEN_ROLLED_UP: usize = 1;
+const MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES: usize = 140;
+const MAX_NOTEBOOK_ROLLUP_SAMPLE_PATHS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManuSiftAdapterConfig {
@@ -834,6 +838,94 @@ fn format_portability_rollup(kind: &str, overflow_locations: &[&str], remaining:
     base
 }
 
+fn format_notebook_hazard_rollup(overflow_paths: &[&str], extra: usize) -> String {
+    let noun = if extra == 1 { "notebook" } else { "notebooks" };
+    let base = format!("{extra} additional {noun} with state hazards");
+    if base.len() >= MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES {
+        return truncate_utf8_bytes(&base, MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES);
+    }
+
+    let mut unique_paths: Vec<&str> = Vec::new();
+    let mut seen_paths: HashSet<&str> = HashSet::new();
+    for &path in overflow_paths {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && seen_paths.insert(trimmed) {
+            unique_paths.push(trimmed);
+        }
+    }
+    if unique_paths.is_empty() {
+        return base;
+    }
+
+    let open = " (";
+    let mut body = String::new();
+    let mut included = 0usize;
+    for (idx, &path) in unique_paths
+        .iter()
+        .take(MAX_NOTEBOOK_ROLLUP_SAMPLE_PATHS)
+        .enumerate()
+    {
+        let next_included = idx + 1;
+        let has_more_after = next_included < unique_paths.len() || extra > next_included;
+        let close = if has_more_after { ", ...)" } else { ")" };
+        let sep = if idx == 0 { "" } else { ", " };
+        let candidate_len = base
+            .len()
+            .saturating_add(open.len())
+            .saturating_add(body.len())
+            .saturating_add(sep.len())
+            .saturating_add(path.len())
+            .saturating_add(close.len());
+        if candidate_len <= MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES {
+            body.push_str(sep);
+            body.push_str(path);
+            included = next_included;
+        } else {
+            break;
+        }
+    }
+
+    if included > 0 {
+        let has_more = included < unique_paths.len() || extra > included;
+        let close = if has_more { ", ...)" } else { ")" };
+        return format!("{base}{open}{body}{close}");
+    }
+
+    let close = if unique_paths.len() > 1 || extra > 1 {
+        ", ...)"
+    } else {
+        "...)"
+    };
+    let available = MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES.saturating_sub(
+        base.len()
+            .saturating_add(open.len())
+            .saturating_add(close.len()),
+    );
+    if let Some(&first_path) = unique_paths.first()
+        && available >= 8
+    {
+        let clipped = truncate_utf8_bytes(first_path, available);
+        if !clipped.is_empty() {
+            return format!("{base}{open}{clipped}{close}");
+        }
+    }
+
+    base
+}
+
+fn notebook_hazard_finding(file: Option<String>) -> AuditFinding {
+    let summary = match file.as_deref() {
+        Some(path) => format!("notebook hazard in {path}"),
+        None => "notebook state hazard detected".to_owned(),
+    };
+    AuditFinding {
+        rule_id: "notebook.state_hazard".to_owned(),
+        severity: AuditSeverity::Warning,
+        location: file,
+        summary,
+    }
+}
+
 fn deduplicate_findings(findings: Vec<AuditFinding>) -> Vec<AuditFinding> {
     let mut deduped: Vec<AuditFinding> = Vec::with_capacity(findings.len());
     let mut seen: HashMap<(String, Option<String>, String), usize> =
@@ -990,27 +1082,51 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         }
     }
 
-    let mut has_notebook_hazard = false;
+    let mut named_dirty_notebooks: BTreeSet<String> = BTreeSet::new();
+    let mut has_unnamed_dirty_notebook = false;
     for nb in audit_result.notebook_audit.unwrap_or_default() {
         if !nb.has_hazards {
             continue;
         }
-        has_notebook_hazard = true;
-        let file = non_empty_trimmed(nb.file);
-        let summary = match file.as_deref() {
-            Some(path) => format!("notebook hazard in {path}"),
-            None => "notebook state hazard detected".to_owned(),
-        };
+        match non_empty_trimmed(nb.file) {
+            Some(path) => {
+                named_dirty_notebooks.insert(path);
+            }
+            None => {
+                has_unnamed_dirty_notebook = true;
+            }
+        }
+    }
+    let mut dirty_notebooks: Vec<Option<String>> =
+        named_dirty_notebooks.into_iter().map(Some).collect();
+    if has_unnamed_dirty_notebook {
+        dirty_notebooks.push(None);
+    }
+    if !dirty_notebooks.is_empty() {
+        record_covered_flag(&mut covered_flags, "notebook_hazard");
+        record_covered_flag(&mut covered_flags, "notebook_state_hazard");
+    }
+    if dirty_notebooks.len() <= MAX_INDIVIDUAL_NOTEBOOK_HAZARDS {
+        for file in dirty_notebooks {
+            findings.push(notebook_hazard_finding(file));
+        }
+    } else {
+        let detailed_count =
+            MAX_DETAILED_NOTEBOOK_HAZARDS_WHEN_ROLLED_UP.min(dirty_notebooks.len());
+        for file in &dirty_notebooks[..detailed_count] {
+            findings.push(notebook_hazard_finding(file.clone()));
+        }
+        let extra = dirty_notebooks.len() - detailed_count;
+        let overflow_paths: Vec<&str> = dirty_notebooks[detailed_count..]
+            .iter()
+            .filter_map(|path| path.as_deref())
+            .collect();
         findings.push(AuditFinding {
             rule_id: "notebook.state_hazard".to_owned(),
             severity: AuditSeverity::Warning,
-            location: file,
-            summary,
+            location: None,
+            summary: format_notebook_hazard_rollup(&overflow_paths, extra),
         });
-    }
-    if has_notebook_hazard {
-        record_covered_flag(&mut covered_flags, "notebook_hazard");
-        record_covered_flag(&mut covered_flags, "notebook_state_hazard");
     }
 
     for raw_flag in audit_result.risk_flags.unwrap_or_default() {
@@ -1420,6 +1536,16 @@ mod tests {
             format_portability_rollup("hardcoded_path", &[utf8_loc.as_str(), "mod_02.py:1"], 12);
         assert!(utf8_rollup.len() <= MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES);
         assert!(utf8_rollup.starts_with("+12 more hardcoded_path occurrences"));
+
+        let nb_no_paths = format_notebook_hazard_rollup(&[], 4);
+        assert_eq!(nb_no_paths, "4 additional notebooks with state hazards");
+        assert!(nb_no_paths.len() <= MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES);
+
+        let nb_utf8_path = format!("笔记本/{}.ipynb", "实验".repeat(40));
+        let nb_utf8_rollup =
+            format_notebook_hazard_rollup(&[nb_utf8_path.as_str(), "nb_02.ipynb"], 11);
+        assert!(nb_utf8_rollup.len() <= MAX_NOTEBOOK_ROLLUP_SUMMARY_BYTES);
+        assert!(nb_utf8_rollup.starts_with("11 additional notebooks with state hazards"));
         Ok(())
     }
 }

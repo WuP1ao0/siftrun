@@ -20,11 +20,15 @@ const SUMMARY_MAX_BENIGN_WARNING_LINES: usize = 2;
 const SUMMARY_STDOUT_FATAL_CONTEXT_RADIUS: usize = 2;
 const BARE_SYNTAX_ERROR_LOOKAHEAD_LINES: usize = 6;
 const MAX_FATAL_CONTINUATION_LINES: usize = 12;
+const MAX_TEX_ERROR_CONTINUATION_LINES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FatalContinuationMode {
     None,
     RustcSpan {
+        remaining: usize,
+    },
+    TexError {
         remaining: usize,
     },
     ExceptionDetail {
@@ -2059,8 +2063,97 @@ pub(crate) fn has_fatal_colon_header(lower: &str) -> bool {
     false
 }
 
+fn is_preceded_by_zero_count(bytes: &[u8], pos: usize) -> bool {
+    let mut token_end = pos;
+    while token_end > 0 && bytes[token_end - 1].is_ascii_whitespace() {
+        token_end -= 1;
+    }
+    let mut token_start = token_end;
+    while token_start > 0
+        && !bytes[token_start - 1].is_ascii_whitespace()
+        && !matches!(bytes[token_start - 1], b'(' | b'[' | b',' | b';' | b'=')
+    {
+        token_start -= 1;
+    }
+    token_start < token_end && bytes[token_start..token_end].iter().all(|&b| b == b'0')
+}
+
+pub(crate) fn has_killed_process_diagnostic(lower: &str) -> bool {
+    let needle = "killed process";
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let end_idx = pos + needle.len();
+        let left_ok =
+            (pos == 0 || !is_word_byte(bytes[pos - 1])) && !is_preceded_by_zero_count(bytes, pos);
+        let right_ok = match bytes.get(end_idx) {
+            None => true,
+            Some(&b) => b.is_ascii_whitespace() || matches!(b, b':' | b'.' | b',' | b'('),
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = end_idx;
+    }
+    false
+}
+
+fn is_latex_fatal_header(trimmed_lower: &str) -> bool {
+    if !trimmed_lower.starts_with("! ") {
+        return false;
+    }
+    const LATEX_FATAL_PREFIXES: [&str; 9] = [
+        "! undefined control sequence",
+        "! emergency stop",
+        "! missing $ inserted",
+        "! extra }, or forgotten $",
+        "! misplaced alignment tab",
+        "! runaway argument",
+        "! file ended while scanning",
+        "! too many }'s",
+        "! latex error:",
+    ];
+    if LATEX_FATAL_PREFIXES
+        .iter()
+        .any(|prefix| trimmed_lower.starts_with(prefix))
+    {
+        return true;
+    }
+    trimmed_lower.starts_with("! package ") && trimmed_lower.contains(" error:")
+}
+
+fn is_tex_line_pointer(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("l.") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let digits_end = consume_ascii_digits(bytes, 0);
+    digits_end > 0 && (digits_end == bytes.len() || bytes[digits_end] == b' ')
+}
+
+fn is_tex_error_continuation_line(body: &str, trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_tex_line_pointer(trimmed) {
+        return true;
+    }
+    if trimmed.starts_with("<*> ")
+        || trimmed.starts_with("<argument> ")
+        || trimmed.starts_with("<recently read> ")
+    {
+        return true;
+    }
+    body.starts_with("  ") || body.starts_with('\t')
+}
+
 fn fatal_continuation_mode_for_header(trimmed: &str) -> FatalContinuationMode {
-    if is_rustc_fatal_header(trimmed) {
+    if trimmed.starts_with("! ") && is_latex_fatal_header(&trimmed.to_ascii_lowercase()) {
+        FatalContinuationMode::TexError {
+            remaining: MAX_TEX_ERROR_CONTINUATION_LINES,
+        }
+    } else if is_rustc_fatal_header(trimmed) {
         FatalContinuationMode::RustcSpan {
             remaining: MAX_FATAL_CONTINUATION_LINES,
         }
@@ -2103,6 +2196,20 @@ fn advance_fatal_continuation(
             if remaining > 0 && is_rustc_span_continuation_line(trimmed) {
                 *mode = if remaining > 1 {
                     FatalContinuationMode::RustcSpan {
+                        remaining: remaining - 1,
+                    }
+                } else {
+                    FatalContinuationMode::None
+                };
+                true
+            } else {
+                false
+            }
+        }
+        FatalContinuationMode::TexError { remaining } => {
+            if remaining > 0 && is_tex_error_continuation_line(body, trimmed) {
+                *mode = if remaining > 1 {
+                    FatalContinuationMode::TexError {
                         remaining: remaining - 1,
                     }
                 } else {
@@ -2219,7 +2326,6 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "due to time limit",
         "cancelled at",
         "killed by signal",
-        "killed process",
         "exited on signal",
         "exited with signal",
         "terminated with signal",
@@ -2261,6 +2367,8 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         || has_hydra_config_load_error(&lower)
         || has_assertion_failed(&lower)
         || has_fatal_colon_header(&lower)
+        || has_killed_process_diagnostic(&lower)
+        || is_latex_fatal_header(&lower)
         || is_cpp_terminate_line(&lower)
         || has_backend_compiler_failed(&lower)
         || is_sanitizer_fatal_line(&lower)

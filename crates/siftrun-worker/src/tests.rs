@@ -27,10 +27,10 @@ use crate::runtime::{
 };
 use crate::summary::{
     ParsedSearchTerm, SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
-    has_assertion_failed, has_fatal_colon_header, is_fatal_diagnostic_line,
-    line_matches_parsed_term, line_matches_search_term, normalize_volatile_fatal_signature,
-    parse_search_terms, parse_structured_search_terms, strip_rank_prefix,
-    truncate_fatal_line_head_tail, truncate_line_around_match,
+    has_assertion_failed, has_fatal_colon_header, has_killed_process_diagnostic,
+    is_fatal_diagnostic_line, line_matches_parsed_term, line_matches_search_term,
+    normalize_volatile_fatal_signature, parse_search_terms, parse_structured_search_terms,
+    strip_rank_prefix, truncate_fatal_line_head_tail, truncate_line_around_match,
 };
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
@@ -10976,4 +10976,292 @@ fn has_fatal_colon_header_is_linear_on_repeated_fatal_tokens() {
     let trailing_match = format!("{repeated_fatal}nvcc fatal   : compute_90");
     assert!(has_fatal_colon_header(&trailing_match));
     assert!(is_fatal_diagnostic_line(&trailing_match));
+}
+
+#[test]
+fn summary_does_not_promote_zero_killed_processes_to_fatal() -> Result<(), Box<dyn Error>> {
+    let anti_fp_lines = [
+        "0 killed processes, 0 aborted jobs",
+        "0 killed process, 0 aborted jobs",
+        "summary: 00 killed process",
+        "count=0 killed process",
+        "summary: 5 killed processes cleaned up",
+        "unkilled process 18492 still running",
+    ];
+    for line in anti_fp_lines {
+        assert!(
+            !has_killed_process_diagnostic(&line.to_ascii_lowercase()),
+            "anti-FP line unexpectedly matched has_killed_process_diagnostic: '{line}'"
+        );
+        assert!(
+            !is_fatal_diagnostic_line(line),
+            "anti-FP line unexpectedly classified as fatal: '{line}'"
+        );
+    }
+    assert!(!has_killed_process_diagnostic(
+        "5 killed processes cleaned up"
+    ));
+
+    let positive_lines = [
+        "Out of memory: Killed process 18492 (python)",
+        "[12345.678] Killed process 18492 (python3) total-vm:8192000kB",
+        "[0.000] Killed process 42 (worker)",
+        "00:00:00 Killed process 42 (worker)",
+        "oom-killer: killed process: 42",
+        "killed process(42) exceeded cgroup limit",
+        "killed process, pid=42",
+        "killed process.",
+    ];
+    for line in positive_lines {
+        assert!(
+            has_killed_process_diagnostic(&line.to_ascii_lowercase()),
+            "positive killed-process line missed has_killed_process_diagnostic: '{line}'"
+        );
+        assert!(
+            is_fatal_diagnostic_line(line),
+            "positive killed-process line missed is_fatal_diagnostic_line: '{line}'"
+        );
+    }
+
+    let exp_antifp = ExperimentId::new("exp_c24_v22a_zero_killed_processes")?;
+    let mut antifp_log = vec!["0 killed processes, 0 aborted jobs".to_owned()];
+    antifp_log.extend(
+        distinct_teardown_35_lines("INFO completed_stage")
+            .into_iter()
+            .take(20),
+    );
+    let antifp_chunk = make_chunk_record(
+        &exp_antifp,
+        1,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", antifp_log.join("\n")),
+    );
+    let (antifp_selected, antifp_bytes) =
+        assemble_summary_bounded_envelope(&exp_antifp, &[antifp_chunk], 12)?;
+    assert!(antifp_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        !antifp_selected
+            .iter()
+            .any(|line| line.contains("0 killed processes")),
+        "benign zero-killed-processes line jumped above trailing lines:\n{}",
+        antifp_selected.join("\n")
+    );
+    assert!(
+        antifp_selected
+            .last()
+            .is_some_and(|line| line.contains("subsystem_tango"))
+    );
+
+    let exp_oom = ExperimentId::new("exp_c24_v22a_oom_killed_process")?;
+    let mut oom_log: Vec<String> = (0..10u32)
+        .map(|i| format!("INFO warmup_step_{i} ok"))
+        .collect();
+    oom_log.push("Out of memory: Killed process 18492 (python)".to_owned());
+    oom_log.extend(distinct_teardown_35_lines("INFO teardown"));
+    let oom_chunk = make_chunk_record(
+        &exp_oom,
+        2,
+        1,
+        LogStream::Stdout,
+        true,
+        format!("{}\n", oom_log.join("\n")),
+    );
+    let (oom_selected, oom_bytes) = assemble_summary_bounded_envelope(&exp_oom, &[oom_chunk], 12)?;
+    assert!(oom_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        oom_selected
+            .iter()
+            .any(|line| line.contains("Out of memory: Killed process 18492 (python)")),
+        "real OOM killed process line was evicted:\n{}",
+        oom_selected.join("\n")
+    );
+
+    let repeated_benign = "0 killed processes ".repeat(4096);
+    assert!(!has_killed_process_diagnostic(&repeated_benign));
+    Ok(())
+}
+
+#[test]
+fn summary_prioritizes_latex_fatals_and_line_pointer_over_35_distinct_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        (
+            "undef_ctrl_seq",
+            &[
+                "! Undefined control sequence.",
+                "<recently read> \\badmacro",
+                "l.42 \\badmacro{x}",
+                "              {y}",
+            ],
+            &["! Undefined control sequence.", "l.42 \\badmacro{x}"],
+        ),
+        (
+            "emergency_stop",
+            &["! Emergency stop.", "<*> main.tex"],
+            &["! Emergency stop.", "<*> main.tex"],
+        ),
+        (
+            "missing_dollar",
+            &["! Missing $ inserted.", "l.108 x_1 + y_2"],
+            &["! Missing $ inserted.", "l.108 x_1 + y_2"],
+        ),
+        (
+            "extra_brace",
+            &["! Extra }, or forgotten $.", "l.19 \\end{equation}"],
+            &["! Extra }, or forgotten $.", "l.19 \\end{equation}"],
+        ),
+        (
+            "latex_error_file",
+            &[
+                "! LaTeX Error: File `foo.sty' not found.",
+                "l.12 \\usepackage{foo}",
+            ],
+            &[
+                "! LaTeX Error: File `foo.sty' not found.",
+                "l.12 \\usepackage{foo}",
+            ],
+        ),
+        (
+            "package_error",
+            &[
+                "! Package hyperref Error: Wrong driver option.",
+                "l.7 \\RequirePackage{hyperref}",
+            ],
+            &[
+                "! Package hyperref Error: Wrong driver option.",
+                "l.7 \\RequirePackage{hyperref}",
+            ],
+        ),
+    ];
+
+    for (idx, (name, fatal_lines, expected_needles)) in cases.iter().enumerate() {
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c24_v22b_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO latex_pass_{i} ok"))
+                .collect();
+            for &fl in *fatal_lines {
+                lines.push(fl.to_owned());
+            }
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            for &needle in *expected_needles {
+                assert!(
+                    joined.contains(needle),
+                    "LaTeX case {name} (has_fatal={has_fatal_flag}) missing '{needle}':\n{joined}"
+                );
+            }
+        }
+    }
+
+    for stream in [LogStream::Stdout, LogStream::Stderr] {
+        let cross_exp_id = ExperimentId::new(format!(
+            "exp_c24_latex_cross_chunk_{}",
+            if stream == LogStream::Stderr {
+                "err"
+            } else {
+                "out"
+            }
+        ))?;
+        let chunk_header = make_chunk_record(
+            &cross_exp_id,
+            1,
+            1,
+            stream,
+            true,
+            "INFO compiling paper.tex\n! Undefined control sequence.\n".to_owned(),
+        );
+        let mut cont_lines = vec!["l.42 \\badmacro{x}".to_owned()];
+        cont_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+        let chunk_cont = make_chunk_record(
+            &cross_exp_id,
+            2,
+            2,
+            stream,
+            false,
+            format!("{}\n", cont_lines.join("\n")),
+        );
+        let (cross_selected, cross_bytes) =
+            assemble_summary_bounded_envelope(&cross_exp_id, &[chunk_header, chunk_cont], 12)?;
+        assert!(cross_bytes <= MAX_ENVELOPE_BYTES);
+        let cross_joined = cross_selected.join("\n");
+        assert!(
+            cross_joined.contains("! Undefined control sequence."),
+            "cross-chunk ({stream:?}) missing LaTeX header:\n{cross_joined}"
+        );
+        assert!(
+            cross_joined.contains("l.42 \\badmacro{x}"),
+            "cross-chunk ({stream:?}) missing TeX line pointer:\n{cross_joined}"
+        );
+    }
+
+    let more_positive_latex = [
+        "! Misplaced alignment tab character &.",
+        "! Runaway argument?",
+        "! File ended while scanning use of \\textbf.",
+        "! Too many }'s.",
+    ];
+    for line in more_positive_latex {
+        assert!(
+            is_fatal_diagnostic_line(line),
+            "LaTeX fatal line missed: '{line}'"
+        );
+    }
+
+    let anti_fp_lines = [
+        "! ready to train",
+        "! checkpoint saved successfully",
+        "done!",
+        "l.42 \\badmacro{x}",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let bound_exp_id = ExperimentId::new("exp_c24_latex_cont_bound")?;
+    let mut bound_lines = vec![
+        "! Undefined control sequence.".to_owned(),
+        "<argument> \\foo".to_owned(),
+        "  indented context 1".to_owned(),
+        "  indented context 2".to_owned(),
+        "l.42 \\badmacro{x}".to_owned(),
+        "  indented_line_5_exceeds_bound".to_owned(),
+    ];
+    bound_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let bound_chunk = make_chunk_record(
+        &bound_exp_id,
+        10,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", bound_lines.join("\n")),
+    );
+    let (bound_selected, bound_bytes) =
+        assemble_summary_bounded_envelope(&bound_exp_id, &[bound_chunk], 8)?;
+    assert!(bound_bytes <= MAX_ENVELOPE_BYTES);
+    let bound_joined = bound_selected.join("\n");
+    assert!(bound_joined.contains("! Undefined control sequence."));
+    assert!(bound_joined.contains("l.42 \\badmacro{x}"));
+    assert!(!bound_joined.contains("indented_line_5_exceeds_bound"));
+
+    Ok(())
 }
