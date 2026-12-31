@@ -938,6 +938,82 @@ pub(crate) fn strip_rank_prefix(line: &str) -> (&str, bool) {
     }
 }
 
+pub(crate) fn normalize_volatile_fatal_signature(line: &str) -> String {
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim();
+    let bytes = trimmed.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut copy_start = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] == b'0'
+            && matches!(bytes.get(i + 1), Some(b'x' | b'X'))
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+        {
+            out.push_str(&trimmed[copy_start..i]);
+            out.push_str("<H>");
+            let mut j = i + 2;
+            while j < n && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            i = j;
+            copy_start = j;
+            continue;
+        }
+
+        let next_is_hex = bytes.get(i + 1) == Some(&b'0')
+            && matches!(bytes.get(i + 2), Some(b'x' | b'X'))
+            && bytes.get(i + 3).is_some_and(u8::is_ascii_hexdigit);
+        let is_signed_num = matches!(bytes[i], b'+' | b'-')
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            && !next_is_hex;
+        if bytes[i].is_ascii_digit() || is_signed_num {
+            out.push_str(&trimmed[copy_start..i]);
+            out.push_str("<N>");
+            let mut j = if is_signed_num { i + 1 } else { i };
+            while j < n && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'.') && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+                while j < n && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            i = j;
+            copy_start = j;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    out.push_str(&trimmed[copy_start..]);
+    out
+}
+
+fn traceback_line_dedup_key(line: &str) -> String {
+    if !is_python_frame_file_line(line)
+        && !is_python_frame_continuation(line)
+        && !is_traceback_start_header(line)
+        && !is_repeated_marker_line(line)
+    {
+        normalize_volatile_fatal_signature(line)
+    } else {
+        strip_rank_prefix(line).0.trim().to_owned()
+    }
+}
+
+fn traceback_dedup_signature(lines: &[LogLineView]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| traceback_line_dedup_key(&l.text))
+        .collect()
+}
+
 fn same_rank_context(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(ta), Some(tb)) => ta.eq_ignore_ascii_case(tb),
@@ -953,7 +1029,8 @@ fn is_traceback_start_header(line: &str) -> bool {
 
 fn has_duplicate_tracebacks(bucket: &[LogLineView]) -> bool {
     let mut tb_headers = 0usize;
-    let mut seen_rank_fatals: HashSet<&str> = HashSet::new();
+    let mut has_rank_fatal_collision = false;
+    let mut seen_rank_fatals: HashSet<String> = HashSet::new();
     for line in bucket {
         let (body, had_rank) = strip_rank_prefix(&line.text);
         let trimmed = body.trim();
@@ -964,34 +1041,43 @@ fn has_duplicate_tracebacks(bucket: &[LogLineView]) -> bool {
             tb_headers = tb_headers.saturating_add(1);
         } else if had_rank
             && is_fatal_diagnostic_line(&line.text)
-            && !seen_rank_fatals.insert(trimmed)
+            && !seen_rank_fatals.insert(normalize_volatile_fatal_signature(&line.text))
         {
-            return true;
+            has_rank_fatal_collision = true;
         }
     }
-    if tb_headers < 2 {
+    if tb_headers < 2 && !has_rank_fatal_collision {
         return false;
     }
     let segments = segment_fatal_bucket(bucket);
     let mut exact_sigs: HashSet<Vec<String>> = HashSet::new();
     let mut seen_fps: Vec<CompactBlockFingerprint> = Vec::new();
+    let mut standalone_fatals: HashSet<String> = HashSet::new();
     for segment in segments {
-        if let BucketSegment::Traceback { lines, .. } = segment {
-            let sig: Vec<String> = lines
-                .iter()
-                .map(|l| strip_rank_prefix(&l.text).0.trim().to_owned())
-                .collect();
-            if !exact_sigs.insert(sig) {
-                return true;
+        match segment {
+            BucketSegment::Traceback { lines, .. } => {
+                let sig = traceback_dedup_signature(&lines);
+                if !exact_sigs.insert(sig) {
+                    return true;
+                }
+                let cand_fp = build_compact_fingerprint(&lines);
+                if seen_fps
+                    .iter()
+                    .any(|rep| compact_fingerprints_compatible(rep, &cand_fp).is_some())
+                {
+                    return true;
+                }
+                seen_fps.push(cand_fp);
             }
-            let cand_fp = build_compact_fingerprint(&lines);
-            if seen_fps
-                .iter()
-                .any(|rep| compact_fingerprints_compatible(rep, &cand_fp).is_some())
-            {
-                return true;
+            BucketSegment::Standalone(view) => {
+                let (_, had_rank) = strip_rank_prefix(&view.text);
+                if had_rank
+                    && is_fatal_diagnostic_line(&view.text)
+                    && !standalone_fatals.insert(normalize_volatile_fatal_signature(&view.text))
+                {
+                    return true;
+                }
             }
-            seen_fps.push(cand_fp);
         }
     }
     false
@@ -1262,7 +1348,7 @@ fn build_compact_fingerprint(lines: &[LogLineView]) -> CompactBlockFingerprint {
             && !is_python_frame_continuation(&line.text)
             && (is_chained_exception_connector(&line.text) || is_fatal_diagnostic_line(&line.text))
         {
-            fatal_lines.push(trimmed.to_owned());
+            fatal_lines.push(normalize_volatile_fatal_signature(&line.text));
         }
     }
 
@@ -1346,10 +1432,7 @@ fn deduplicate_traceback_segments(segments: Vec<BucketSegment>) -> Vec<DedupStre
     for segment in segments {
         match segment {
             BucketSegment::Traceback { lines, had_rank } => {
-                let sig: Vec<String> = lines
-                    .iter()
-                    .map(|l| strip_rank_prefix(&l.text).0.trim().to_owned())
-                    .collect();
+                let sig = traceback_dedup_signature(&lines);
                 if let Some(&idx) = exact_tb_map.get(&sig) {
                     records[idx].dup_count = records[idx].dup_count.saturating_add(1);
                     records[idx].any_rank |= had_rank;
@@ -1377,9 +1460,9 @@ fn deduplicate_traceback_segments(segments: Vec<BucketSegment>) -> Vec<DedupStre
                 });
             }
             BucketSegment::Standalone(view) => {
-                let (body, had_rank) = strip_rank_prefix(&view.text);
+                let (_, had_rank) = strip_rank_prefix(&view.text);
                 if had_rank && is_fatal_diagnostic_line(&view.text) {
-                    let key = body.trim().to_owned();
+                    let key = normalize_volatile_fatal_signature(&view.text);
                     if let Some(&idx) = standalone_fatal_map.get(&key) {
                         records[idx].dup_count = records[idx].dup_count.saturating_add(1);
                     } else {

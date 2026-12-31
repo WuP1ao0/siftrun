@@ -23,8 +23,9 @@ use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::{StreamCoalescer, find_frame_split};
 use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
 use crate::summary::{
-    SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views, parse_search_terms,
-    strip_rank_prefix, truncate_line_around_match,
+    SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
+    normalize_volatile_fatal_signature, parse_search_terms, strip_rank_prefix,
+    truncate_line_around_match,
 };
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
@@ -8699,5 +8700,316 @@ fn summary_early_fatal_recovery_handles_shared_seq_cutoff_page_boundary_and_satu
             .any(|line| line.text.contains("SATURATED_STDERR_EARLY_FATAL"))
     );
 
+    Ok(())
+}
+
+#[test]
+fn normalize_volatile_fatal_signature_replaces_hex_and_numeric_spans_preserving_utf8() {
+    let r0 = "[rank0]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total capacity of 23.65 GiB of which 12.00 MiB is free. Process 14200 has 21.10 GiB memory in use.";
+    let r7 = "[rank7]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 7 has a total capacity of 23.65 GiB of which 33.00 MiB is free. Process 14207 has 21.17 GiB memory in use.";
+    let norm_r0 = normalize_volatile_fatal_signature(r0);
+    let norm_r7 = normalize_volatile_fatal_signature(r7);
+    assert_eq!(norm_r0, norm_r7);
+    assert_eq!(
+        norm_r0,
+        "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate <N> GiB. GPU <N> has a total capacity of <N> GiB of which <N> MiB is free. Process <N> has <N> GiB memory in use."
+    );
+
+    let hex_a =
+        "RuntimeError: illegal access at 0x7f8b12340000 (stream 0X00aB, offset -0x10, delta -3.5)";
+    let hex_b =
+        "RuntimeError: illegal access at 0x7f9cdeadbeef (stream 0Xff12, offset -0x20, delta +4.25)";
+    assert_eq!(
+        normalize_volatile_fatal_signature(hex_a),
+        normalize_volatile_fatal_signature(hex_b)
+    );
+    assert_eq!(
+        normalize_volatile_fatal_signature(hex_a),
+        "RuntimeError: illegal access at <H> (stream <H>, offset -<H>, delta <N>)"
+    );
+
+    assert_eq!(
+        normalize_volatile_fatal_signature("RuntimeError: \u{9519}\u{8bef} pid 14201 at 0x1a2b."),
+        "RuntimeError: \u{9519}\u{8bef} pid <N> at <H>."
+    );
+}
+
+#[test]
+fn summary_deduplicates_volatile_8gpu_oom_and_6pid_dataloader_while_keeping_distinct_lines_separate()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_volatile_oom_and_pid_dedup")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8601)));
+    let clock = Arc::new(FakeClock::new(1_700_000_720_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let oom_exp_id = ExperimentId::new("exp_c17_volatile_8gpu_oom")?;
+    seed_experiment_for_summary_test(&store, &oom_exp_id, "c17_volatile_8gpu_oom")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_c17_volatile_8gpu_oom.raw.log")?;
+    let mut oom_content = String::new();
+    for rank in 0..8u32 {
+        oom_content.push_str(&format!(
+            "[rank{rank}]: Traceback (most recent call last):\n"
+        ));
+        oom_content.push_str(&format!(
+            "[rank{rank}]:   File \"models/transformer.py\", line 142, in forward\n"
+        ));
+        oom_content.push_str(&format!(
+            "[rank{rank}]:     out = self.flash_attn(q, k, v)\n"
+        ));
+        oom_content.push_str(&format!(
+            "[rank{rank}]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/functional.py\", line 3102, in sdpa\n"
+        ));
+        oom_content.push_str(&format!(
+            "[rank{rank}]:     return torch._C._nn.scaled_dot_product_attention(q, k, v)\n"
+        ));
+        oom_content.push_str(&format!(
+            "[rank{rank}]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU {rank} has a total capacity of 23.65 GiB of which {}.00 MiB is free. Process {} has 21.{} GiB memory in use.\n",
+            12 + rank * 3,
+            14200 + rank,
+            10 + rank
+        ));
+    }
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: oom_exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: oom_content.len(),
+        compacted_bytes: oom_content.len(),
+        raw_line_count: oom_content.lines().count(),
+        compacted_line_count: oom_content.lines().count(),
+        has_fatal_trace: true,
+        content_text: oom_content,
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_720_001,
+    })?;
+
+    let oom_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_c17_volatile_8gpu_oom")?,
+        LogAndMetricsInput {
+            exp_id: oom_exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(oom_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let oom_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(oom_bounded.as_str())?;
+    assert_eq!(oom_parsed.status, EnvelopeStatus::Ok);
+    assert!(!oom_parsed.truncated);
+    let oom_data = oom_parsed
+        .data
+        .ok_or("missing volatile 8gpu oom summary data")?;
+    let oom_lines: Vec<&str> = oom_data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let oom_joined = oom_lines.join("\n");
+    assert_eq!(
+        oom_lines
+            .iter()
+            .filter(|l| l.contains("OutOfMemoryError:"))
+            .count(),
+        1
+    );
+    assert!(oom_joined.contains("File \"models/transformer.py\", line 142, in forward"));
+    assert!(oom_joined.contains("out = self.flash_attn(q, k, v)"));
+    assert!(oom_joined.contains("GPU 0 has a total capacity of 23.65 GiB of which 12.00 MiB is free. Process 14200 has 21.10 GiB memory in use."));
+    assert!(!oom_joined.contains("<N>"));
+    assert!(!oom_joined.contains("<H>"));
+    assert!(oom_joined.contains("[... 7 duplicate rank tracebacks collapsed ...]"));
+
+    let distinct_exp_id = ExperimentId::new("exp_c17_distinct_lines_oom")?;
+    seed_experiment_for_summary_test(&store, &distinct_exp_id, "c17_distinct_lines_oom")?;
+    let distinct_content = concat!(
+        "[rank0]: Traceback (most recent call last):\n",
+        "[rank0]:   File \"models/transformer.py\", line 142, in forward\n",
+        "[rank0]:     out = self.flash_attn(q, k, v)\n",
+        "[rank0]: torch.cuda.OutOfMemoryError: CUDA out of memory. GPU 0 has 12.00 MiB free. Process 14200.\n",
+        "[rank1]: Traceback (most recent call last):\n",
+        "[rank1]:   File \"models/transformer.py\", line 205, in forward\n",
+        "[rank1]:     out = self.mlp(hidden)\n",
+        "[rank1]: torch.cuda.OutOfMemoryError: CUDA out of memory. GPU 1 has 15.00 MiB free. Process 14201.\n",
+        "[rank2]: Traceback (most recent call last):\n",
+        "[rank2]:   File \"models/transformer.py\", line 142, in forward\n",
+        "[rank2]:     out = self.flash_attn(q, k, v)\n",
+        "[rank2]: ValueError: attention head mismatch on GPU 2 (pid 14202)\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: distinct_exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: distinct_content.len(),
+        compacted_bytes: distinct_content.len(),
+        raw_line_count: distinct_content.lines().count(),
+        compacted_line_count: distinct_content.lines().count(),
+        has_fatal_trace: true,
+        content_text: distinct_content.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_720_002,
+    })?;
+    let distinct_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_c17_distinct_lines")?,
+        LogAndMetricsInput {
+            exp_id: distinct_exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(16),
+        },
+    );
+    assert!(distinct_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let distinct_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(distinct_bounded.as_str())?;
+    let distinct_data = distinct_parsed
+        .data
+        .ok_or("missing distinct lines summary data")?;
+    let distinct_lines: Vec<&str> = distinct_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    let distinct_joined = distinct_lines.join("\n");
+    assert!(distinct_joined.contains("File \"models/transformer.py\", line 142, in forward"));
+    assert!(distinct_joined.contains("File \"models/transformer.py\", line 205, in forward"));
+    assert_eq!(
+        distinct_lines
+            .iter()
+            .filter(|l| l.contains("OutOfMemoryError:"))
+            .count(),
+        2
+    );
+    assert!(distinct_joined.contains("ValueError: attention head mismatch on GPU 2 (pid 14202)"));
+    assert!(!distinct_joined.contains("collapsed"));
+
+    let pid_exp_id = ExperimentId::new("exp_c17_6pid_dataloader")?;
+    seed_experiment_for_summary_test(&store, &pid_exp_id, "c17_6pid_dataloader")?;
+    let mut pid_content = String::new();
+    for worker_idx in 0..6u32 {
+        let pid = 14201 + worker_idx;
+        pid_content.push_str("Traceback (most recent call last):\n");
+        pid_content.push_str("  File \"data/loader.py\", line 88, in __getitem__\n");
+        pid_content.push_str("    sample = self.decode_frame(idx)\n");
+        pid_content.push_str(
+            "  File \"/opt/conda/lib/python3.11/site-packages/torch/utils/data/dataloader.py\", line 1277, in _try_get_data\n",
+        );
+        pid_content.push_str("    data = self._data_queue.get(timeout=timeout)\n");
+        pid_content.push_str(&format!(
+            "RuntimeError: DataLoader worker (pid {pid}) is killed by signal: Killed.\n"
+        ));
+    }
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: pid_exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: pid_content.len(),
+        compacted_bytes: pid_content.len(),
+        raw_line_count: pid_content.lines().count(),
+        compacted_line_count: pid_content.lines().count(),
+        has_fatal_trace: true,
+        content_text: pid_content,
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_720_003,
+    })?;
+
+    let pid_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_c17_6pid_dataloader")?,
+        LogAndMetricsInput {
+            exp_id: pid_exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(pid_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let pid_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(pid_bounded.as_str())?;
+    let pid_data = pid_parsed
+        .data
+        .ok_or("missing 6pid dataloader summary data")?;
+    let pid_lines: Vec<&str> = pid_data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let pid_joined = pid_lines.join("\n");
+    assert_eq!(
+        pid_lines
+            .iter()
+            .filter(|l| l.contains("DataLoader worker"))
+            .count(),
+        1
+    );
+    assert!(pid_joined.contains("File \"data/loader.py\", line 88, in __getitem__"));
+    assert!(pid_joined.contains("sample = self.decode_frame(idx)"));
+    assert!(
+        pid_joined
+            .contains("RuntimeError: DataLoader worker (pid 14201) is killed by signal: Killed.")
+    );
+    assert!(pid_joined.contains("[... 5 duplicate tracebacks collapsed ...]"));
+    assert!(!pid_joined.contains("duplicate rank traceback"));
+
+    let standalone_exp_id = ExperimentId::new("exp_c17_volatile_standalone")?;
+    seed_experiment_for_summary_test(&store, &standalone_exp_id, "c17_volatile_standalone")?;
+    let mut standalone_content = String::new();
+    for rank in 0..4u32 {
+        standalone_content.push_str(&format!(
+            "[rank{rank}]: RuntimeError: CUDA error at 0x7f0000{rank:02x} on GPU {rank} (pid {})\n",
+            15000 + rank
+        ));
+    }
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: standalone_exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: standalone_content.len(),
+        compacted_bytes: standalone_content.len(),
+        raw_line_count: standalone_content.lines().count(),
+        compacted_line_count: standalone_content.lines().count(),
+        has_fatal_trace: true,
+        content_text: standalone_content,
+        artifact_ref: None,
+        created_at_ms: 1_700_000_720_004,
+    })?;
+    let standalone_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_c17_volatile_standalone")?,
+        LogAndMetricsInput {
+            exp_id: standalone_exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(standalone_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let standalone_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(standalone_bounded.as_str())?;
+    let standalone_data = standalone_parsed
+        .data
+        .ok_or("missing volatile standalone summary data")?;
+    let standalone_lines: Vec<&str> = standalone_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(
+        standalone_lines,
+        vec![
+            "[rank0]: RuntimeError: CUDA error at 0x7f000000 on GPU 0 (pid 15000)",
+            "[... 3 duplicate rank fatal lines collapsed ...]",
+        ]
+    );
     Ok(())
 }

@@ -32,6 +32,9 @@ const STDERR_DRAIN_GRACE_MS: u64 = 1_000;
 const STREAM_CHUNK_BYTES: usize = 8_192;
 const MAX_WORKER_ERROR_BYTES: usize = 120;
 const MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES: usize = 180;
+const MAX_PORTABILITY_FINDINGS_PER_KIND: usize = 3;
+const MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES: usize = 160;
+const MAX_PORTABILITY_ROLLUP_SAMPLE_LOCATIONS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManuSiftAdapterConfig {
@@ -741,6 +744,96 @@ fn format_consolidated_undeclared_imports(pkgs: &[String]) -> String {
     truncate_utf8_bytes(&fallback, MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES).to_owned()
 }
 
+struct PortabilityHazardEntry {
+    location: Option<String>,
+    summary: String,
+}
+
+struct PortabilityKindGroup {
+    kind: String,
+    entries: Vec<PortabilityHazardEntry>,
+    seen: HashSet<(Option<String>, String)>,
+}
+
+fn format_portability_rollup(kind: &str, overflow_locations: &[&str], remaining: usize) -> String {
+    let noun = if remaining == 1 {
+        "occurrence"
+    } else {
+        "occurrences"
+    };
+    let base = format!("+{remaining} more {kind} {noun}");
+    if base.len() >= MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES {
+        return truncate_utf8_bytes(&base, MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES);
+    }
+
+    let mut unique_locs: Vec<&str> = Vec::new();
+    let mut seen_locs: HashSet<&str> = HashSet::new();
+    for &loc in overflow_locations {
+        let trimmed = loc.trim();
+        if !trimmed.is_empty() && seen_locs.insert(trimmed) {
+            unique_locs.push(trimmed);
+        }
+    }
+    if unique_locs.is_empty() {
+        return base;
+    }
+
+    let open = " (e.g. ";
+    let mut body = String::new();
+    let mut included = 0usize;
+    for (idx, &loc) in unique_locs
+        .iter()
+        .take(MAX_PORTABILITY_ROLLUP_SAMPLE_LOCATIONS)
+        .enumerate()
+    {
+        let next_included = idx + 1;
+        let has_more_after = next_included < unique_locs.len() || remaining > next_included;
+        let close = if has_more_after { ", ...)" } else { ")" };
+        let sep = if idx == 0 { "" } else { ", " };
+        let candidate_len = base
+            .len()
+            .saturating_add(open.len())
+            .saturating_add(body.len())
+            .saturating_add(sep.len())
+            .saturating_add(loc.len())
+            .saturating_add(close.len());
+        if candidate_len <= MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES {
+            body.push_str(sep);
+            body.push_str(loc);
+            included = next_included;
+        } else {
+            break;
+        }
+    }
+
+    if included > 0 {
+        let has_more = included < unique_locs.len() || remaining > included;
+        let close = if has_more { ", ...)" } else { ")" };
+        return format!("{base}{open}{body}{close}");
+    }
+
+    let close = if unique_locs.len() > 1 || remaining > 1 {
+        ", ...)"
+    } else {
+        "...)"
+    };
+    let available = MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES.saturating_sub(
+        base.len()
+            .saturating_add(open.len())
+            .saturating_add(close.len()),
+    );
+    if let Some(&first_loc) = unique_locs.first()
+        && available >= 8
+    {
+        let clipped = truncate_utf8_bytes(first_loc, available);
+        if !clipped.is_empty() {
+            return format!("{base}{open}{clipped}{close}");
+        }
+    }
+
+    base
+}
+
 fn deduplicate_findings(findings: Vec<AuditFinding>) -> Vec<AuditFinding> {
     let mut deduped: Vec<AuditFinding> = Vec::with_capacity(findings.len());
     let mut seen: HashMap<(String, Option<String>, String), usize> =
@@ -812,6 +905,8 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
     if !portability_hazards.is_empty() {
         record_covered_flag(&mut covered_flags, "portability_hazard");
     }
+    let mut portability_groups: Vec<PortabilityKindGroup> = Vec::new();
+    let mut portability_kind_index: HashMap<String, usize> = HashMap::new();
     for hazard in portability_hazards {
         let kind = non_empty_trimmed(hazard.kind).unwrap_or_else(|| "unknown".to_owned());
         record_covered_flag(&mut covered_flags, &kind);
@@ -824,12 +919,51 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         let summary = non_empty_trimmed(hazard.detail)
             .or_else(|| non_empty_trimmed(hazard.raw))
             .unwrap_or_else(|| kind.clone());
-        findings.push(AuditFinding {
-            rule_id,
-            severity: AuditSeverity::Warning,
-            location,
-            summary,
-        });
+        let group_idx = match portability_kind_index.get(&kind) {
+            Some(&idx) => idx,
+            None => {
+                let idx = portability_groups.len();
+                portability_kind_index.insert(kind.clone(), idx);
+                portability_groups.push(PortabilityKindGroup {
+                    kind,
+                    entries: Vec::new(),
+                    seen: HashSet::new(),
+                });
+                idx
+            }
+        };
+        let group = &mut portability_groups[group_idx];
+        if group.seen.insert((location.clone(), summary.clone())) {
+            group
+                .entries
+                .push(PortabilityHazardEntry { location, summary });
+        }
+    }
+    for group in portability_groups {
+        let rule_id = format!("portability.{}", group.kind);
+        let total_entries = group.entries.len();
+        let detailed_count = total_entries.min(MAX_PORTABILITY_FINDINGS_PER_KIND);
+        for entry in &group.entries[..detailed_count] {
+            findings.push(AuditFinding {
+                rule_id: rule_id.clone(),
+                severity: AuditSeverity::Warning,
+                location: entry.location.clone(),
+                summary: entry.summary.clone(),
+            });
+        }
+        if total_entries > MAX_PORTABILITY_FINDINGS_PER_KIND {
+            let remaining = total_entries - MAX_PORTABILITY_FINDINGS_PER_KIND;
+            let overflow_locations: Vec<&str> = group.entries[MAX_PORTABILITY_FINDINGS_PER_KIND..]
+                .iter()
+                .filter_map(|entry| entry.location.as_deref())
+                .collect();
+            findings.push(AuditFinding {
+                rule_id,
+                severity: AuditSeverity::Warning,
+                location: None,
+                summary: format_portability_rollup(&group.kind, &overflow_locations, remaining),
+            });
+        }
     }
 
     let unique_pkgs =
@@ -1270,6 +1404,22 @@ mod tests {
         assert_eq!(summary.findings_total, 1);
         assert_eq!(summary.findings.len(), 1);
         assert_eq!(summary.findings[0].severity, AuditSeverity::Critical);
+
+        let no_loc = format_portability_rollup("hardcoded_path", &[], 5);
+        assert_eq!(no_loc, "+5 more hardcoded_path occurrences");
+        assert!(no_loc.len() <= MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES);
+
+        let one_occ = format_portability_rollup("hardcoded_path", &["mod_01.py:2"], 1);
+        assert_eq!(
+            one_occ,
+            "+1 more hardcoded_path occurrence (e.g. mod_01.py:2)"
+        );
+
+        let utf8_loc = format!("路径/{}.py:12", "模块".repeat(45));
+        let utf8_rollup =
+            format_portability_rollup("hardcoded_path", &[utf8_loc.as_str(), "mod_02.py:1"], 12);
+        assert!(utf8_rollup.len() <= MAX_PORTABILITY_ROLLUP_SUMMARY_BYTES);
+        assert!(utf8_rollup.starts_with("+12 more hardcoded_path occurrences"));
         Ok(())
     }
 }

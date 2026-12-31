@@ -1043,3 +1043,145 @@ fn manusift_consolidates_multi_imports_preserves_single_import_and_deduplicates_
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+#[test]
+fn manusift_rolls_up_portability_hazards_per_kind_preventing_eviction_and_keeping_small_counts_unrolled()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempDirGuard::new("portability_rollup")?;
+        let audit_tmp = temp.path.join("audit_tmp");
+        std::fs::create_dir_all(&audit_tmp)?;
+        let request = AuditRequest {
+            workspace_root: temp.path.clone(),
+            target_paths: vec![temp.path.clone()],
+            mode: AuditMode::DeterministicStatic,
+            timeout_ms: 5_000,
+        };
+
+        let mut hazards_24 = Vec::new();
+        for idx in 0..12u32 {
+            hazards_24.push(format!(
+                r#"{{"kind":"hardcoded_path","file":"mod_{idx:02}.py","line":1,"detail":"hardcoded /mnt/cluster/user/dataset_shard_{idx:02}.tar"}}"#
+            ));
+            hazards_24.push(format!(
+                r#"{{"kind":"hardcoded_path","file":"mod_{idx:02}.py","line":2,"detail":"hardcoded /home/researcher/checkpoints/stage_{idx:02}.pt"}}"#
+            ));
+        }
+        let crowded_json = format!(
+            r#"{{
+                "ok": true,
+                "result": {{
+                    "portability_hazards": [{}],
+                    "undeclared_imports": ["einops", "timm"],
+                    "notebook_audit": [
+                        {{"file": "eval.ipynb", "has_hazards": true}}
+                    ],
+                    "risk_flags": ["no_lockfile", "hardcoded_paths", "undeclared_imports"]
+                }}
+            }}"#,
+            hazards_24.join(",")
+        );
+        let crowded_fixture = temp.path.join("crowded_portability.json");
+        std::fs::write(&crowded_fixture, crowded_json)?;
+        let crowded_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_crowded_portability",
+            Some(&crowded_fixture),
+            None,
+            None,
+            0,
+        )?;
+        let crowded_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&crowded_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let crowded_summary = crowded_adapter.audit(&request).await?;
+        assert_eq!(crowded_summary.verdict, AuditVerdict::Warn);
+        assert!(crowded_summary.findings.len() <= 8);
+        assert_eq!(crowded_summary.findings.len(), 7);
+        assert_eq!(crowded_summary.findings_total, 7);
+
+        let serialized_audit_bytes = serde_json::to_string(&crowded_summary)?.len();
+        assert!(serialized_audit_bytes <= 1_500);
+
+        let port_findings: Vec<_> = crowded_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "portability.hardcoded_path")
+            .collect();
+        assert_eq!(port_findings.len(), 4);
+        assert_eq!(port_findings[0].location.as_deref(), Some("mod_00.py:1"));
+        assert_eq!(port_findings[1].location.as_deref(), Some("mod_00.py:2"));
+        assert_eq!(port_findings[2].location.as_deref(), Some("mod_01.py:1"));
+        assert!(port_findings[3].location.is_none());
+        assert!(port_findings[3].summary.len() <= 160);
+        assert!(
+            port_findings[3]
+                .summary
+                .starts_with("+21 more hardcoded_path occurrences (e.g. mod_01.py:2")
+        );
+
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "dependency.undeclared_import"
+                    && f.summary.contains("einops")
+                    && f.summary.contains("timm"))
+        );
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "notebook.state_hazard"
+                    && f.location.as_deref() == Some("eval.ipynb"))
+        );
+        assert!(
+            crowded_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "risk_flag.no_lockfile")
+        );
+
+        let exact_three_json = r#"{
+            "ok": true,
+            "result": {
+                "portability_hazards": [
+                    {"kind": "hardcoded_path", "file": "a.py", "line": 1, "detail": "path a"},
+                    {"kind": "hardcoded_path", "file": "b.py", "line": 2, "detail": "path b"},
+                    {"kind": "hardcoded_path", "file": "c.py", "line": 3, "detail": "path c"}
+                ],
+                "risk_flags": ["no_lockfile"]
+            }
+        }"#;
+        let three_fixture = temp.path.join("three_portability.json");
+        std::fs::write(&three_fixture, exact_three_json)?;
+        let three_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_three_portability",
+            Some(&three_fixture),
+            None,
+            None,
+            0,
+        )?;
+        let three_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&three_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let three_summary = three_adapter.audit(&request).await?;
+        let three_port: Vec<_> = three_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "portability.hardcoded_path")
+            .collect();
+        assert_eq!(three_port.len(), 3);
+        assert_eq!(three_port[0].location.as_deref(), Some("a.py:1"));
+        assert_eq!(three_port[1].location.as_deref(), Some("b.py:2"));
+        assert_eq!(three_port[2].location.as_deref(), Some("c.py:3"));
+        assert!(
+            three_port
+                .iter()
+                .all(|f| !f.summary.starts_with('+') && f.location.is_some())
+        );
+        assert_eq!(count_dir_entries(&audit_tmp)?, 0);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
