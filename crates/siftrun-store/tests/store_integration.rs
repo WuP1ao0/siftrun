@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
@@ -10,7 +11,7 @@ use siftrun_core::{
     ExperimentStore, ExtractedMetric, LogStream, MetricQuery, MetricSpecialValue, NewExperiment,
     NewLogChunk, SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord,
 };
-use siftrun_store::{SqliteExperimentStore, escape_fts5_query};
+use siftrun_store::{SqliteExperimentStore, escape_fts5_query, extract_search_terms};
 
 struct TempDbGuard {
     dir: PathBuf,
@@ -979,5 +980,368 @@ fn fts5_multiword_and_quoted_phrase_and_operator_literal_queries() -> Result<(),
         assert!(hits.is_empty());
     }
 
+    Ok(())
+}
+
+fn wal_file_path(db_path: &Path) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn wal_file_size(wal_path: &Path) -> u64 {
+    std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
+}
+
+#[test]
+fn hybrid_search_matches_camelcase_substrings_and_deduplicates_with_pagination()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_hybrid")?;
+    store.ensure_workspace(&ws)?;
+    let exp =
+        store.create_experiment(&sample_experiment("ws_hybrid", "exp_hybrid", None, 1000)?)?;
+    let other_exp =
+        store.create_experiment(&sample_experiment("ws_hybrid", "exp_isolated", None, 1001)?)?;
+
+    let chunks = [
+        (
+            1u64,
+            LogStream::Stderr,
+            "[rank0] ProcessGroupNCCL watchdog caught communicator timeout after 600s",
+        ),
+        (
+            2u64,
+            LogStream::Stderr,
+            "torch.cuda.OutOfMemoryError: CUDA tried to allocate 24.00 GiB",
+        ),
+        (
+            3u64,
+            LogStream::Stderr,
+            "RuntimeError: DataLoaderWorker (pid 8812) exited unexpectedly with signal 9",
+        ),
+        (
+            4u64,
+            LogStream::Stdout,
+            "[rank1] NCCL watchdog reported allreduce timeout on ring 0",
+        ),
+        (
+            5u64,
+            LogStream::Stdout,
+            "[step=99] metric train/loss spiked to NaN after grad clip",
+        ),
+        (
+            6u64,
+            LogStream::Stdout,
+            "[rank2] ProcessGroupNCCL initialized cleanly with 8 GPUs",
+        ),
+        (
+            7u64,
+            LogStream::Stderr,
+            "[rank3] ProcessGroupNCCL collective timeout waiting for rank 7",
+        ),
+    ];
+
+    for (seq, stream, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: seq <= 3,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: other_exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: 64,
+        compacted_bytes: 64,
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: "ProcessGroupNCCL timeout OutOfMemoryError DataLoaderWorker".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 2000,
+    })?;
+
+    assert_eq!(
+        extract_search_terms("NCCL timeout"),
+        vec!["NCCL".to_owned(), "timeout".to_owned()]
+    );
+
+    let nccl_hits = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, None, 10)?;
+    assert_eq!(
+        nccl_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![1, 4, 7]
+    );
+    assert!(nccl_hits.iter().all(|c| c.exp_id == exp.exp_id));
+
+    let nccl_stderr = store.search_logs_fts(
+        &exp.exp_id,
+        "NCCL timeout",
+        Some(LogStream::Stderr),
+        None,
+        10,
+    )?;
+    assert_eq!(
+        nccl_stderr.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![1, 7]
+    );
+
+    let nccl_stdout = store.search_logs_fts(
+        &exp.exp_id,
+        "NCCL timeout",
+        Some(LogStream::Stdout),
+        None,
+        10,
+    )?;
+    assert_eq!(
+        nccl_stdout.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![4]
+    );
+
+    let page1 = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, None, 2)?;
+    assert_eq!(page1.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![1, 4]);
+
+    let page2 = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, Some(4), 2)?;
+    assert_eq!(page2.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![7]);
+
+    let page3 = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, Some(7), 2)?;
+    assert!(page3.is_empty());
+
+    let oom_hits = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, None, 10)?;
+    assert_eq!(oom_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![2]);
+
+    let oom_lower = store.search_logs_fts(&exp.exp_id, "outofmemory", None, None, 10)?;
+    assert_eq!(oom_lower.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![2]);
+
+    let loader_hits = store.search_logs_fts(&exp.exp_id, "DataLoader", None, None, 10)?;
+    assert_eq!(
+        loader_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    let nan_hits = store.search_logs_fts(&exp.exp_id, "train/loss NaN", None, None, 10)?;
+    assert_eq!(nan_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![5]);
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 8,
+        raw_bytes: 64,
+        compacted_bytes: 64,
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: "ProcessGroupNCCL heartbeat timeout on stdout".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1008,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 8,
+        raw_bytes: 64,
+        compacted_bytes: 64,
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: "NCCL heartbeat timeout on stderr".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1008,
+    })?;
+
+    let dual_stream_hits = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, Some(7), 10)?;
+    assert_eq!(dual_stream_hits.len(), 2);
+    assert_eq!(dual_stream_hits[0].seq, 8);
+    assert_eq!(dual_stream_hits[1].seq, 8);
+    assert_ne!(dual_stream_hits[0].chunk_id, dual_stream_hits[1].chunk_id);
+    assert_eq!(dual_stream_hits[0].stream, LogStream::Stdout);
+    assert_eq!(dual_stream_hits[1].stream, LogStream::Stderr);
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn terminal_status_transition_and_orphan_recovery_truncate_wal() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("wal_truncate")?;
+    let wal_path = wal_file_path(&temp.db_path);
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+
+    let ws = sample_workspace("ws_wal")?;
+    store.ensure_workspace(&ws)?;
+
+    let exp_ok = store.create_experiment(&sample_experiment("ws_wal", "exp_ok", None, 1000)?)?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_ok.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "start".to_owned(),
+        exit_code: None,
+        os_pid: Some(1001),
+        now_ms: 1010,
+    })?;
+
+    let payload = "epoch=1 step=100 loss=0.314159 ".repeat(110);
+    for seq in 1..=120u64 {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_ok.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: payload.len() * 4,
+            compacted_bytes: payload.len(),
+            raw_line_count: 10,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: format!("seq={seq} {payload}"),
+            artifact_ref: None,
+            created_at_ms: 1010 + seq as i64,
+        })?;
+    }
+
+    let wal_before_terminal = wal_file_size(&wal_path);
+    assert!(
+        wal_before_terminal > 128 * 1024,
+        "expected WAL to grow before terminal transition, got {wal_before_terminal} bytes"
+    );
+
+    let finished = store.transition_status(&StatusTransition {
+        exp_id: exp_ok.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Succeeded,
+        reason: "completed".to_owned(),
+        exit_code: Some(0),
+        os_pid: None,
+        now_ms: 2000,
+    })?;
+    assert_eq!(finished.status, ExperimentStatus::Succeeded);
+
+    let wal_after_terminal = wal_file_size(&wal_path);
+    assert_eq!(
+        wal_after_terminal, 0,
+        "expected WAL truncation after terminal transition, before={wal_before_terminal} after={wal_after_terminal}"
+    );
+
+    let exp_orphan =
+        store.create_experiment(&sample_experiment("ws_wal", "exp_orphan", None, 2100)?)?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_orphan.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "start".to_owned(),
+        exit_code: None,
+        os_pid: Some(1002),
+        now_ms: 2110,
+    })?;
+    for seq in 1..=120u64 {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_orphan.exp_id.clone(),
+            stream: LogStream::Stderr,
+            seq,
+            raw_bytes: payload.len() * 4,
+            compacted_bytes: payload.len(),
+            raw_line_count: 10,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: format!("orphan_seq={seq} {payload}"),
+            artifact_ref: None,
+            created_at_ms: 2110 + seq as i64,
+        })?;
+    }
+
+    let wal_before_orphan = wal_file_size(&wal_path);
+    assert!(
+        wal_before_orphan > 128 * 1024,
+        "expected WAL to grow before orphan recovery, got {wal_before_orphan} bytes"
+    );
+
+    let recovered = store.mark_stale_running_as_orphaned(
+        &ws.workspace_id,
+        Some(&exp_orphan.exp_id),
+        "crash recovery",
+        3000,
+    )?;
+    assert_eq!(recovered, vec![exp_orphan.exp_id.clone()]);
+
+    let wal_after_orphan = wal_file_size(&wal_path);
+    assert_eq!(
+        wal_after_orphan, 0,
+        "expected WAL truncation after orphan recovery, before={wal_before_orphan} after={wal_after_orphan}"
+    );
+
+    let exp_busy =
+        store.create_experiment(&sample_experiment("ws_wal", "exp_busy", None, 3100)?)?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_busy.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "start".to_owned(),
+        exit_code: None,
+        os_pid: Some(1003),
+        now_ms: 3110,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_busy.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: 128,
+        compacted_bytes: 64,
+        raw_line_count: 2,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: "fatal failure".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 3120,
+    })?;
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader_path = temp.db_path.clone();
+    let reader_thread = std::thread::spawn(move || -> Result<(), String> {
+        let reader = Connection::open(&reader_path).map_err(|e| e.to_string())?;
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM experiments;")
+            .map_err(|e| e.to_string())?;
+        let _ = ready_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        reader
+            .execute_batch("ROLLBACK;")
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    ready_rx
+        .recv()
+        .map_err(|e| format!("failed to sync concurrent WAL reader: {e}"))?;
+
+    let failed = store.transition_status(&StatusTransition {
+        exp_id: exp_busy.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Failed,
+        reason: "exit non-zero".to_owned(),
+        exit_code: Some(1),
+        os_pid: None,
+        now_ms: 3200,
+    })?;
+    assert_eq!(failed.status, ExperimentStatus::Failed);
+
+    let reader_result = reader_thread
+        .join()
+        .map_err(|_| "concurrent WAL reader thread panicked")?;
+    reader_result.map_err(|msg| format!("concurrent WAL reader error: {msg}"))?;
+
+    let reloaded = store
+        .get_experiment(&exp_busy.exp_id)?
+        .ok_or("missing failed experiment")?;
+    assert_eq!(reloaded.status, ExperimentStatus::Failed);
     Ok(())
 }

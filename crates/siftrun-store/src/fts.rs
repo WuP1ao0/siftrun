@@ -1,11 +1,44 @@
-pub fn escape_fts5_query(raw: &str) -> Option<String> {
+pub fn extract_search_terms(raw: &str) -> Vec<String> {
     let sanitized: String = raw.chars().filter(|&ch| ch != '\0').collect();
-    let terms = extract_query_terms(&sanitized);
+    extract_query_terms(&sanitized)
+}
+
+pub fn escape_fts5_query(raw: &str) -> Option<String> {
+    let terms = extract_search_terms(raw);
+    format_fts5_query(&terms)
+}
+
+pub(crate) fn format_fts5_query(terms: &[String]) -> Option<String> {
     if terms.is_empty() {
         return None;
     }
     let quoted_terms: Vec<String> = terms.iter().map(|term| quote_fts5_term(term)).collect();
     Some(quoted_terms.join(" AND "))
+}
+
+pub(crate) fn matches_all_terms_ignore_ascii_case(haystack: &str, terms: &[String]) -> bool {
+    !terms.is_empty()
+        && terms
+            .iter()
+            .all(|term| contains_ignore_ascii_case(haystack, term))
+}
+
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let Some((&first, rest)) = needle.as_bytes().split_first() else {
+        return true;
+    };
+    let needle_len = rest.len() + 1;
+    let haystack_bytes = haystack.as_bytes();
+    if needle_len > haystack_bytes.len() {
+        return false;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    let first_upper = first.to_ascii_uppercase();
+    haystack_bytes.windows(needle_len).any(|window| {
+        window.split_first().is_some_and(|(&head, tail)| {
+            (head == first_lower || head == first_upper) && tail.eq_ignore_ascii_case(rest)
+        })
+    })
 }
 
 fn extract_query_terms(input: &str) -> Vec<String> {
@@ -78,7 +111,7 @@ fn quote_fts5_term(term: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_fts5_query;
+    use super::{escape_fts5_query, extract_search_terms, matches_all_terms_ignore_ascii_case};
 
     #[test]
     fn multiword_queries_join_quoted_terms_with_and() {
@@ -148,5 +181,52 @@ mod tests {
             escape_fts5_query("loss=NaN \0 trailing"),
             Some("\"loss=NaN\" AND \"trailing\"".to_owned())
         );
+    }
+
+    #[test]
+    fn extract_search_terms_and_case_insensitive_substring_match_camelcase() {
+        let nccl_terms = extract_search_terms("NCCL timeout");
+        assert_eq!(nccl_terms, vec!["NCCL".to_owned(), "timeout".to_owned()]);
+        assert!(matches_all_terms_ignore_ascii_case(
+            "[rank0] ProcessGroupNCCL watchdog detected communicator timeout",
+            &nccl_terms,
+        ));
+        assert!(matches_all_terms_ignore_ascii_case(
+            "[rank0] processgroupnccl watchdog TIMEOUT",
+            &nccl_terms,
+        ));
+        assert!(!matches_all_terms_ignore_ascii_case(
+            "[rank0] ProcessGroupNCCL initialized cleanly",
+            &nccl_terms,
+        ));
+
+        let oom_terms = extract_search_terms("OutOfMemory");
+        assert_eq!(oom_terms, vec!["OutOfMemory".to_owned()]);
+        assert!(matches_all_terms_ignore_ascii_case(
+            "torch.cuda.OutOfMemoryError: tried to allocate 16 GiB",
+            &oom_terms,
+        ));
+
+        let loader_terms = extract_search_terms("DataLoader");
+        assert_eq!(loader_terms, vec!["DataLoader".to_owned()]);
+        assert!(matches_all_terms_ignore_ascii_case(
+            "RuntimeError: DataLoaderWorker (pid 8812) exited unexpectedly",
+            &loader_terms,
+        ));
+
+        let phrase_terms = extract_search_terms("\"CUDA out of memory\"");
+        assert_eq!(phrase_terms, vec!["CUDA out of memory".to_owned()]);
+        assert!(matches_all_terms_ignore_ascii_case(
+            "RuntimeError: cuda out of memory at layer 3",
+            &phrase_terms,
+        ));
+        assert!(!matches_all_terms_ignore_ascii_case(
+            "CUDA memory ran out of budget",
+            &phrase_terms,
+        ));
+
+        assert!(extract_search_terms("").is_empty());
+        assert!(extract_search_terms("   *** --- ").is_empty());
+        assert!(!matches_all_terms_ignore_ascii_case("any log line", &[]));
     }
 }

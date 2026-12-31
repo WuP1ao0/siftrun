@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -18,7 +18,7 @@ use crate::error::{
     corrupted_row, i64_to_i32, i64_to_u32, i64_to_u64, i64_to_usize, json_err, lock_poisoned_err,
     sqlite_err, u32_to_i64, u64_to_i64, usize_to_i64,
 };
-use crate::fts::escape_fts5_query;
+use crate::fts::{extract_search_terms, format_fts5_query, matches_all_terms_ignore_ascii_case};
 use crate::migration::{initialize_connection, read_user_version};
 
 const EXPERIMENT_COLUMNS: &str = "\
@@ -361,6 +361,9 @@ impl ExperimentStore for SqliteExperimentStore {
 
         tx.commit()
             .map_err(|err| sqlite_err("commit transition_status transaction", err))?;
+        if transition.to_status.is_terminal() {
+            try_truncate_wal_checkpoint(&conn);
+        }
         Ok(record)
     }
 
@@ -476,9 +479,11 @@ impl ExperimentStore for SqliteExperimentStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let Some(escaped_query) = escape_fts5_query(query) else {
+        let terms = extract_search_terms(query);
+        let Some(escaped_query) = format_fts5_query(&terms) else {
             return Ok(Vec::new());
         };
+        let limit_usize = i64_to_usize("search_logs_fts.limit", u32_to_i64(limit))?;
         let after_seq_i64 = match after_seq {
             Some(seq) => Some(u64_to_i64("after_seq", seq)?),
             None => None,
@@ -486,39 +491,65 @@ impl ExperimentStore for SqliteExperimentStore {
         let stream_str = stream.map(LogStream::as_str);
 
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT \
-                     c.chunk_id, c.exp_id, c.stream, c.seq, c.raw_bytes, c.compacted_bytes, \
-                     c.raw_line_count, c.compacted_line_count, c.has_fatal_trace, \
-                     c.content_text, c.artifact_ref, c.created_at_ms \
-                 FROM log_chunks_fts \
-                 INNER JOIN log_chunks c ON c.chunk_id = log_chunks_fts.rowid \
-                 WHERE log_chunks_fts MATCH ?1 \
-                   AND c.exp_id = ?2 \
-                   AND (?3 IS NULL OR c.stream = ?3) \
-                   AND (?4 IS NULL OR c.seq > ?4) \
-                 ORDER BY c.seq ASC, c.chunk_id ASC \
-                 LIMIT ?5;",
-            )
-            .map_err(|err| sqlite_err("prepare search_logs_fts", err))?;
+        let mut chunks = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT \
+                         c.chunk_id, c.exp_id, c.stream, c.seq, c.raw_bytes, c.compacted_bytes, \
+                         c.raw_line_count, c.compacted_line_count, c.has_fatal_trace, \
+                         c.content_text, c.artifact_ref, c.created_at_ms \
+                     FROM log_chunks_fts \
+                     INNER JOIN log_chunks c ON c.chunk_id = log_chunks_fts.rowid \
+                     WHERE log_chunks_fts MATCH ?1 \
+                       AND c.exp_id = ?2 \
+                       AND (?3 IS NULL OR c.stream = ?3) \
+                       AND (?4 IS NULL OR c.seq > ?4) \
+                     ORDER BY c.seq ASC, c.chunk_id ASC \
+                     LIMIT ?5;",
+                )
+                .map_err(|err| sqlite_err("prepare search_logs_fts", err))?;
 
-        let mut rows = stmt
-            .query(params![
-                escaped_query.as_str(),
-                exp_id.as_str(),
-                stream_str,
-                after_seq_i64,
-                u32_to_i64(limit),
-            ])
-            .map_err(|err| sqlite_err("query search_logs_fts", err))?;
+            let mut rows = stmt
+                .query(params![
+                    escaped_query.as_str(),
+                    exp_id.as_str(),
+                    stream_str,
+                    after_seq_i64,
+                    u32_to_i64(limit),
+                ])
+                .map_err(|err| sqlite_err("query search_logs_fts", err))?;
 
-        let mut chunks = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|err| sqlite_err("iterate search_logs_fts", err))?
-        {
-            chunks.push(decode_log_chunk(row)?);
+            let mut matched = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| sqlite_err("iterate search_logs_fts", err))?
+            {
+                matched.push(decode_log_chunk(row)?);
+            }
+            matched
+        };
+
+        if chunks.len() >= limit_usize {
+            return Ok(chunks);
+        }
+
+        let fts_keys: Vec<(u64, i64)> = chunks.iter().map(|c| (c.seq, c.chunk_id)).collect();
+        let fts_chunk_ids: HashSet<i64> = chunks.iter().map(|c| c.chunk_id).collect();
+        let fallback_params = FallbackSearchParams {
+            exp_id,
+            stream: stream_str,
+            after_seq: after_seq_i64,
+            terms: &terms,
+            fts_keys: &fts_keys,
+            fts_chunk_ids: &fts_chunk_ids,
+            limit: limit_usize,
+        };
+        let fallback_hits = search_logs_substring_fallback(&conn, &fallback_params)?;
+
+        if !fallback_hits.is_empty() {
+            chunks.extend(fallback_hits);
+            chunks.sort_by_key(|c| (c.seq, c.chunk_id));
+            chunks.truncate(limit_usize);
         }
         Ok(chunks)
     }
@@ -854,6 +885,9 @@ impl ExperimentStore for SqliteExperimentStore {
 
         tx.commit()
             .map_err(|err| sqlite_err("commit mark_stale_running_as_orphaned transaction", err))?;
+        if !recovered.is_empty() {
+            try_truncate_wal_checkpoint(&conn);
+        }
         Ok(recovered)
     }
 
@@ -898,6 +932,94 @@ impl ExperimentStore for SqliteExperimentStore {
         }
         Ok(counts)
     }
+}
+
+struct FallbackSearchParams<'a> {
+    exp_id: &'a ExperimentId,
+    stream: Option<&'a str>,
+    after_seq: Option<i64>,
+    terms: &'a [String],
+    fts_keys: &'a [(u64, i64)],
+    fts_chunk_ids: &'a HashSet<i64>,
+    limit: usize,
+}
+
+fn search_logs_substring_fallback(
+    conn: &Connection,
+    params_in: &FallbackSearchParams<'_>,
+) -> Result<Vec<LogChunkRecord>, CoreError> {
+    let sql = format!(
+        "SELECT {LOG_CHUNK_COLUMNS} \
+         FROM log_chunks \
+         WHERE exp_id = ?1 \
+           AND (?2 IS NULL OR stream = ?2) \
+           AND (?3 IS NULL OR seq > ?3) \
+         ORDER BY seq ASC, chunk_id ASC;"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare search_logs_substring_fallback", err))?;
+
+    let mut rows = stmt
+        .query(params![
+            params_in.exp_id.as_str(),
+            params_in.stream,
+            params_in.after_seq,
+        ])
+        .map_err(|err| sqlite_err("query search_logs_substring_fallback", err))?;
+
+    let mut fallback_hits = Vec::new();
+    let mut fts_passed = 0usize;
+
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err("iterate search_logs_substring_fallback", err))?
+    {
+        let chunk_id: i64 = row
+            .get(0)
+            .map_err(|err| sqlite_err("decode fallback log_chunks.chunk_id", err))?;
+        if params_in.fts_chunk_ids.contains(&chunk_id) {
+            continue;
+        }
+        let seq_raw: i64 = row
+            .get(3)
+            .map_err(|err| sqlite_err("decode fallback log_chunks.seq", err))?;
+        let seq = i64_to_u64("log_chunks.seq", seq_raw)?;
+
+        while let Some(&fts_key) = params_in.fts_keys.get(fts_passed) {
+            if fts_key < (seq, chunk_id) {
+                fts_passed += 1;
+            } else {
+                break;
+            }
+        }
+        if fts_passed + fallback_hits.len() >= params_in.limit {
+            break;
+        }
+
+        let content_text = row
+            .get_ref(9)
+            .map_err(|err| sqlite_err("read fallback log_chunks.content_text", err))?
+            .as_str()
+            .map_err(|err| corrupted_row("log_chunks.content_text", err.to_string()))?;
+
+        if matches_all_terms_ignore_ascii_case(content_text, params_in.terms) {
+            fallback_hits.push(decode_log_chunk(row)?);
+            if fts_passed + fallback_hits.len() >= params_in.limit {
+                break;
+            }
+        }
+    }
+
+    Ok(fallback_hits)
+}
+
+fn try_truncate_wal_checkpoint(conn: &Connection) {
+    let _ = conn.query_row(
+        "PRAGMA main.wal_checkpoint(TRUNCATE);",
+        [],
+        |row| -> rusqlite::Result<(i64, i64, i64)> { Ok((row.get(0)?, row.get(1)?, row.get(2)?)) },
+    );
 }
 
 struct NormalizedMetric<'a> {
@@ -1383,7 +1505,10 @@ mod tests {
             assert_eq!(temp_store, 2);
             let wal_autocheckpoint: i64 =
                 conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
-            assert_eq!(wal_autocheckpoint, 1000);
+            assert_eq!(wal_autocheckpoint, 256);
+            let journal_size_limit: i64 =
+                conn.query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))?;
+            assert_eq!(journal_size_limit, 1_048_576);
             let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
             assert_eq!(cache_size, -16000);
             let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -1395,13 +1520,91 @@ mod tests {
             let conn = mem_store.lock_conn()?;
             let wal_autocheckpoint: i64 =
                 conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
-            assert_eq!(wal_autocheckpoint, 1000);
+            assert_eq!(wal_autocheckpoint, 256);
+            let journal_size_limit: i64 =
+                conn.query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))?;
+            assert_eq!(journal_size_limit, 1_048_576);
             let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
             assert_eq!(cache_size, -16000);
             let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
             assert_eq!(foreign_keys, 1);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_transition_succeeds_when_wal_checkpoint_encounters_active_reader()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::BTreeMap;
+
+        use rusqlite::Connection;
+        use siftrun_core::{
+            CONFIG_SCHEMA_VERSION, ExecTargetSpec, ExperimentId, ExperimentStatus, ExperimentStore,
+            NewExperiment, StatusTransition, WorkspaceId, WorkspaceRecord,
+        };
+
+        let temp = TempFileGuard::new("busy_checkpoint")?;
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        {
+            let conn = store.lock_conn()?;
+            conn.execute_batch("PRAGMA busy_timeout = 20;")?;
+        }
+
+        let ws = WorkspaceRecord {
+            workspace_id: WorkspaceId::new("ws_busy_ckpt")?,
+            root_path: "/workspace/busy".to_owned(),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        store.ensure_workspace(&ws)?;
+
+        let exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_busy_ckpt")?,
+            workspace_id: ws.workspace_id,
+            name: "busy-ckpt".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 60,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1000,
+        })?;
+        store.transition_status(&StatusTransition {
+            exp_id: exp.exp_id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "start".to_owned(),
+            exit_code: None,
+            os_pid: Some(42),
+            now_ms: 1100,
+        })?;
+
+        let reader = Connection::open(&temp.db_path)?;
+        reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM experiments;")?;
+
+        let timed_out = store.transition_status(&StatusTransition {
+            exp_id: exp.exp_id.clone(),
+            expected_from: ExperimentStatus::Running,
+            to_status: ExperimentStatus::TimedOut,
+            reason: "deadline exceeded".to_owned(),
+            exit_code: None,
+            os_pid: None,
+            now_ms: 1200,
+        })?;
+        assert_eq!(timed_out.status, ExperimentStatus::TimedOut);
+
+        reader.execute_batch("ROLLBACK;")?;
+        drop(reader);
+
+        let reloaded = store
+            .get_experiment(&exp.exp_id)?
+            .ok_or("expected timed_out experiment")?;
+        assert_eq!(reloaded.status, ExperimentStatus::TimedOut);
         Ok(())
     }
 }
