@@ -35,7 +35,7 @@ enum DistilledPriority {
     UserFrameFile = 1,
     UserFrameSource = 2,
     InnermostFrameFile = 3,
-    RankCollapseMarker = 4,
+    CollapseMarker = 4,
     InnermostFrameSource = 5,
     HeaderOrOmission = 6,
     Other = 7,
@@ -84,6 +84,7 @@ struct DedupRecord {
     kind: DedupRecordKind,
     lines: Vec<LogLineView>,
     dup_count: usize,
+    any_rank: bool,
     fingerprint: Option<CompactBlockFingerprint>,
 }
 
@@ -304,6 +305,25 @@ fn compute_stdout_fatal_scope(lines: &[ParsedChunkLine<'_>]) -> Vec<bool> {
     scope
 }
 
+fn next_line_in_stream<'a>(
+    chunks: &'a [LogChunkRecord],
+    chunk_idx: usize,
+    raw_lines: &[&'a str],
+    raw_idx: usize,
+) -> Option<&'a str> {
+    if let Some(&next) = raw_lines.get(raw_idx + 1) {
+        return Some(next);
+    }
+    let stream = chunks[chunk_idx].stream;
+    for later in &chunks[chunk_idx + 1..] {
+        if later.stream != stream || later.content_text.is_empty() {
+            continue;
+        }
+        return later.content_text.lines().next();
+    }
+    None
+}
+
 fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
     let mut tiered = TieredSummaryLines {
         fatal_stderr: Vec::new(),
@@ -314,41 +334,49 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
         warning_stderr: Vec::new(),
     };
 
-    for chunk in chunks {
+    let mut in_traceback_stdout = false;
+    let mut in_traceback_stderr = false;
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
         if chunk.content_text.is_empty() {
             continue;
         }
         let raw_lines: Vec<&str> = chunk.content_text.lines().collect();
         let mut parsed_lines: Vec<ParsedChunkLine<'_>> = Vec::new();
-        let mut in_traceback = false;
+        let in_traceback = match chunk.stream {
+            LogStream::Stdout => &mut in_traceback_stdout,
+            LogStream::Stderr => &mut in_traceback_stderr,
+        };
         let mut prev_was_benign_stderr_warning = false;
         for (raw_idx, &raw_line) in raw_lines.iter().enumerate() {
             let (body, _) = strip_rank_prefix(raw_line);
             if body.trim().is_empty() {
-                in_traceback = false;
+                *in_traceback = false;
                 prev_was_benign_stderr_warning = false;
                 continue;
             }
             let starts_tb = is_traceback_header(raw_line);
             let direct_fatal = is_fatal_diagnostic_line(raw_line);
             let is_fatal = if starts_tb {
-                in_traceback = true;
+                *in_traceback = true;
                 true
-            } else if in_traceback {
+            } else if *in_traceback {
                 if is_stack_frame_or_continuation(raw_line)
                     || (is_repeated_marker_line(raw_line)
-                        && raw_lines.get(raw_idx + 1).is_some_and(|next| {
-                            !is_traceback_start_header(next)
-                                && (is_stack_frame_or_continuation(next)
-                                    || is_fatal_diagnostic_line(next))
-                        }))
+                        && next_line_in_stream(chunks, chunk_idx, &raw_lines, raw_idx).is_some_and(
+                            |next| {
+                                !is_traceback_start_header(next)
+                                    && (is_stack_frame_or_continuation(next)
+                                        || is_fatal_diagnostic_line(next))
+                            },
+                        ))
                 {
                     true
                 } else if direct_fatal {
-                    in_traceback = false;
+                    *in_traceback = false;
                     true
                 } else {
-                    in_traceback = false;
+                    *in_traceback = false;
                     false
                 }
             } else {
@@ -568,15 +596,15 @@ fn append_tier_bucket(
     let costs: Vec<usize> = bucket.iter().map(serialized_line_bytes).collect();
     let existing_offset = usize::from(!selected.is_empty());
     let full_bucket_bytes = total_serialized_bucket_bytes(&costs, existing_offset);
-    let has_rank_dups = is_fatal_bucket && has_duplicate_rank_tracebacks(&bucket);
+    let has_dups = is_fatal_bucket && has_duplicate_tracebacks(&bucket);
 
-    if bucket.len() <= rem_lines && full_bucket_bytes <= rem_bytes && !has_rank_dups {
+    if bucket.len() <= rem_lines && full_bucket_bytes <= rem_bytes && !has_dups {
         selected.extend(bucket);
         *used_bytes = used_bytes.saturating_add(full_bucket_bytes);
         return;
     }
 
-    if is_fatal_bucket && (bucket_has_python_frames(&bucket) || has_rank_dups) {
+    if is_fatal_bucket && (bucket_has_python_frames(&bucket) || has_dups) {
         let distilled = distill_fatal_bucket(&bucket);
         let distilled_costs: Vec<usize> = distilled
             .iter()
@@ -738,25 +766,47 @@ fn is_traceback_start_header(line: &str) -> bool {
     body.trim().starts_with("Traceback (")
 }
 
-fn has_duplicate_rank_tracebacks(bucket: &[LogLineView]) -> bool {
-    let mut rank_tb_headers = 0usize;
+fn has_duplicate_tracebacks(bucket: &[LogLineView]) -> bool {
+    let mut tb_headers = 0usize;
     let mut seen_rank_fatals: HashSet<&str> = HashSet::new();
     for line in bucket {
         let (body, had_rank) = strip_rank_prefix(&line.text);
-        if !had_rank {
-            continue;
-        }
         let trimmed = body.trim();
         if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with("Traceback (") {
-            rank_tb_headers = rank_tb_headers.saturating_add(1);
-            if rank_tb_headers >= 2 {
+            tb_headers = tb_headers.saturating_add(1);
+        } else if had_rank
+            && is_fatal_diagnostic_line(&line.text)
+            && !seen_rank_fatals.insert(trimmed)
+        {
+            return true;
+        }
+    }
+    if tb_headers < 2 {
+        return false;
+    }
+    let segments = segment_fatal_bucket(bucket);
+    let mut exact_sigs: HashSet<Vec<String>> = HashSet::new();
+    let mut seen_fps: Vec<CompactBlockFingerprint> = Vec::new();
+    for segment in segments {
+        if let BucketSegment::Traceback { lines, .. } = segment {
+            let sig: Vec<String> = lines
+                .iter()
+                .map(|l| strip_rank_prefix(&l.text).0.trim().to_owned())
+                .collect();
+            if !exact_sigs.insert(sig) {
                 return true;
             }
-        } else if is_fatal_diagnostic_line(&line.text) && !seen_rank_fatals.insert(trimmed) {
-            return true;
+            let cand_fp = build_compact_fingerprint(&lines);
+            if seen_fps
+                .iter()
+                .any(|rep| compact_fingerprints_compatible(rep, &cand_fp).is_some())
+            {
+                return true;
+            }
+            seen_fps.push(cand_fp);
         }
     }
     false
@@ -1103,28 +1153,28 @@ fn find_compatible_traceback_record(
     fallback
 }
 
-fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamItem> {
+fn deduplicate_traceback_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamItem> {
     let mut records: Vec<DedupRecord> = Vec::with_capacity(segments.len());
     let mut exact_tb_map: HashMap<Vec<String>, usize> = HashMap::new();
     let mut standalone_fatal_map: HashMap<String, usize> = HashMap::new();
 
     for segment in segments {
         match segment {
-            BucketSegment::Traceback {
-                lines,
-                had_rank: true,
-            } => {
+            BucketSegment::Traceback { lines, had_rank } => {
                 let sig: Vec<String> = lines
                     .iter()
                     .map(|l| strip_rank_prefix(&l.text).0.trim().to_owned())
                     .collect();
                 if let Some(&idx) = exact_tb_map.get(&sig) {
                     records[idx].dup_count = records[idx].dup_count.saturating_add(1);
+                    records[idx].any_rank |= had_rank;
                     continue;
                 }
                 let cand_fp = build_compact_fingerprint(&lines);
                 if let Some((idx, upgrade)) = find_compatible_traceback_record(&records, &cand_fp) {
                     records[idx].dup_count = records[idx].dup_count.saturating_add(1);
+                    records[idx].any_rank |= had_rank;
+                    exact_tb_map.entry(sig).or_insert(idx);
                     if upgrade {
                         records[idx].lines = lines;
                         records[idx].fingerprint = Some(cand_fp);
@@ -1137,18 +1187,8 @@ fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamIte
                     kind: DedupRecordKind::Traceback,
                     lines,
                     dup_count: 0,
+                    any_rank: had_rank,
                     fingerprint: Some(cand_fp),
-                });
-            }
-            BucketSegment::Traceback {
-                lines,
-                had_rank: false,
-            } => {
-                records.push(DedupRecord {
-                    kind: DedupRecordKind::PassThrough,
-                    lines,
-                    dup_count: 0,
-                    fingerprint: None,
                 });
             }
             BucketSegment::Standalone(view) => {
@@ -1164,6 +1204,7 @@ fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamIte
                             kind: DedupRecordKind::StandaloneFatal,
                             lines: vec![view],
                             dup_count: 0,
+                            any_rank: true,
                             fingerprint: None,
                         });
                     }
@@ -1172,6 +1213,7 @@ fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamIte
                         kind: DedupRecordKind::PassThrough,
                         lines: vec![view],
                         dup_count: 0,
+                        any_rank: false,
                         fingerprint: None,
                     });
                 }
@@ -1191,10 +1233,17 @@ fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamIte
             let plural = if rec.dup_count == 1 { "" } else { "s" };
             let text = match rec.kind {
                 DedupRecordKind::Traceback => {
-                    format!(
-                        "[... {} duplicate rank traceback{plural} collapsed ...]",
-                        rec.dup_count
-                    )
+                    if rec.any_rank {
+                        format!(
+                            "[... {} duplicate rank traceback{plural} collapsed ...]",
+                            rec.dup_count
+                        )
+                    } else {
+                        format!(
+                            "[... {} duplicate traceback{plural} collapsed ...]",
+                            rec.dup_count
+                        )
+                    }
                 }
                 DedupRecordKind::StandaloneFatal => {
                     format!(
@@ -1216,7 +1265,7 @@ fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamIte
 
 fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
     let segments = segment_fatal_bucket(bucket);
-    let deduped = deduplicate_rank_segments(segments);
+    let deduped = deduplicate_traceback_segments(segments);
 
     let mut i = 0usize;
     let mut pending_frames: Vec<FrameGroup> = Vec::new();
@@ -1228,7 +1277,7 @@ fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
                 flush_pending_frames(&mut pending_frames, &mut out);
                 out.push(DistilledLine {
                     view: view.clone(),
-                    priority: DistilledPriority::RankCollapseMarker as u8,
+                    priority: DistilledPriority::CollapseMarker as u8,
                 });
                 i += 1;
             }
@@ -1421,6 +1470,8 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
     let fatal_substrings = [
         "[siftrun] execution_error:",
         "[siftrun] execution_timeout:",
+        "[siftrun] process exited silently",
+        "[siftrun] terminated_by_signal",
         "ninja: build stopped",
         "cuda out of memory",
         "outofmemoryerror",

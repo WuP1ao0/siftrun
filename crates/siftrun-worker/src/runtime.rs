@@ -141,6 +141,7 @@ struct StreamingLogSink {
     stderr_coalescer: Mutex<StreamCoalescer>,
     metric_dedup: Mutex<CrossChunkMetricDedup>,
     seq: AtomicU64,
+    had_output: AtomicBool,
 }
 
 impl StreamingLogSink {
@@ -171,7 +172,12 @@ impl StreamingLogSink {
             )),
             metric_dedup: Mutex::new(CrossChunkMetricDedup::new()),
             seq: AtomicU64::new(1),
+            had_output: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn had_output(&self) -> bool {
+        self.had_output.load(Ordering::Acquire)
     }
 
     fn append_raw_artifact(&self, bytes: &[u8]) {
@@ -298,6 +304,7 @@ impl LogStreamSink for StreamingLogSink {
         if bytes.is_empty() {
             return;
         }
+        self.had_output.store(true, Ordering::Release);
         self.append_raw_artifact(bytes);
         let now_ms = self.clock.now_epoch_ms();
         let mut guard = lock_unpoisoned(self.coalescer_for(stream));
@@ -1468,6 +1475,29 @@ impl WorkerRuntime {
                     );
                     streaming_sink.emit_diagnostic_stderr(&diag);
                 }
+                Ok(exec_outcome)
+                    if exec_outcome.termination == ExecTermination::Completed
+                        && exec_outcome.exit_code != Some(0)
+                        && !cancel_token.is_cancelled()
+                        && !streaming_sink.had_output() =>
+                {
+                    let diag = match (
+                        exec_outcome.exit_code,
+                        describe_silent_exit_hint(exec_outcome.exit_code),
+                    ) {
+                        (Some(code), Some(hint)) => format!(
+                            "[siftrun] process exited silently with exit_code={code} ({hint}; no stdout/stderr output)\n"
+                        ),
+                        (code, _) => {
+                            let code_label =
+                                code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                            format!(
+                                "[siftrun] process exited silently with exit_code={code_label} (no stdout/stderr output)\n"
+                            )
+                        }
+                    };
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
                 _ => {}
             }
             streaming_sink.finish();
@@ -1582,6 +1612,20 @@ impl WorkerRuntime {
         } else {
             fallback_ms
         }
+    }
+}
+
+pub(crate) fn describe_silent_exit_hint(code: Option<i32>) -> Option<&'static str> {
+    match code {
+        Some(137) => Some("SIGKILL / likely OOM killer"),
+        Some(139) => Some("SIGSEGV / segmentation fault"),
+        Some(134) => Some("SIGABRT"),
+        Some(136) => Some("SIGFPE"),
+        Some(143) => Some("SIGTERM"),
+        Some(-1073741819) => Some("STATUS_ACCESS_VIOLATION"),
+        Some(-1073741571) => Some("STATUS_STACK_OVERFLOW"),
+        Some(-1073740791) => Some("STATUS_STACK_BUFFER_OVERRUN"),
+        _ => None,
     }
 }
 

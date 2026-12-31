@@ -20,7 +20,7 @@ use crate::auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAudit
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
-use crate::runtime::{WorkerRuntime, executors_from_iter};
+use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
 use crate::summary::strip_rank_prefix;
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
@@ -5750,10 +5750,6 @@ fn summary_collapses_standalone_duplicate_rank_fatal_lines_and_keeps_single_rank
         "Traceback (most recent call last):\n",
         "  File \"/workspace/train.py\", line 14, in main\n",
         "    step()\n",
-        "ValueError: bad batch\n",
-        "Traceback (most recent call last):\n",
-        "  File \"/workspace/train.py\", line 14, in main\n",
-        "    step()\n",
         "ValueError: bad batch\n"
     );
     store.append_log_chunk(&NewLogChunk {
@@ -5762,8 +5758,8 @@ fn summary_collapses_standalone_duplicate_rank_fatal_lines_and_keeps_single_rank
         seq: 1,
         raw_bytes: single_tb.len(),
         compacted_bytes: single_tb.len(),
-        raw_line_count: 8,
-        compacted_line_count: 8,
+        raw_line_count: 4,
+        compacted_line_count: 4,
         has_fatal_trace: true,
         content_text: single_tb.to_owned(),
         artifact_ref: Some(artifact_ref),
@@ -5796,4 +5792,506 @@ fn summary_collapses_standalone_duplicate_rank_fatal_lines_and_keeps_single_rank
     let expected: Vec<&str> = single_tb.lines().collect();
     assert_eq!(single_lines, expected);
     Ok(())
+}
+
+#[test]
+fn summary_deduplicates_six_identical_nonrank_dataloader_tracebacks_within_4kb()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_nonrank_dataloader_dedup")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8501)));
+    let clock = Arc::new(FakeClock::new(1_700_000_280_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_nonrank_dataloader_6x")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "nonrank_dataloader_6x")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_nonrank_dataloader_6x.raw.log")?;
+
+    let mut content = String::new();
+    for _ in 0..6u32 {
+        content.push_str("Traceback (most recent call last):\n");
+        content.push_str(
+            "  File \"/workspace/paper/datasets/coco_loader.py\", line 64, in __getitem__\n",
+        );
+        content.push_str("    with open(self.ann_path, 'r') as f:\n");
+        for k in 0..3u32 {
+            content.push_str(&format!(
+                "  File \"/opt/conda/lib/python3.11/site-packages/torch/utils/data/worker_{k}.py\", line {}, in _worker_loop\n",
+                40 + k
+            ));
+            content.push_str("    data = fetcher.fetch(index)\n");
+        }
+        content.push_str(
+            "FileNotFoundError: [Errno 2] No such file or directory: '/data/coco/train2017.json'\n",
+        );
+    }
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content,
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_280_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_nonrank_dl_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    assert!(!parsed.truncated);
+    let data = parsed
+        .data
+        .ok_or("missing nonrank dataloader summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let joined = lines.join("\n");
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("coco_loader.py"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("FileNotFoundError"))
+            .count(),
+        1
+    );
+    assert!(joined.contains("[... 5 duplicate tracebacks collapsed ...]"));
+    assert!(!joined.contains("duplicate rank traceback"));
+    assert!(joined.contains("[... 2 library frames omitted ...]"));
+    Ok(())
+}
+
+#[test]
+fn summary_preserves_two_distinct_nonrank_tracebacks_without_false_merging()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_distinct_nonrank_tbs")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8502)));
+    let clock = Arc::new(FakeClock::new(1_700_000_285_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_distinct_nonrank_tbs")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "distinct_nonrank_tbs")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_distinct_nonrank_tbs.raw.log")?;
+
+    let content = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"/workspace/paper/datasets/coco_loader.py\", line 64, in __getitem__\n",
+        "    with open(self.ann_path, 'r') as f:\n",
+        "FileNotFoundError: missing train2017.json\n",
+        "Traceback (most recent call last):\n",
+        "  File \"/workspace/paper/train.py\", line 112, in step\n",
+        "    loss = criterion(logits, targets)\n",
+        "ValueError: expected target shape (32,) got (32, 4)\n"
+    );
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_285_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_distinct_nonrank_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed.data.ok_or("missing distinct nonrank summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let expected: Vec<&str> = content.lines().collect();
+    assert_eq!(lines, expected);
+    assert!(!lines.join("\n").contains("collapsed"));
+    Ok(())
+}
+
+#[test]
+fn summary_preserves_chronological_order_across_cross_chunk_split_stderr_traceback()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_cross_chunk_tb")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8503)));
+    let clock = Arc::new(FakeClock::new(1_700_000_290_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_cross_chunk_split_tb")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "cross_chunk_split_tb")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_cross_chunk_split_tb.raw.log")?;
+
+    let chunk1 = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"/workspace/paper/train.py\", line 77, in run_epoch\n",
+        "    logits = model(x)\n"
+    );
+    let interleaved_stdout = "step=10 loss=0.95\n";
+    let chunk2 = concat!(
+        "  File \"/workspace/paper/models/encoder.py\", line 42, in forward\n",
+        "    return self.head(hidden)\n",
+        "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_0.py\", line 120, in forward\n",
+        "    return self.proj(x)\n",
+        "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_1.py\", line 121, in forward\n",
+        "    return self.proj(x)\n",
+        "ValueError: bad shape\n"
+    );
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: chunk1.len(),
+        compacted_bytes: chunk1.len(),
+        raw_line_count: chunk1.lines().count(),
+        compacted_line_count: chunk1.lines().count(),
+        has_fatal_trace: true,
+        content_text: chunk1.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_290_001,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 2,
+        raw_bytes: interleaved_stdout.len(),
+        compacted_bytes: interleaved_stdout.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: interleaved_stdout.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_290_002,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 3,
+        raw_bytes: chunk2.len(),
+        compacted_bytes: chunk2.len(),
+        raw_line_count: chunk2.lines().count(),
+        compacted_line_count: chunk2.lines().count(),
+        has_fatal_trace: false,
+        content_text: chunk2.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_290_003,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_cross_chunk_tb_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed
+        .data
+        .ok_or("missing cross-chunk split tb summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+
+    let pos_train = lines
+        .iter()
+        .position(|l| l.contains("train.py\", line 77"))
+        .ok_or("missing train.py frame")?;
+    let pos_encoder = lines
+        .iter()
+        .position(|l| l.contains("encoder.py\", line 42"))
+        .ok_or("missing encoder.py inner frame")?;
+    let pos_innermost = lines
+        .iter()
+        .position(|l| l.contains("m_1.py\", line 121"))
+        .ok_or("missing innermost frame")?;
+    let pos_val_err = lines
+        .iter()
+        .position(|l| l.contains("ValueError: bad shape"))
+        .ok_or("missing ValueError line")?;
+
+    assert!(pos_train < pos_encoder);
+    assert!(pos_encoder < pos_innermost);
+    assert!(pos_innermost < pos_val_err);
+    Ok(())
+}
+
+#[test]
+fn submit_with_silent_nonzero_exit_emits_diagnostic_and_hint_into_inline_summary()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        describe_silent_exit_hint(Some(137)),
+        Some("SIGKILL / likely OOM killer")
+    );
+    assert_eq!(
+        describe_silent_exit_hint(Some(139)),
+        Some("SIGSEGV / segmentation fault")
+    );
+    assert_eq!(describe_silent_exit_hint(Some(134)), Some("SIGABRT"));
+    assert_eq!(describe_silent_exit_hint(Some(136)), Some("SIGFPE"));
+    assert_eq!(describe_silent_exit_hint(Some(143)), Some("SIGTERM"));
+    assert_eq!(
+        describe_silent_exit_hint(Some(-1073741819)),
+        Some("STATUS_ACCESS_VIOLATION")
+    );
+    assert_eq!(
+        describe_silent_exit_hint(Some(-1073741571)),
+        Some("STATUS_STACK_OVERFLOW")
+    );
+    assert_eq!(
+        describe_silent_exit_hint(Some(-1073740791)),
+        Some("STATUS_STACK_BUFFER_OVERRUN")
+    );
+    assert_eq!(describe_silent_exit_hint(Some(0)), None);
+    assert_eq!(describe_silent_exit_hint(Some(2)), None);
+    assert_eq!(describe_silent_exit_hint(None), None);
+
+    run_async(async {
+        let temp = TempWorkspace::new("silent_nonzero_exit_137")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(137), Some(8504)));
+        let clock = Arc::new(FakeClock::new(1_700_000_295_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut input = sample_submit_input("silent_oom_137", None);
+        input.wait_secs = Some(5);
+
+        let submit_json = runtime
+            .submit_experiment_json(RequestId::new("req_silent_137")?, input)
+            .await;
+        assert!(submit_json.len() <= MAX_ENVELOPE_BYTES);
+        let submit_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_json.as_str())?;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing silent 137 submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Failed);
+        assert_eq!(submit_data.exit_code, Some(137));
+
+        let summary = submit_data
+            .summary
+            .ok_or("expected inline summary on silent non-zero exit")?;
+        assert!(summary.log_lines.iter().any(|line| {
+            line.stream == LogStream::Stderr
+                && line.text.contains("[siftrun] process exited silently")
+                && line.text.contains("exit_code=137")
+                && line.text.contains("SIGKILL / likely OOM killer")
+        }));
+
+        let unmapped_exec = Arc::new(FakeExecutor::completing(Vec::new(), Some(2), Some(8506)));
+        let unmapped_rt = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::clone(&unmapped_exec) as Arc<dyn siftrun_core::CommandExecutor>
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_000_295_050)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut unmapped_input = sample_submit_input("silent_exit_2", None);
+        unmapped_input.wait_secs = Some(5);
+        let unmapped_env = unmapped_rt
+            .submit_experiment(RequestId::new("req_silent_2")?, unmapped_input)
+            .await;
+        let unmapped_data = unmapped_env.data.ok_or("missing silent 2 submit data")?;
+        assert_eq!(unmapped_data.status, ExperimentStatus::Failed);
+        assert_eq!(unmapped_data.exit_code, Some(2));
+        let unmapped_summary = unmapped_data
+            .summary
+            .ok_or("expected inline summary on silent exit 2")?;
+        assert!(unmapped_summary.log_lines.iter().any(|line| {
+            line.stream == LogStream::Stderr
+                && line.text
+                    == "[siftrun] process exited silently with exit_code=2 (no stdout/stderr output)"
+        }));
+
+        let ok_exec = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8507)));
+        let ok_rt = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&ok_exec) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_000_295_075)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut ok_input = sample_submit_input("silent_exit_0", None);
+        ok_input.wait_secs = Some(5);
+        let ok_env = ok_rt
+            .submit_experiment(RequestId::new("req_silent_0")?, ok_input)
+            .await;
+        let ok_data = ok_env.data.ok_or("missing silent 0 submit data")?;
+        assert_eq!(ok_data.status, ExperimentStatus::Succeeded);
+        assert_eq!(ok_data.exit_code, Some(0));
+        let ok_summary = ok_data
+            .summary
+            .ok_or("expected inline summary on silent exit 0")?;
+        assert!(ok_summary.log_lines.is_empty());
+
+        let sig_exp = ExperimentId::new("exp_signal_term_priority")?;
+        seed_experiment_for_summary_test(&store, &sig_exp, "signal_term_priority")?;
+        let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_signal_term_priority.raw.log")?;
+        let mixed_stderr = concat!(
+            "/opt/conda/lib/python3.11/site-packages/torch/nn/init.py:42: UserWarning: deprecated\n",
+            "  warnings.warn(\"deprecated\", UserWarning)\n",
+            "[siftrun] terminated_by_signal: signal 9, exit_code 137 (SIGKILL (likely OOM killer))\n"
+        );
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: sig_exp.clone(),
+            stream: LogStream::Stderr,
+            seq: 1,
+            raw_bytes: mixed_stderr.len(),
+            compacted_bytes: mixed_stderr.len(),
+            raw_line_count: 3,
+            compacted_line_count: 3,
+            has_fatal_trace: false,
+            content_text: mixed_stderr.to_owned(),
+            artifact_ref: Some(artifact_ref),
+            created_at_ms: 1_700_000_295_100,
+        })?;
+        let sig_env = runtime.query_log_and_metrics(
+            RequestId::new("req_sig_prio_1")?,
+            LogAndMetricsInput {
+                exp_id: sig_exp,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(1),
+            },
+        );
+        let sig_data = sig_env.data.ok_or("missing signal priority summary data")?;
+        assert_eq!(sig_data.log_lines.len(), 1);
+        assert!(
+            sig_data.log_lines[0]
+                .text
+                .contains("[siftrun] terminated_by_signal")
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn submit_with_nonzero_exit_and_normal_stderr_does_not_emit_silent_exit_line()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("nonzero_exit_with_stderr")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(
+                LogStream::Stderr,
+                b"RuntimeError: invalid checkpoint header\n".to_vec(),
+            )],
+            Some(1),
+            Some(8505),
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_300_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut input = sample_submit_input("noisy_fail", None);
+        input.wait_secs = Some(5);
+
+        let submit_json = runtime
+            .submit_experiment_json(RequestId::new("req_noisy_fail_1")?, input)
+            .await;
+        assert!(submit_json.len() <= MAX_ENVELOPE_BYTES);
+        let submit_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_json.as_str())?;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing noisy fail submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Failed);
+        assert_eq!(submit_data.exit_code, Some(1));
+
+        let summary = submit_data
+            .summary
+            .ok_or("expected inline summary on failed run")?;
+        assert!(summary.log_lines.iter().any(|line| {
+            line.text
+                .contains("RuntimeError: invalid checkpoint header")
+        }));
+        assert!(
+            !summary
+                .log_lines
+                .iter()
+                .any(|line| line.text.contains("process exited silently"))
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }
