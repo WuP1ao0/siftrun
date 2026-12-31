@@ -250,6 +250,14 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
 
     if trimmed.starts_with("FAILED ")
         || trimmed.starts_with("ERROR collecting ")
+        || (trimmed.starts_with("test ") && trimmed.ends_with(" ... FAILED"))
+        || trimmed.starts_with("test result: FAILED.")
+        || trimmed.starts_with("--- FAIL: ")
+        || (trimmed.starts_with("Error in ") && trimmed.contains(':'))
+        || trimmed == "Execution halted"
+        || trimmed.starts_with("I couldn't open database file ")
+        || trimmed.starts_with("I couldn't open file name ")
+        || trimmed.starts_with("Latexmk: Errors,")
         || is_apt_error_prefix(trimmed)
         || is_latex_fatal_header(trimmed)
         || starts_with_ascii_ci(bytes, b"error:")
@@ -267,6 +275,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
 
     let mut preserve = starts_with_ascii_ci(bytes, b"-- could not find ");
     let mut checked_assertion_failed = false;
+    let mut checked_torchrun_exitcode = false;
     let mut has_shell_prefix = false;
     let mut i = 0;
     let limit = n - 1;
@@ -425,7 +434,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'e', b'r') => {
-                if starts_with_ascii_ci(rest, b"error is not recoverable") {
+                if starts_with_ascii_ci(rest, b"error is not recoverable")
+                    || starts_with_ascii_ci(rest, b"error response from daemon:")
+                {
                     return LineDiagnosticKind::Fatal;
                 }
                 if starts_with_ascii_ci(rest, b"error:")
@@ -448,8 +459,17 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"fatal error")
                     || matches_fatal_colon_at(bytes, i)
                     || starts_with_ascii_ci(rest, b"failed_precondition:")
+                    || starts_with_ascii_ci(rest, b"failed to initialize nvml:")
                 {
                     return LineDiagnosticKind::Fatal;
+                }
+                if !checked_torchrun_exitcode && starts_with_ascii_ci(rest, b"failed (exitcode:") {
+                    if contains_ascii_ci(bytes, b"local_rank:")
+                        || contains_ascii_ci(bytes, b"torch/distributed/elastic/")
+                    {
+                        return LineDiagnosticKind::Fatal;
+                    }
+                    checked_torchrun_exitcode = true;
                 }
             }
             (b'f', b'l') => {
@@ -561,6 +581,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                         || matches_standalone_word_at(bytes, i, b"nan"))
                 {
                     preserve = true;
+                }
+            }
+            (b'o', b'c') => {
+                if starts_with_ascii_ci(rest, b"oci runtime create failed:") {
+                    return LineDiagnosticKind::Fatal;
                 }
             }
             (b'o', b'u') => {

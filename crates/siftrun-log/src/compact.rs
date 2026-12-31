@@ -618,12 +618,18 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             return Some("<APT_GET>");
         }
         b'[' if !contains_build_error_keyword(bytes) => {
+            if is_deepspeed_info_chatter_line(trimmed) {
+                return Some("<DEEPSPEED_INFO>");
+            }
             if is_prefixed_build_step(trimmed) {
                 return Some("<BUILD_STEP>");
             }
             if starts_with_ascii_ci(bytes, b"[notice] ") {
                 return Some("<PIP_NOTICE>");
             }
+        }
+        b'(' if is_vllm_info_chatter_line(trimmed) => {
+            return Some("<VLLM_INFO>");
         }
         b'B' if !contains_build_error_keyword(bytes) => {
             if is_bare_build_object_step(trimmed) {
@@ -639,8 +645,13 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'L' if is_bare_link_step(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<BUILD_STEP>");
         }
-        b'I' if is_xla_tf_info_chatter_line(trimmed) => {
-            return Some("<XLA_TF_INFO>");
+        b'I' => {
+            if is_xla_tf_info_chatter_line(trimmed) {
+                return Some("<XLA_TF_INFO>");
+            }
+            if is_vllm_info_chatter_line(trimmed) {
+                return Some("<VLLM_INFO>");
+            }
         }
         b'E' if trimmed.starts_with("Extracting ") && !contains_build_error_keyword(bytes) => {
             return Some("<EXTRACT_PKG>");
@@ -701,8 +712,190 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
 fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
     matches!(
         tmpl,
-        "<NCCL_INFO>" | "<XLA_TF_INFO>" | "<WANDB_BOILERPLATE>" | "<INDUCTOR_AUTOTUNE>"
+        "<NCCL_INFO>"
+            | "<XLA_TF_INFO>"
+            | "<WANDB_BOILERPLATE>"
+            | "<INDUCTOR_AUTOTUNE>"
+            | "<DEEPSPEED_INFO>"
+            | "<VLLM_INFO>"
     )
+}
+
+fn is_deepspeed_info_chatter_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 36
+        || bytes[0] != b'['
+        || bytes[5] != b'-'
+        || bytes[8] != b'-'
+        || bytes[11] != b' '
+        || bytes[14] != b':'
+        || bytes[17] != b':'
+        || !matches!(bytes[20], b',' | b'.')
+    {
+        return false;
+    }
+    if !(bytes[1..5].iter().all(u8::is_ascii_digit)
+        && bytes[6..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..11].iter().all(u8::is_ascii_digit)
+        && bytes[12..14].iter().all(u8::is_ascii_digit)
+        && bytes[15..17].iter().all(u8::is_ascii_digit)
+        && bytes[18..20].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let mut i = 21;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 21 || !bytes[i..].starts_with(b"] [INFO] [") {
+        return false;
+    }
+    i += 10;
+
+    let file_start = i;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b':' | b']') {
+        i += 1;
+    }
+    if i < file_start + 4
+        || i >= bytes.len()
+        || bytes[i] != b':'
+        || !trimmed[file_start..i].ends_with(".py")
+    {
+        return false;
+    }
+    i += 1;
+
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == line_start || i >= bytes.len() || bytes[i] != b':' {
+        return false;
+    }
+    i += 1;
+
+    let ident_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'<' | b'>'))
+    {
+        i += 1;
+    }
+    if i == ident_start || i >= bytes.len() || bytes[i] != b']' {
+        return false;
+    }
+
+    !contains_deepspeed_vllm_excluded_keyword(bytes)
+}
+
+fn is_vllm_info_chatter_line(trimmed: &str) -> bool {
+    let rest = if trimmed.starts_with('(') {
+        let Some(close_pos) = trimmed.find(')') else {
+            return false;
+        };
+        let tag = &trimmed[1..close_pos];
+        if close_pos > 96 || !tag.contains("pid=") || tag.contains(['[', ']']) {
+            return false;
+        }
+        trimmed[close_pos + 1..].trim_start_matches(' ')
+    } else {
+        trimmed
+    };
+
+    let Some(after_info) = rest.strip_prefix("INFO ") else {
+        return false;
+    };
+    let after_info = after_info.trim_start_matches(' ');
+    let bytes = after_info.as_bytes();
+    if bytes.len() < 21
+        || bytes[2] != b'-'
+        || bytes[5] != b' '
+        || bytes[8] != b':'
+        || bytes[11] != b':'
+        || bytes[14] != b' '
+    {
+        return false;
+    }
+    if !(bytes[0..2].iter().all(u8::is_ascii_digit)
+        && bytes[3..5].iter().all(u8::is_ascii_digit)
+        && bytes[6..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..11].iter().all(u8::is_ascii_digit)
+        && bytes[12..14].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+
+    let mut i = 15;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+    }
+
+    let file_start = i;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b':' | b']') {
+        i += 1;
+    }
+    if i < file_start + 4
+        || i >= bytes.len()
+        || bytes[i] != b':'
+        || !after_info[file_start..i].ends_with(".py")
+    {
+        return false;
+    }
+    i += 1;
+
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == line_start || i >= bytes.len() || bytes[i] != b']' {
+        return false;
+    }
+
+    !contains_deepspeed_vllm_excluded_keyword(trimmed.as_bytes())
+}
+
+fn contains_deepspeed_vllm_excluded_keyword(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"error")
+        || contains_ascii_ci(bytes, b"warn")
+        || contains_ascii_ci(bytes, b"fatal")
+        || contains_ascii_ci(bytes, b"exception")
+        || contains_ascii_ci(bytes, b"traceback")
+        || contains_ascii_ci(bytes, b"failed")
+        || contains_alnum_word_ci(bytes, b"oom")
+        || contains_alnum_word_ci(bytes, b"nan")
+        || contains_alnum_word_ci(bytes, b"inf")
+        || contains_ascii_ci(bytes, b"loss=")
+        || contains_ascii_ci(bytes, b"loss:")
+        || contains_ascii_ci(bytes, b"acc=")
+        || contains_ascii_ci(bytes, b"acc:")
+        || contains_ascii_ci(bytes, b"f1=")
+        || contains_ascii_ci(bytes, b"f1:")
+        || contains_ascii_ci(bytes, b"perplexity")
+        || contains_ascii_ci(bytes, b"throughput")
+        || contains_ascii_ci(bytes, b"tok/s")
+}
+
+fn contains_alnum_word_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = haystack.len();
+    let m = needle_lower.len();
+    if m == 0 || m > n {
+        return false;
+    }
+    let last = n - m;
+    let mut i = 0;
+    while i <= last {
+        if haystack[i..i + m].eq_ignore_ascii_case(needle_lower) {
+            let left_ok = i == 0 || !haystack[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + m == n || !haystack[i + m].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_inductor_autotune_kernel_row(line: &str, trimmed: &str) -> bool {
@@ -2161,6 +2354,60 @@ mod tests {
             assert_ne!(
                 tmpl, "<WANDB_BOILERPLATE>",
                 "must NOT fold wandb summary/metric/alert line: {wandb_preserved}"
+            );
+        }
+
+        for ds_line in [
+            "[2026-12-31 07:10:00,123] [INFO] [config.py:1004:print]   activation_checkpointing_config ..................... {enabled: False}",
+            "[2026-12-31 07:10:01.456] [INFO] [logging.py:96:log_dist] [Rank 0] DeepSpeed info: version=0.14.4",
+            "[2026-12-31 07:10:02,789] [INFO] [engine.py:210:<module>] Initializing DeepSpeed ZeRO stage 3",
+        ] {
+            line_template_into(ds_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<DEEPSPEED_INFO>",
+                "expected <DEEPSPEED_INFO> for: {ds_line}"
+            );
+        }
+
+        for ds_preserved in [
+            "[2026-12-31 07:10:00,123] [WARNING] [config.py:1004:print] deprecated option",
+            "[2026-12-31 07:10:00,123] [INFO] [train.py:42:step] step=10 loss=0.412 acc=0.91",
+            "[2026-12-31 07:10:00,123] [INFO] [eval.py:88:run] f1=0.88 perplexity=12.4",
+            "[2026-12-31 07:10:00,123] [INFO] [worker.py:12:run] CUDA OOM while allocating buffer",
+            "[2026-12-31 07:10:00,123] [INFO] [worker.py:12:run] grad norm is NaN",
+            "[2026-12-31 07:10:00,123] [INFO] [worker.py:12:run] loss is inf",
+            "[2026-12-31 07:10:00,123] [INFO] [worker.py:12:run] error loading checkpoint",
+        ] {
+            line_template_into(ds_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<DEEPSPEED_INFO>",
+                "must NOT fold DeepSpeed alert or metric line: {ds_preserved}"
+            );
+        }
+
+        for vllm_line in [
+            "INFO 12-31 07:10:01 llm_engine.py:237] Initializing an LLM engine (v0.6.3) with config: model=meta-llama/Llama-3.1-8B",
+            "INFO 12-31 07:10:02 selector.py:135] Using Flash Attention backend.",
+            "INFO 12-31 07:10:03 [cache_engine.py:52] # GPU blocks: 4096, # CPU blocks: 512",
+            "(EngineCore_0 pid=18492) INFO 12-31 07:10:05 model_runner.py:1072] Loading model weights took 14.9595 GB",
+            "(RayWorkerWrapper pid=18493) INFO 12-31 07:10:06 worker.py:241] Memory profiling takes 1.23 seconds",
+        ] {
+            line_template_into(vllm_line, &mut tmpl);
+            assert_eq!(tmpl, "<VLLM_INFO>", "expected <VLLM_INFO> for: {vllm_line}");
+        }
+
+        for vllm_preserved in [
+            "WARNING 12-31 07:10:11 worker.py:402] KV cache utilization high",
+            "ERROR 12-31 07:10:11 worker.py:402] failed to allocate cache",
+            "INFO 12-31 07:10:06 bench.py:88] Output token throughput (tok/s): 412.8",
+            "INFO 12-31 07:10:06 eval.py:42] loss=0.312 acc=0.91",
+            "INFO 12-31 07:10:06 worker.py:88] OOM detected during prefill",
+            "INFO 12-31 07:10:06 worker.py:88] warning: low kv cache headroom",
+        ] {
+            line_template_into(vllm_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<VLLM_INFO>",
+                "must NOT fold vLLM alert or metric line: {vllm_preserved}"
             );
         }
     }

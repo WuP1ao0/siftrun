@@ -546,6 +546,25 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
+        if !feats.has_lparen
+            && feats.pipe_count == 0
+            && !feats.has_lbrace
+            && !feats.has_rbrace
+            && let Some(multiword_metrics) =
+                try_extract_multiword_metric_colon_line(trimmed, banner_epoch)
+        {
+            for metric in multiword_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = Some(trimmed);
+            continue;
+        }
+
         let is_chunk_head_line = line_idx == 0 && lines.len() > 1;
         let (kv_metrics, line_epoch, had_metrics) = extract_kv_line(
             trimmed,
@@ -1560,6 +1579,164 @@ fn is_labeled_unit_forbidden_lead(first_word: &str) -> bool {
     )
 }
 
+fn try_extract_multiword_metric_colon_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    if is_system_error_kv_skip_line(line)
+        || starts_with_error_class_prefix(line)
+        || line.contains("://")
+        || line.contains('=')
+        || line.contains('|')
+    {
+        return None;
+    }
+    let (raw_lhs, raw_rhs) = line.split_once(':')?;
+    if raw_rhs.contains(':') {
+        return None;
+    }
+    let rhs = raw_rhs.trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    let parsed = parse_metric_value(rhs)?;
+
+    let lhs = raw_lhs.trim();
+    if lhs.is_empty() || lhs.contains(['(', ')']) {
+        return None;
+    }
+    let words: Vec<&str> = lhs.split_ascii_whitespace().collect();
+    if !(2..=3).contains(&words.len()) {
+        return None;
+    }
+
+    let normalized = normalize_labeled_unit_metric_name(lhs)?;
+    if is_ignored_key(&normalized) || is_step_key(&normalized) || is_epoch_key(&normalized) {
+        return Some(Vec::new());
+    }
+
+    let first_lower = words[0].to_ascii_lowercase();
+    if is_labeled_unit_forbidden_lead(words[0]) || is_multiword_forbidden_prose_lead(&first_lower) {
+        return None;
+    }
+
+    let last_lower = words[words.len() - 1].to_ascii_lowercase();
+    if !is_multiword_ml_head_noun(&last_lower) {
+        return None;
+    }
+
+    if words.len() == 3 && !is_multiword_three_word_qualifier(&first_lower) {
+        return None;
+    }
+
+    if !is_valid_metric_key(&normalized) {
+        return None;
+    }
+
+    Some(vec![build_metric(normalized, None, banner_epoch, parsed)])
+}
+
+fn is_multiword_forbidden_prose_lead(first_lower: &str) -> bool {
+    matches!(
+        first_lower,
+        "total"
+            | "elapsed"
+            | "exit"
+            | "return"
+            | "file"
+            | "path"
+            | "line"
+            | "rank"
+            | "pid"
+            | "port"
+            | "seed"
+            | "host"
+            | "user"
+            | "date"
+            | "time"
+            | "version"
+            | "using"
+            | "found"
+            | "loaded"
+            | "saved"
+            | "finished"
+            | "completed"
+            | "running"
+            | "starting"
+            | "expected"
+            | "got"
+    )
+}
+
+fn is_multiword_ml_head_noun(last_lower: &str) -> bool {
+    matches!(
+        last_lower,
+        "acc"
+            | "accuracy"
+            | "loss"
+            | "f1"
+            | "score"
+            | "match"
+            | "iou"
+            | "miou"
+            | "auc"
+            | "auroc"
+            | "auprc"
+            | "bleu"
+            | "rouge"
+            | "meteor"
+            | "cider"
+            | "wer"
+            | "cer"
+            | "perplexity"
+            | "ppl"
+            | "psnr"
+            | "ssim"
+            | "lpips"
+            | "fid"
+            | "map"
+            | "ap"
+            | "ar"
+            | "mrr"
+            | "ndcg"
+            | "rmse"
+            | "mae"
+            | "mse"
+            | "r2"
+            | "precision"
+            | "recall"
+            | "reward"
+            | "return"
+            | "entropy"
+            | "latency"
+            | "throughput"
+    )
+}
+
+fn is_multiword_three_word_qualifier(first_lower: &str) -> bool {
+    matches!(
+        first_lower,
+        "mean"
+            | "average"
+            | "avg"
+            | "macro"
+            | "micro"
+            | "weighted"
+            | "val"
+            | "valid"
+            | "validation"
+            | "test"
+            | "train"
+            | "eval"
+            | "best"
+            | "final"
+            | "top-1"
+            | "top-5"
+            | "top1"
+            | "top5"
+    )
+}
+
 fn try_extract_pipe_kv_line(
     line: &str,
     banner_epoch: Option<i64>,
@@ -2280,8 +2457,31 @@ fn try_parse_table_line(
                     row_epoch = banner_epoch;
                 }
 
+                let row_label = if headers.len() >= 2
+                    && is_row_label_table_header(&headers[0].name)
+                    && parsed_cells[0].is_none()
+                {
+                    let normalized = normalize_table_header(cells[0].trim());
+                    if !normalized.is_empty()
+                        && normalized
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphabetic)
+                        && normalized.bytes().all(is_key_char)
+                    {
+                        Some(normalized)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 let mut out = Vec::new();
-                for (header, parsed) in headers.iter().zip(parsed_cells) {
+                for (col_idx, (header, parsed)) in headers.iter().zip(parsed_cells).enumerate() {
+                    if row_label.is_some() && col_idx == 0 {
+                        continue;
+                    }
                     if is_step_key(&header.name)
                         || is_epoch_key(&header.name)
                         || is_ignored_key(&header.name)
@@ -2289,6 +2489,15 @@ fn try_parse_table_line(
                         continue;
                     }
                     if let Some(val) = parsed {
+                        let metric_name = if let Some(prefix) = row_label.as_deref() {
+                            let prefixed = format!("{prefix}/{}", header.name);
+                            if !is_valid_metric_key(&prefixed) {
+                                continue;
+                            }
+                            prefixed
+                        } else {
+                            header.name.clone()
+                        };
                         let adjusted = match val {
                             ParsedValue::Finite { value, unit: None }
                                 if header.default_unit.is_some() =>
@@ -2300,12 +2509,7 @@ fn try_parse_table_line(
                             }
                             other => other,
                         };
-                        out.push(build_metric(
-                            header.name.clone(),
-                            row_step,
-                            row_epoch,
-                            adjusted,
-                        ));
+                        out.push(build_metric(metric_name, row_step, row_epoch, adjusted));
                     }
                 }
                 return Some(out);
@@ -2710,6 +2914,24 @@ fn is_valid_header_qualifier(inner: &str) -> bool {
     bytes
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+}
+
+fn is_row_label_table_header(name: &str) -> bool {
+    matches!(
+        name,
+        "task"
+            | "tasks"
+            | "dataset"
+            | "benchmark"
+            | "model"
+            | "split"
+            | "subset"
+            | "method"
+            | "class"
+            | "category"
+            | "language"
+            | "lang"
+    )
 }
 
 fn normalize_table_header(cell: &str) -> String {
@@ -5548,6 +5770,7 @@ const IGNORED_KEYS: &[&str] = &[
     "ntasks",
     "num_epochs",
     "num_gpus",
+    "num_steps",
     "num_workers",
     "op_type",
     "optype",
