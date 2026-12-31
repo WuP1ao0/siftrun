@@ -964,6 +964,24 @@ fn mcp_stdio_cli_env_precedence_timeout_and_auditor_dir_wiring() -> Result<(), B
     assert!(status.success());
     assert!(max_bytes <= MAX_ENVELOPE_BYTES);
 
+    let mut dir_autoinfer_client =
+        McpStdioClient::spawn(ws_dir.path(), &["--auditor-dir", &fake_repo_str], &[])?;
+    let _ = dir_autoinfer_client.initialize()?;
+    let (autoinfer_ws_status, autoinfer_ws_err) =
+        dir_autoinfer_client.call_tool("workspace_status", json!({}))?;
+    assert!(!autoinfer_ws_err);
+    assert_eq!(
+        autoinfer_ws_status["data"]["auditor"]["auditor_id"],
+        json!(MANUSIFT_AUDITOR_ID)
+    );
+    assert_eq!(
+        autoinfer_ws_status["data"]["auditor"]["available"],
+        json!(true)
+    );
+    let (status, _, _, max_bytes) = dir_autoinfer_client.finish()?;
+    assert!(status.success());
+    assert!(max_bytes <= MAX_ENVELOPE_BYTES);
+
     let ws_timeout = TempWorkspace::new("auditor_timeout_cfg")?;
     let slow_fixture = ws_timeout.path().join("slow.json");
     std::fs::write(&slow_fixture, r#"{"ok":true,"result":{}}"#)?;

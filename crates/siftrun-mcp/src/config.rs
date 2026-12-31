@@ -278,10 +278,7 @@ pub fn resolve_external_auditor_config(
     let env_kind = validate_layer(&overrides.env, "env.auditor")?;
     let cli_kind = validate_layer(&overrides.cli, "cli.auditor")?;
 
-    let kind = cli_kind
-        .or(env_kind)
-        .or(file_kind)
-        .unwrap_or(ExternalAuditorKind::Noop);
+    let explicit_kind = cli_kind.or(env_kind).or(file_kind);
     let timeout_ms = file_auditor.and_then(|section| section.timeout_ms);
     let file_prefix_args = file_auditor.and_then(|section| section.prefix_args.clone());
     let file_executable = file_auditor.and_then(|section| section.executable.clone());
@@ -307,6 +304,14 @@ pub fn resolve_external_auditor_config(
     } else {
         (None, None, file_prefix_args)
     };
+
+    let has_auditor_target = executable.is_some() || dir.is_some();
+    let inferred_kind = if has_auditor_target {
+        ExternalAuditorKind::ManuSift
+    } else {
+        ExternalAuditorKind::Noop
+    };
+    let kind = explicit_kind.unwrap_or(inferred_kind);
 
     Ok(ExternalAuditorConfig {
         kind,
@@ -690,6 +695,162 @@ mod tests {
             resolve_external_auditor_config(ws.path(), None, &invalid_cli),
             Err(McpAppError::Config(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn autoinfers_manusift_from_target_overrides_and_respects_explicit_noop()
+    -> Result<(), Box<dyn Error>> {
+        use std::ffi::OsString;
+
+        use crate::cli::{
+            CliOptions, ENV_SIFTRUN_AUDITOR_DIR, ENV_SIFTRUN_AUDITOR_KIND,
+            resolve_auditor_overrides_with_env,
+        };
+
+        let ws = TempWorkspace::new("autoinfer")?;
+        let repo_dir = ws.path().join("manusift_repo");
+        std::fs::create_dir_all(&repo_dir)?;
+
+        let absent =
+            resolve_external_auditor_config(ws.path(), None, &AuditorOverrides::default())?;
+        assert_eq!(absent.kind, ExternalAuditorKind::Noop);
+        assert!(absent.to_manusift_adapter_config().is_none());
+
+        let cli_dir_only = AuditorOverrides {
+            cli: AuditorLayerOverrides {
+                kind: None,
+                executable: None,
+                dir: Some(repo_dir.clone()),
+            },
+            env: AuditorLayerOverrides::default(),
+        };
+        let from_cli_dir = resolve_external_auditor_config(ws.path(), None, &cli_dir_only)?;
+        assert_eq!(from_cli_dir.kind, ExternalAuditorKind::ManuSift);
+        let cli_dir_adapter = from_cli_dir
+            .to_manusift_adapter_config()
+            .ok_or("expected adapter config for --auditor-dir")?;
+        assert_eq!(cli_dir_adapter.executable, PathBuf::from("uv"));
+        assert!(
+            cli_dir_adapter
+                .prefix_args
+                .contains(&repo_dir.to_string_lossy().into_owned())
+        );
+
+        let cli_bin_only = AuditorOverrides {
+            cli: AuditorLayerOverrides {
+                kind: None,
+                executable: Some(PathBuf::from("/opt/manusift/python")),
+                dir: None,
+            },
+            env: AuditorLayerOverrides::default(),
+        };
+        let from_cli_bin = resolve_external_auditor_config(ws.path(), None, &cli_bin_only)?;
+        assert_eq!(from_cli_bin.kind, ExternalAuditorKind::ManuSift);
+        let cli_bin_adapter = from_cli_bin
+            .to_manusift_adapter_config()
+            .ok_or("expected adapter config for --auditor-bin")?;
+        assert_eq!(
+            cli_bin_adapter.executable,
+            PathBuf::from("/opt/manusift/python")
+        );
+
+        let env_dir_overrides =
+            resolve_auditor_overrides_with_env(&CliOptions::default(), |key| match key {
+                ENV_SIFTRUN_AUDITOR_DIR => Some(repo_dir.as_os_str().to_os_string()),
+                _ => None,
+            })?;
+        let from_env_dir = resolve_external_auditor_config(ws.path(), None, &env_dir_overrides)?;
+        assert_eq!(from_env_dir.kind, ExternalAuditorKind::ManuSift);
+        assert!(from_env_dir.to_manusift_adapter_config().is_some());
+
+        let ws_toml_dir = TempWorkspace::new("autoinfer_toml_dir")?;
+        let toml_repo = ws_toml_dir.path().join("local_manusift");
+        std::fs::create_dir_all(&toml_repo)?;
+        std::fs::write(
+            ws_toml_dir.path().join("siftrun.toml"),
+            "config_version = 1\nworkspace_id = \"toml_dir_lab\"\n\n[auditor]\ndir = \"local_manusift\"\n",
+        )?;
+        let loaded_toml_dir = load_workspace(ws_toml_dir.path(), None)?;
+        assert_eq!(loaded_toml_dir.auditor.kind, ExternalAuditorKind::ManuSift);
+        assert!(
+            loaded_toml_dir
+                .auditor
+                .to_manusift_adapter_config()
+                .is_some()
+        );
+
+        let ws_toml_bin = TempWorkspace::new("autoinfer_toml_bin")?;
+        std::fs::write(
+            ws_toml_bin.path().join("siftrun.toml"),
+            "config_version = 1\nworkspace_id = \"toml_bin_lab\"\n\n[auditor]\nexecutable = \"/opt/toml/python\"\n",
+        )?;
+        let loaded_toml_bin = load_workspace(ws_toml_bin.path(), None)?;
+        assert_eq!(loaded_toml_bin.auditor.kind, ExternalAuditorKind::ManuSift);
+        let toml_bin_adapter = loaded_toml_bin
+            .auditor
+            .to_manusift_adapter_config()
+            .ok_or("expected adapter config for toml executable")?;
+        assert_eq!(
+            toml_bin_adapter.executable,
+            PathBuf::from("/opt/toml/python")
+        );
+
+        let cli_noop_with_dir = AuditorOverrides {
+            cli: AuditorLayerOverrides {
+                kind: Some("noop".to_owned()),
+                executable: Some(PathBuf::from("/cli/python")),
+                dir: Some(repo_dir.clone()),
+            },
+            env: env_dir_overrides.env.clone(),
+        };
+        let from_cli_noop = resolve_external_auditor_config(ws.path(), None, &cli_noop_with_dir)?;
+        assert_eq!(from_cli_noop.kind, ExternalAuditorKind::Noop);
+        assert!(from_cli_noop.to_manusift_adapter_config().is_none());
+
+        let env_noop_overrides = resolve_auditor_overrides_with_env(
+            &CliOptions {
+                workspace: None,
+                config: None,
+                auditor_kind: None,
+                auditor_bin: None,
+                auditor_dir: Some(repo_dir.clone()),
+            },
+            |key| match key {
+                ENV_SIFTRUN_AUDITOR_KIND => Some(OsString::from("noop")),
+                ENV_SIFTRUN_AUDITOR_DIR => Some(repo_dir.as_os_str().to_os_string()),
+                _ => None,
+            },
+        )?;
+        let from_env_noop = resolve_external_auditor_config(ws.path(), None, &env_noop_overrides)?;
+        assert_eq!(from_env_noop.kind, ExternalAuditorKind::Noop);
+        assert!(from_env_noop.to_manusift_adapter_config().is_none());
+
+        let ws_toml_noop = TempWorkspace::new("autoinfer_toml_noop")?;
+        std::fs::write(
+            ws_toml_noop.path().join("siftrun.toml"),
+            "config_version = 1\nworkspace_id = \"toml_noop_lab\"\n\n[auditor]\nkind = \"noop\"\nexecutable = \"/opt/toml/python\"\ndir = \"local_manusift\"\n",
+        )?;
+        let loaded_toml_noop = load_workspace(ws_toml_noop.path(), None)?;
+        assert_eq!(loaded_toml_noop.auditor.kind, ExternalAuditorKind::Noop);
+        assert!(
+            loaded_toml_noop
+                .auditor
+                .to_manusift_adapter_config()
+                .is_none()
+        );
+        let loaded_toml_noop_with_cli_dir =
+            load_workspace_with_overrides(ws_toml_noop.path(), None, &cli_dir_only)?;
+        assert_eq!(
+            loaded_toml_noop_with_cli_dir.auditor.kind,
+            ExternalAuditorKind::Noop
+        );
+        assert!(
+            loaded_toml_noop_with_cli_dir
+                .auditor
+                .to_manusift_adapter_config()
+                .is_none()
+        );
         Ok(())
     }
 }

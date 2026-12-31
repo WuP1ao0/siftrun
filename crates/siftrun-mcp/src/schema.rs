@@ -300,7 +300,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_submit_tool = Tool::new(
         TOOL_EXP_SUBMIT,
-        "Submit local/SSH experiment asynchronously with optional dedup and pre-submit audit.",
+        "Submit local/SSH run; pass wait_secs<=60 for inline summary (optional audit/dedup).",
         exp_submit_schema,
     )
     .with_annotations(
@@ -467,6 +467,14 @@ mod tests {
             .iter()
             .find(|t| t.name.as_ref() == TOOL_EXP_SUBMIT)
             .ok_or("missing exp_submit tool")?;
+        let exp_submit_desc = exp_submit
+            .description
+            .as_deref()
+            .ok_or("missing exp_submit description")?;
+        assert!(
+            exp_submit_desc.contains("wait_secs<=60"),
+            "exp_submit description missing wait_secs<=60: {exp_submit_desc}"
+        );
         let target_variants = exp_submit.input_schema["properties"]["target"]["oneOf"]
             .as_array()
             .ok_or("exp_submit target missing oneOf variants")?;
