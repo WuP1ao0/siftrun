@@ -478,10 +478,21 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         {
             return Some("<DOCKER_BUILD_STEP>");
         }
-        b'0'..=b'9' | b'a'..=b'f'
-            if is_docker_layer_line(trimmed) && !contains_build_error_keyword(bytes) =>
-        {
-            return Some("<DOCKER_LAYER>");
+        b'0'..=b'9' => {
+            if is_docker_layer_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<DOCKER_LAYER>");
+            }
+            if is_wget_dot_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<PKG_DOWNLOAD>");
+            }
+        }
+        b'a'..=b'f' => {
+            if is_docker_layer_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<DOCKER_LAYER>");
+            }
+            if trimmed.starts_with("extracting: ") && !contains_build_error_keyword(bytes) {
+                return Some("<EXTRACT_PKG>");
+            }
         }
         b'R' => {
             if trimmed.starts_with("Requirement already satisfied:") {
@@ -577,6 +588,12 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'E' if trimmed.starts_with("Extracting ") && !contains_build_error_keyword(bytes) => {
             return Some("<EXTRACT_PKG>");
         }
+        b'i' if trimmed.starts_with("inflating: ") && !contains_build_error_keyword(bytes) => {
+            return Some("<EXTRACT_PKG>");
+        }
+        b'x' if is_tar_extract_line(trimmed) && !contains_build_error_keyword(bytes) => {
+            return Some("<EXTRACT_PKG>");
+        }
         b't' if trimmed.starts_with("test ")
             && trimmed.trim_end().ends_with(" ... ok")
             && !contains_build_error_keyword(bytes) =>
@@ -602,6 +619,28 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_tar_extract_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("x ") else {
+        return false;
+    };
+    let path = rest.trim_end();
+    !path.is_empty() && path.contains('/') && !path.bytes().any(|b| b.is_ascii_whitespace())
+}
+
+fn is_wget_dot_progress_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i + 1 >= bytes.len() {
+        return false;
+    }
+    matches!(bytes[i], b'K' | b'M' | b'G')
+        && matches!(bytes[i + 1], b' ' | b'\t')
+        && trimmed[i + 2..].contains("..........")
 }
 
 fn is_cmake_configure_chatter_line(trimmed: &str) -> bool {
@@ -1462,6 +1501,58 @@ mod tests {
             assert_ne!(
                 tmpl, "<CMAKE_CONFIGURE>",
                 "must NOT fold CMake diagnostic/non-chatter line: {preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn buckets_unzip_tar_and_wget_dataset_unpack_chatter_without_folding_errors() {
+        let mut tmpl = String::new();
+
+        for unpack_line in [
+            "  inflating: dataset/train/img_0001.jpg",
+            " extracting: dataset/labels/train.json",
+            "x dataset/val/shard_001.parquet",
+            "x dataset/val/shard_002.parquet  ",
+        ] {
+            line_template_into(unpack_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<EXTRACT_PKG>",
+                "expected extract fold for: {unpack_line}"
+            );
+        }
+
+        for wget_line in [
+            "     0K .......... .......... .......... .......... ..........  5% 12.4M 8s",
+            "    50K .......... .......... .......... .......... .......... 10% 14.1M 7s",
+            "   120M\t..........\t50% 42.1M 2s",
+            "     1G .......... .......... .......... .......... .......... 99% 50.0M 0s",
+        ] {
+            line_template_into(wget_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<PKG_DOWNLOAD>",
+                "expected wget download fold for: {wget_line}"
+            );
+        }
+
+        for preserved in [
+            "  inflating: dataset/bad.zip error: invalid compressed data",
+            " extracting: dataset/bad.zip failed",
+            "x single_file_without_slash.txt",
+            "x a/b extra token",
+            "x dataset/bad.tar fatal: corrupt",
+            "50K ... 5%",
+            "50K .......... failed",
+            "tar: Error is not recoverable: exiting now",
+        ] {
+            line_template_into(preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<EXTRACT_PKG>",
+                "must NOT fold extract error/non-matching line: {preserved}"
+            );
+            assert_ne!(
+                tmpl, "<PKG_DOWNLOAD>",
+                "must NOT fold download error/non-matching line: {preserved}"
             );
         }
     }

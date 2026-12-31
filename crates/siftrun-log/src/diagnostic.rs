@@ -313,6 +313,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'c', b'o') => {
                 if starts_with_ascii_ci(rest, b"collective operation timeout")
                     || starts_with_ascii_ci(rest, b"core dumped")
+                    || starts_with_ascii_ci(rest, b"corrupt archive")
                     || (starts_with_ascii_ci(rest, b"command not found")
                         && i >= 2
                         && bytes[i - 2] == b':'
@@ -325,6 +326,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"cancelled at")
                     || starts_with_ascii_ci(rest, b"caused by:")
                     || starts_with_ascii_ci(rest, b"cannot find -l")
+                    || starts_with_ascii_ci(rest, b"cannot find zipfile directory")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -371,6 +373,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'e', b'r') => {
+                if starts_with_ascii_ci(rest, b"error is not recoverable") {
+                    return LineDiagnosticKind::Fatal;
+                }
                 if starts_with_ascii_ci(rest, b"error:")
                     && (i == 0
                         || (bytes[i - 1] == b' ' && i + 6 < n && bytes[i + 6] == b' ')
@@ -560,6 +565,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"uncaught exception")
                     || starts_with_ascii_ci(rest, b"unhandled exception")
                     || starts_with_ascii_ci(rest, b"undefined reference to ")
+                    || starts_with_ascii_ci(rest, b"unexpected end of file")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -1360,5 +1366,24 @@ mod unit_tests {
                 "expected line {idx} past cap to be unprotected"
             );
         }
+    }
+
+    #[test]
+    fn classifies_archive_unpack_fatals_case_insensitively() {
+        let lines = vec![
+            "normal unpack step",
+            "tar: Error is not recoverable: exiting now",
+            "gzip: stdin: unexpected end of file",
+            "unzip: cannot find zipfile directory in one of dataset.zip",
+            "tar: CORRUPT ARCHIVE detected in shard_01.tar.gz",
+            "normal trailing line",
+        ];
+
+        let diag = analyze_diagnostics(&lines, 0, 0);
+        assert!(diag.has_fatal_trace);
+        assert_eq!(
+            diag.protected_lines,
+            vec![false, true, true, true, true, false]
+        );
     }
 }

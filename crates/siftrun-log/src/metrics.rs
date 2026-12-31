@@ -71,6 +71,7 @@ struct LineFeatures {
     has_percent: bool,
     has_lparen: bool,
     has_plus: bool,
+    has_tab: bool,
 }
 
 fn scan_line_features(bytes: &[u8]) -> LineFeatures {
@@ -86,6 +87,7 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
     let mut has_percent = false;
     let mut has_lparen = false;
     let mut has_plus = false;
+    let mut has_tab = false;
 
     let mut i = 0;
     let n = bytes.len();
@@ -120,6 +122,7 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
             b'%' => has_percent = true,
             b'(' => has_lparen = true,
             b'+' => has_plus = true,
+            b'\t' => has_tab = true,
             _ => {}
         }
         i += 1;
@@ -137,6 +140,7 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
         has_percent,
         has_lparen,
         has_plus,
+        has_tab,
     }
 }
 
@@ -386,6 +390,23 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             active_csv_headers = None;
         }
 
+        if feats.has_tab
+            && feats.has_eq_or_colon
+            && let Some(gbdt_metrics) = try_extract_gbdt_line(trimmed, banner_epoch)
+        {
+            let can_skip = !has_conflicting_same_name_uncoord(&gbdt_metrics);
+            for metric in gbdt_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
         if feats.has_lparen
             && let Some((avg_metrics, line_epoch)) = try_extract_average_meter_line(
                 trimmed,
@@ -512,6 +533,137 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     }
 
     results
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GbdtPrefixKind {
+    Bracketed,
+    Colon,
+}
+
+fn try_extract_gbdt_line(line: &str, banner_epoch: Option<i64>) -> Option<Vec<ExtractedMetric>> {
+    let trimmed = line.trim();
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'[' && !first.is_ascii_digit() {
+        return None;
+    }
+    let (head, rest) = trimmed.split_once('\t')?;
+    let (kind, step) = if let Some(inner) = head.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    {
+        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (GbdtPrefixKind::Bracketed, inner.parse::<i64>().ok()?)
+    } else {
+        let digits = head.strip_suffix(':')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (GbdtPrefixKind::Colon, digits.parse::<i64>().ok()?)
+    };
+
+    let mut metrics = Vec::new();
+    for raw_seg in rest.split('\t') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = seg.split_once(':') else {
+            continue;
+        };
+        match kind {
+            GbdtPrefixKind::Bracketed => {
+                let name = if let Some((raw_dataset, raw_metric)) = raw_key.split_once("'s ") {
+                    let dataset_norm = normalize_gbdt_token(raw_dataset);
+                    let metric_norm = normalize_gbdt_token(raw_metric);
+                    if dataset_norm.is_empty() || metric_norm.is_empty() {
+                        continue;
+                    }
+                    format!("{dataset_norm}/{metric_norm}")
+                } else {
+                    let key_trimmed = raw_key.trim();
+                    if key_trimmed.is_empty() {
+                        continue;
+                    }
+                    key_trimmed.to_ascii_lowercase()
+                };
+                if is_step_key(&name)
+                    || is_epoch_key(&name)
+                    || is_ignored_key(&name)
+                    || !name.bytes().all(is_key_char)
+                    || !is_valid_metric_key(&name)
+                {
+                    continue;
+                }
+                let val_token = trim_value_punctuation(raw_val.trim());
+                let Some(parsed) = parse_metric_value(val_token) else {
+                    continue;
+                };
+                metrics.push(build_metric(name, Some(step), banner_epoch, parsed));
+            }
+            GbdtPrefixKind::Colon => {
+                let key_trimmed = raw_key.trim();
+                if key_trimmed.is_empty() {
+                    continue;
+                }
+                let name = key_trimmed.to_ascii_lowercase();
+                if matches!(name.as_str(), "total" | "remaining")
+                    || is_step_key(&name)
+                    || is_epoch_key(&name)
+                    || is_ignored_key(&name)
+                    || !name.bytes().all(is_key_char)
+                    || !is_valid_metric_key(&name)
+                {
+                    continue;
+                }
+                let val_body = strip_catboost_iter_annotation(raw_val.trim());
+                let val_token = trim_value_punctuation(val_body);
+                let Some(parsed) = parse_metric_value(val_token) else {
+                    continue;
+                };
+                metrics.push(build_metric(name, Some(step), banner_epoch, parsed));
+            }
+        }
+    }
+
+    if metrics.is_empty() {
+        None
+    } else {
+        Some(metrics)
+    }
+}
+
+fn normalize_gbdt_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_space && !out.is_empty() {
+                out.push('_');
+                in_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            in_space = false;
+        }
+    }
+    out
+}
+
+fn strip_catboost_iter_annotation(val: &str) -> &str {
+    if let Some((before, after)) = val.split_once('(') {
+        let before_trimmed = before.trim();
+        let after_trimmed = after.trim();
+        if !before_trimmed.is_empty()
+            && after_trimmed
+                .strip_suffix(')')
+                .is_some_and(|inner| !inner.trim().is_empty())
+        {
+            return before_trimmed;
+        }
+    }
+    val
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
