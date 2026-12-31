@@ -611,18 +611,22 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                 line.is_benign_warning,
                 line.text,
             );
-            let max_line_bytes = match tier {
+            let text = match tier {
                 SummaryLineTier::FatalStderr
                 | SummaryLineTier::FatalStdoutOrChunk
-                | SummaryLineTier::OtherStderr => SUMMARY_FATAL_LINE_MAX_BYTES,
+                | SummaryLineTier::OtherStderr => {
+                    truncate_fatal_line_head_tail(line.text, SUMMARY_FATAL_LINE_MAX_BYTES)
+                }
                 SummaryLineTier::AnomalyStdout
                 | SummaryLineTier::ContextStdout
-                | SummaryLineTier::WarningStderr => SUMMARY_CONTEXT_LINE_MAX_BYTES,
+                | SummaryLineTier::WarningStderr => {
+                    truncate_utf8_bytes(line.text, SUMMARY_CONTEXT_LINE_MAX_BYTES)
+                }
             };
             let view = LogLineView {
                 seq: chunk.seq,
                 stream: chunk.stream,
-                text: truncate_utf8_bytes(line.text, max_line_bytes),
+                text,
             };
             match tier {
                 SummaryLineTier::FatalStderr => tiered.fatal_stderr.push(view),
@@ -2078,6 +2082,10 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
         "uncaught exception",
         "unhandled exception",
         "caused by:",
+        "error is not recoverable",
+        "unexpected end of file",
+        "cannot find zipfile directory",
+        "corrupt archive",
     ];
     for needle in fatal_substrings {
         if lower.contains(needle) {
@@ -2584,4 +2592,28 @@ pub(crate) fn truncate_line_around_match(line: &str, terms: &[String], max_bytes
     let body_cap = max_bytes.saturating_sub(prefix.len());
     let slice = truncate_utf8_bytes(&line[start..], body_cap);
     format!("{prefix}{slice}")
+}
+
+pub(crate) fn truncate_fatal_line_head_tail(input: &str, max_bytes: usize) -> String {
+    const SEP: &str = " ... ";
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    if max_bytes < 64 {
+        return truncate_utf8_bytes(input, max_bytes);
+    }
+    let available = max_bytes - SEP.len();
+    let head_budget = (available / 100) * 35 + (available % 100) * 35 / 100;
+    let mut head_end = head_budget.min(input.len());
+    while head_end > 0 && !input.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = &input[..head_end];
+    let tail_budget = available.saturating_sub(head.len());
+    let mut tail_start = input.len().saturating_sub(tail_budget);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &input[tail_start..];
+    format!("{head}{SEP}{tail}")
 }

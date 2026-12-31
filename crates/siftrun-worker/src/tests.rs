@@ -13,7 +13,7 @@ use siftrun_core::{
     LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS,
     MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor,
     RequestId, ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId,
-    WorkspaceStatusData, WorkspaceStatusInput,
+    WorkspaceStatusData, WorkspaceStatusInput, truncate_utf8_bytes,
 };
 use tokio::sync::Notify;
 
@@ -25,7 +25,7 @@ use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_it
 use crate::summary::{
     SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
     normalize_volatile_fatal_signature, parse_search_terms, strip_rank_prefix,
-    truncate_line_around_match,
+    truncate_fatal_line_head_tail, truncate_line_around_match,
 };
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
@@ -9011,5 +9011,340 @@ fn summary_deduplicates_volatile_8gpu_oom_and_6pid_dataloader_while_keeping_dist
             "[... 3 duplicate rank fatal lines collapsed ...]",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn long_fatal_line_preserves_head_and_tail_within_512_bytes_in_summary()
+-> Result<(), Box<dyn Error>> {
+    let mut include_flags = String::new();
+    for idx in 0..32u32 {
+        include_flags.push_str(&format!(
+            " -I/opt/conda/envs/torch24/lib/python3.11/site-packages/pkg_{idx:02}/include"
+        ));
+    }
+    let long_fatal = format!(
+        "RuntimeError: Error building extension 'fused_adam_cuda': /usr/local/cuda/bin/nvcc{include_flags} -O3 -arch=sm_89 csrc/fused_adam.cu(42): error: identifier \"warp_reduce_sum\" is undefined (TAIL_ERROR_SENTINEL)"
+    );
+    assert!(long_fatal.len() >= 1_400);
+
+    let direct = truncate_fatal_line_head_tail(&long_fatal, 512);
+    assert!(direct.len() <= 512);
+    assert!(direct.contains("RuntimeError: Error building extension"));
+    assert!(direct.contains(" ... "));
+    assert!(direct.contains("csrc/fused_adam.cu(42): error:"));
+    assert!(direct.contains("TAIL_ERROR_SENTINEL"));
+
+    let exp_id = ExperimentId::new("exp_c18_long_fatal_head_tail")?;
+    let compression = CompressionStats::from_totals(
+        u64::try_from(long_fatal.len()).unwrap_or(0),
+        u64::try_from(long_fatal.len()).unwrap_or(0),
+        true,
+    );
+    let long_other_stderr =
+        format!("nvcc_driver_stderr_prefix{include_flags} OTHER_STDERR_TAIL_SENTINEL");
+    let long_context_stdout =
+        format!("stdout_context_prefix{include_flags} CONTEXT_STDOUT_TAIL_SENTINEL");
+    let chunks = vec![
+        LogChunkRecord {
+            chunk_id: 1,
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stderr,
+            seq: 1,
+            raw_bytes: long_fatal.len(),
+            compacted_bytes: long_fatal.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: true,
+            content_text: long_fatal,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_800_001,
+        },
+        LogChunkRecord {
+            chunk_id: 2,
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stderr,
+            seq: 2,
+            raw_bytes: long_other_stderr.len(),
+            compacted_bytes: long_other_stderr.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: long_other_stderr,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_800_002,
+        },
+        LogChunkRecord {
+            chunk_id: 3,
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq: 3,
+            raw_bytes: long_context_stdout.len(),
+            compacted_bytes: long_context_stdout.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: long_context_stdout,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_800_003,
+        },
+    ];
+
+    let summary = assemble_summary(SummaryAssemblyInput {
+        exp_id: &exp_id,
+        compression: &compression,
+        chunks: &chunks,
+        metric_records: &[],
+        artifact_ref: None,
+        line_limit: 8,
+        metric_limit: 4,
+        max_data_bytes: Some(3_000),
+    });
+
+    let fatal_view = summary
+        .log_lines
+        .iter()
+        .find(|line| line.text.contains("RuntimeError: Error building extension"))
+        .ok_or("missing head+tail fatal summary line")?;
+    assert!(fatal_view.text.len() <= 512);
+    assert!(fatal_view.text.contains(" ... "));
+    assert!(fatal_view.text.contains("TAIL_ERROR_SENTINEL"));
+
+    let other_stderr_view = summary
+        .log_lines
+        .iter()
+        .find(|line| line.text.contains("nvcc_driver_stderr_prefix"))
+        .ok_or("missing head+tail other stderr summary line")?;
+    assert!(other_stderr_view.text.len() <= 512);
+    assert!(other_stderr_view.text.contains(" ... "));
+    assert!(
+        other_stderr_view
+            .text
+            .contains("OTHER_STDERR_TAIL_SENTINEL")
+    );
+
+    let context_view = summary
+        .log_lines
+        .iter()
+        .find(|line| line.text.contains("stdout_context_prefix"))
+        .ok_or("missing context stdout summary line")?;
+    assert!(context_view.text.len() <= 256);
+    assert!(!context_view.text.contains("CONTEXT_STDOUT_TAIL_SENTINEL"));
+    Ok(())
+}
+
+#[test]
+fn truncate_fatal_line_head_tail_preserves_multibyte_utf8_and_small_budget_fallback() {
+    let mut middle = String::new();
+    for _ in 0..85 {
+        middle.push_str("\u{6838}\u{5fc3}\u{7f16}\u{8bd1}\u{1f525}\u{1f680}");
+    }
+    let long_utf8 = format!(
+        "RuntimeError: \u{5934}\u{90e8}\u{6807}\u{8bb0}\u{1f6a8} {middle} \u{5c3e}\u{90e8}\u{9519}\u{8bef}\u{1f4a5}UTF8_TAIL_SENTINEL"
+    );
+    assert!(long_utf8.len() >= 1_200);
+
+    let truncated_512 = truncate_fatal_line_head_tail(&long_utf8, 512);
+    assert!(truncated_512.len() <= 512);
+    assert!(truncated_512.contains("RuntimeError: \u{5934}\u{90e8}\u{6807}\u{8bb0}\u{1f6a8}"));
+    assert!(truncated_512.contains(" ... "));
+    assert!(truncated_512.contains("\u{5c3e}\u{90e8}\u{9519}\u{8bef}\u{1f4a5}UTF8_TAIL_SENTINEL"));
+
+    for budget in (64..=96).chain(500..=520) {
+        let clipped = truncate_fatal_line_head_tail(&long_utf8, budget);
+        assert!(clipped.len() <= budget);
+        assert!(clipped.contains(" ... "));
+    }
+
+    for small_budget in [0usize, 1, 2, 3, 4, 15, 32, 63] {
+        let clipped = truncate_fatal_line_head_tail(&long_utf8, small_budget);
+        assert!(clipped.len() <= small_budget);
+        assert_eq!(clipped, truncate_utf8_bytes(&long_utf8, small_budget));
+        assert!(!clipped.contains(" ... "));
+    }
+
+    let short = "RuntimeError: \u{77ed}\u{9519}\u{8bef}\u{1f525}";
+    assert_eq!(truncate_fatal_line_head_tail(short, short.len()), short);
+    assert_eq!(truncate_fatal_line_head_tail(short, 128), short);
+}
+
+#[test]
+fn archive_fatal_lines_survive_distinct_teardown_chatter_in_assemble_summary()
+-> Result<(), Box<dyn Error>> {
+    let exp_id = ExperimentId::new("exp_c18_archive_fatal_parity")?;
+    let mut teardown_block = String::from("tar: Error is not recoverable: exiting now\n");
+    for idx in 1..=20u32 {
+        teardown_block.push_str(&format!(
+            "teardown cleanup step {idx:02}: releasing staging handle shard_{idx:02}\n"
+        ));
+    }
+    let compression = CompressionStats::from_totals(
+        u64::try_from(teardown_block.len()).unwrap_or(0),
+        u64::try_from(teardown_block.len()).unwrap_or(0),
+        true,
+    );
+    let chunk = LogChunkRecord {
+        chunk_id: 1,
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: teardown_block.len(),
+        compacted_bytes: teardown_block.len(),
+        raw_line_count: teardown_block.lines().count(),
+        compacted_line_count: teardown_block.lines().count(),
+        has_fatal_trace: false,
+        content_text: teardown_block,
+        artifact_ref: None,
+        created_at_ms: 1_700_000_810_001,
+    };
+
+    let summary = assemble_summary(SummaryAssemblyInput {
+        exp_id: &exp_id,
+        compression: &compression,
+        chunks: &[chunk],
+        metric_records: &[],
+        artifact_ref: None,
+        line_limit: 8,
+        metric_limit: 4,
+        max_data_bytes: Some(2_000),
+    });
+    assert!(
+        summary
+            .log_lines
+            .iter()
+            .any(|line| line.text == "tar: Error is not recoverable: exiting now")
+    );
+
+    for archive_fatal in [
+        "gzip: stdin: unexpected end of file",
+        "unzip: cannot find zipfile directory in one of dataset.zip",
+        "archive_tool: Corrupt Archive detected while unpacking shard_07.tar.gz",
+    ] {
+        let mut content = format!("{archive_fatal}\n");
+        for idx in 1..=20u32 {
+            content.push_str(&format!("post_unpack_cleanup_line_{idx:02}: status=done\n"));
+        }
+        let c = LogChunkRecord {
+            chunk_id: 2,
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq: 2,
+            raw_bytes: content.len(),
+            compacted_bytes: content.len(),
+            raw_line_count: content.lines().count(),
+            compacted_line_count: content.lines().count(),
+            has_fatal_trace: false,
+            content_text: content,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_810_002,
+        };
+        let out = assemble_summary(SummaryAssemblyInput {
+            exp_id: &exp_id,
+            compression: &compression,
+            chunks: &[c],
+            metric_records: &[],
+            artifact_ref: None,
+            line_limit: 6,
+            metric_limit: 4,
+            max_data_bytes: Some(2_000),
+        });
+        assert!(
+            out.log_lines.iter().any(|line| line.text == archive_fatal),
+            "expected archive fatal line to survive teardown chatter: {archive_fatal}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_query_metrics_trims_and_skips_blank_metric_names() -> Result<(), Box<dyn Error>>
+{
+    let store = InMemoryStore::new();
+    store.ensure_workspace(&siftrun_core::WorkspaceRecord {
+        workspace_id: WorkspaceId::new("lab_ws")?,
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_700_000_820_000,
+        updated_at_ms: 1_700_000_820_000,
+    })?;
+    let exp_id = ExperimentId::new("exp_c18_trimmed_metric_names")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "c18_trimmed_metric_names")?;
+    store.record_metrics(
+        &exp_id,
+        1,
+        1_700_000_820_001,
+        &[
+            ExtractedMetric {
+                name: "train/loss".to_owned(),
+                step: Some(10),
+                epoch: Some(1),
+                value_f64: Some(0.42),
+                special_value: None,
+                unit: None,
+                is_anomaly: false,
+            },
+            ExtractedMetric {
+                name: "val/acc@1".to_owned(),
+                step: Some(10),
+                epoch: Some(1),
+                value_f64: Some(0.91),
+                special_value: None,
+                unit: None,
+                is_anomaly: false,
+            },
+            ExtractedMetric {
+                name: "lr".to_owned(),
+                step: Some(10),
+                epoch: Some(1),
+                value_f64: Some(0.001),
+                special_value: None,
+                unit: None,
+                is_anomaly: false,
+            },
+        ],
+    )?;
+
+    let padded = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["  Train/Loss ".to_owned(), " Val/Acc@1 ".to_owned()]),
+        limit: 10,
+    })?;
+    let padded_names: Vec<&str> = padded.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(padded_names, vec!["train/loss", "val/acc@1"]);
+
+    let mixed_blank = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec![
+            "   ".to_owned(),
+            "  Train/Loss ".to_owned(),
+            "\t\n".to_owned(),
+        ]),
+        limit: 10,
+    })?;
+    let mixed_names: Vec<&str> = mixed_blank.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(mixed_names, vec!["train/loss"]);
+
+    let all_blank = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["  ".to_owned(), "\t".to_owned()]),
+        limit: 10,
+    })?;
+    assert!(all_blank.is_empty());
+
+    let empty = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(Vec::new()),
+        limit: 10,
+    })?;
+    assert!(empty.is_empty());
+
+    let unfiltered = store.query_metrics(&MetricQuery {
+        exp_id,
+        names: None,
+        limit: 10,
+    })?;
+    assert_eq!(unfiltered.len(), 3);
+
     Ok(())
 }

@@ -789,9 +789,20 @@ impl ExperimentStore for InMemoryStore {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
-        if query.names.as_ref().is_some_and(Vec::is_empty) {
-            return Ok(Vec::new());
-        }
+        let allowed_names: Option<Vec<&str>> = match query.names.as_deref() {
+            Some(names) => {
+                let trimmed: Vec<&str> = names
+                    .iter()
+                    .map(|name| name.trim())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                if trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let guard = lock_guard(&self.state);
         let max_items = usize::try_from(query.limit).unwrap_or(usize::MAX);
         let items: Vec<MetricRecord> = guard
@@ -801,9 +812,9 @@ impl ExperimentStore for InMemoryStore {
             .unwrap_or_default()
             .into_iter()
             .filter(|metric| {
-                query.names.as_ref().is_none_or(|allowed| {
+                allowed_names.as_ref().is_none_or(|allowed| {
                     allowed.iter().any(|name| {
-                        name == &metric.name || name.to_ascii_lowercase() == metric.name
+                        *name == metric.name || name.to_ascii_lowercase() == metric.name
                     })
                 })
             })
