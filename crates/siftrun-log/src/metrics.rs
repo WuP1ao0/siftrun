@@ -355,26 +355,8 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             }
         }
 
-        if !feats.has_eq_or_colon {
-            if !is_system_error_kv_skip_line(trimmed)
-                && !(feats.has_percent && is_incomplete_progress_bar_line(trimmed))
-            {
-                let ep = if feats.has_lbracket {
-                    parse_bracketed_coords(trimmed)
-                        .epoch
-                        .or_else(|| extract_bare_coord(trimmed, b"epoch"))
-                } else {
-                    extract_bare_coord(trimmed, b"epoch")
-                };
-                if let Some(ep) = ep {
-                    banner_epoch = Some(ep);
-                }
-            }
-            prev_fast_skip_line = Some(trimmed);
-            continue;
-        }
-
-        if feats.pipe_count >= 2
+        if feats.has_eq_or_colon
+            && feats.pipe_count >= 2
             && let Some((pipe_metrics, line_epoch)) =
                 try_extract_pipe_kv_line(trimmed, banner_epoch, feats.has_percent)
         {
@@ -393,6 +375,42 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
                 );
             }
             prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
+        if feats.pipe_count >= 1
+            && let Some((fairseq_metrics, _)) =
+                try_extract_fairseq_pipe_line(trimmed, banner_epoch, feats.has_percent)
+        {
+            let can_skip = !has_conflicting_same_name_uncoord(&fairseq_metrics);
+            for metric in fairseq_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
+        if !feats.has_eq_or_colon {
+            if !is_system_error_kv_skip_line(trimmed)
+                && !(feats.has_percent && is_incomplete_progress_bar_line(trimmed))
+            {
+                let ep = if feats.has_lbracket {
+                    parse_bracketed_coords(trimmed)
+                        .epoch
+                        .or_else(|| extract_bare_coord(trimmed, b"epoch"))
+                } else {
+                    extract_bare_coord(trimmed, b"epoch")
+                };
+                if let Some(ep) = ep {
+                    banner_epoch = Some(ep);
+                }
+            }
+            prev_fast_skip_line = Some(trimmed);
             continue;
         }
 
@@ -767,7 +785,7 @@ fn try_extract_pipe_kv_line(
 ) -> Option<(Vec<ExtractedMetric>, Option<i64>)> {
     if is_system_error_kv_skip_line(line)
         || starts_with_error_class_prefix(line)
-        || (has_percent && is_incomplete_progress_bar_line(line))
+        || (has_percent && has_progress_bar_marker(line))
     {
         return None;
     }
@@ -847,6 +865,142 @@ fn try_extract_pipe_kv_line(
     }
 
     Some((metrics, line_epoch))
+}
+
+fn try_extract_fairseq_pipe_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+    has_percent: bool,
+) -> Option<(Vec<ExtractedMetric>, Option<i64>)> {
+    if is_system_error_kv_skip_line(line)
+        || starts_with_error_class_prefix(line)
+        || (has_percent && has_progress_bar_marker(line))
+    {
+        return None;
+    }
+
+    let mut line_epoch: Option<i64> = None;
+    let mut line_step: Option<i64> = None;
+    let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
+    let mut key_buf = [0u8; 64];
+
+    for raw_seg in line.split('|') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() || seg.contains(':') || seg.contains('=') {
+            continue;
+        }
+        let mut tokens = seg.split_ascii_whitespace();
+        let Some(raw_key) = tokens.next() else {
+            continue;
+        };
+        let Some(raw_val) = tokens.next() else {
+            continue;
+        };
+        if tokens.next().is_some() || raw_key.len() < 2 || raw_key.len() > 64 {
+            continue;
+        }
+        let key_lower = lowercase_ascii_into(raw_key.as_bytes(), &mut key_buf);
+        if key_lower == "epoch" {
+            if let Some(coord) = parse_fairseq_coord_int(raw_val) {
+                line_epoch = Some(coord);
+            }
+            continue;
+        }
+        if key_lower == "step" || key_lower == "num_updates" {
+            if let Some(coord) = parse_fairseq_coord_int(raw_val) {
+                line_step = Some(coord);
+            }
+            continue;
+        }
+        if is_known_fairseq_metric_key(key_lower)
+            && let Some(parsed) = parse_metric_value(raw_val)
+        {
+            raw_pairs.push((key_lower.to_owned(), parsed));
+        }
+    }
+
+    let has_coord = line_epoch.is_some() || line_step.is_some();
+    if raw_pairs.len() < 2 && !(has_coord && !raw_pairs.is_empty()) {
+        return None;
+    }
+
+    let effective_epoch = line_epoch.or(banner_epoch);
+    let mut metrics = Vec::with_capacity(raw_pairs.len());
+    for (name, parsed) in raw_pairs {
+        metrics.push(build_metric(name, line_step, effective_epoch, parsed));
+    }
+
+    Some((metrics, line_epoch))
+}
+
+fn parse_fairseq_coord_int(token: &str) -> Option<i64> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<i64>().ok()
+}
+
+fn is_known_fairseq_metric_key(key: &str) -> bool {
+    matches!(
+        key,
+        "loss"
+            | "nll_loss"
+            | "ppl"
+            | "accuracy"
+            | "acc"
+            | "bleu"
+            | "wer"
+            | "cer"
+            | "f1"
+            | "rouge"
+            | "gnorm"
+            | "grad_norm"
+            | "lr"
+            | "wps"
+            | "ups"
+            | "wpb"
+            | "bsz"
+            | "clip"
+            | "best_loss"
+            | "best_bleu"
+            | "best_accuracy"
+            | "val_loss"
+            | "train_loss"
+            | "eval_loss"
+    )
+}
+
+fn looks_like_fairseq_pipe_cells(cells: &[&str]) -> bool {
+    let mut has_coord = false;
+    let mut metric_count = 0usize;
+    let mut key_buf = [0u8; 64];
+
+    for &seg in cells {
+        if seg.is_empty() || seg.contains(':') || seg.contains('=') {
+            continue;
+        }
+        let mut tokens = seg.split_ascii_whitespace();
+        let Some(raw_key) = tokens.next() else {
+            continue;
+        };
+        let Some(raw_val) = tokens.next() else {
+            continue;
+        };
+        if tokens.next().is_some() || raw_key.len() < 2 || raw_key.len() > 64 {
+            continue;
+        }
+        let key_lower = lowercase_ascii_into(raw_key.as_bytes(), &mut key_buf);
+        if key_lower == "epoch" || key_lower == "step" || key_lower == "num_updates" {
+            if parse_fairseq_coord_int(raw_val).is_some() {
+                has_coord = true;
+            }
+        } else if is_known_fairseq_metric_key(key_lower) && parse_metric_value(raw_val).is_some() {
+            metric_count += 1;
+        }
+    }
+
+    metric_count >= 2 || (has_coord && metric_count >= 1)
 }
 
 fn split_single_pipe_kv(seg: &str) -> Option<(&str, &str)> {
@@ -1011,6 +1165,9 @@ fn is_exploding_metric(name: &str, value: f64) -> bool {
 enum ActiveTableState {
     Horizontal(Vec<TableHeaderCol>),
     VerticalKv,
+    HierarchicalKv {
+        section: String,
+    },
     TaskMetricValue {
         col_count: usize,
         task_col: usize,
@@ -1209,6 +1366,43 @@ fn try_parse_table_line(
         return Some(out);
     }
 
+    if let Some(ActiveTableState::HierarchicalKv { section }) = active_table.as_mut()
+        && cells.len() == 2
+    {
+        if let Some(next_section) = parse_hierarchical_section_row(&cells) {
+            *section = next_section;
+            return Some(Vec::new());
+        }
+        if let Some(val) = parse_metric_value(cells[1]) {
+            let mut out = Vec::new();
+            let key_lower = cells[0].to_ascii_lowercase();
+            if is_valid_metric_key(&key_lower) {
+                let full_name = format!("{section}{key_lower}");
+                if !is_ignored_key(&full_name) && is_valid_metric_key(&full_name) {
+                    out.push(build_metric(full_name, None, banner_epoch, val));
+                }
+            }
+            return Some(out);
+        }
+        if is_vertical_kv_table_header(&cells) {
+            *active_table = Some(ActiveTableState::VerticalKv);
+            return Some(Vec::new());
+        }
+        if is_non_metric_2col_header(&cells) {
+            *active_table = Some(ActiveTableState::Ignored { cols: 2 });
+            return Some(Vec::new());
+        }
+        if let Some(headers) = parse_table_header_row(&cells)
+            && headers
+                .iter()
+                .any(|h| is_step_key(&h.name) || is_epoch_key(&h.name))
+        {
+            *active_table = Some(ActiveTableState::Horizontal(headers));
+            return Some(Vec::new());
+        }
+        return Some(Vec::new());
+    }
+
     match active_table.as_ref() {
         Some(ActiveTableState::Ignored { cols }) if cells.len() == *cols => {
             return Some(Vec::new());
@@ -1318,6 +1512,11 @@ fn try_parse_table_line(
         _ => {}
     }
 
+    if let Some(section) = parse_hierarchical_section_row(&cells) {
+        *active_table = Some(ActiveTableState::HierarchicalKv { section });
+        return Some(Vec::new());
+    }
+
     if is_vertical_kv_table_header(&cells) {
         *active_table = Some(ActiveTableState::VerticalKv);
         return Some(Vec::new());
@@ -1333,12 +1532,45 @@ fn try_parse_table_line(
         return Some(Vec::new());
     }
 
+    let starts_with_table_bar = line.trim().chars().next().is_some_and(is_table_bar_char);
+    if !starts_with_table_bar && looks_like_fairseq_pipe_cells(&cells) {
+        return None;
+    }
+
     if let Some(headers) = parse_table_header_row(&cells) {
         *active_table = Some(ActiveTableState::Horizontal(headers));
         return Some(Vec::new());
     }
 
     None
+}
+
+fn parse_hierarchical_section_row(cells: &[&str]) -> Option<String> {
+    if cells.len() != 2 || !cells[1].is_empty() {
+        return None;
+    }
+    let prefix = cells[0].strip_suffix('/')?;
+    if prefix.is_empty() || prefix.len() > 32 {
+        return None;
+    }
+    let mut seg_count = 0usize;
+    for seg in prefix.split('/') {
+        seg_count += 1;
+        if seg.is_empty() || seg_count > 2 {
+            return None;
+        }
+        let bytes = seg.as_bytes();
+        if !bytes[0].is_ascii_alphabetic() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return None;
+        }
+    }
+    Some(format!("{}/", prefix.to_ascii_lowercase()))
 }
 
 #[inline]
@@ -3352,7 +3584,15 @@ fn is_epoch_key(key: &str) -> bool {
     key == "epoch"
 }
 
+fn has_progress_bar_marker(line: &str) -> bool {
+    matches_progress_bar(line, false)
+}
+
 fn is_incomplete_progress_bar_line(line: &str) -> bool {
+    matches_progress_bar(line, true)
+}
+
+fn matches_progress_bar(line: &str, incomplete_only: bool) -> bool {
     let bytes = line.as_bytes();
     let mut search_from = 0usize;
     while let Some(rel) = line[search_from..].find("%|") {
@@ -3370,7 +3610,11 @@ fn is_incomplete_progress_bar_line(line: &str) -> bool {
                 if boundary_ok
                     && d_start < pct_pos
                     && let Ok(pct) = line[d_start..pct_pos].parse::<u32>()
-                    && pct < 100
+                    && if incomplete_only {
+                        pct < 100
+                    } else {
+                        pct <= 100
+                    }
                 {
                     return true;
                 }
@@ -3552,7 +3796,13 @@ fn is_ignored_key(key: &str) -> bool {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::IGNORED_KEYS;
+    use std::error::Error;
+
+    use super::{IGNORED_KEYS, extract_metrics, has_progress_bar_marker};
+
+    fn approx_eq(actual: f64, expected: f64, tol: f64) -> bool {
+        (actual - expected).abs() <= tol
+    }
 
     #[test]
     fn ignored_keys_table_is_strictly_sorted() {
@@ -3564,5 +3814,100 @@ mod unit_tests {
                 pair[1]
             );
         }
+    }
+
+    #[test]
+    fn detects_progress_bar_markers_including_100_percent_and_prevents_pipe_kv_hijack()
+    -> Result<(), Box<dyn Error>> {
+        let line = "Epoch 2: 100%|####################| 2500/2500 [00:02<00:00, val_acc=91.42%]"
+            .to_owned();
+        assert!(has_progress_bar_marker(&line));
+
+        let metrics = extract_metrics(&[line]);
+        assert_eq!(metrics.len(), 1);
+        let val_acc = metrics
+            .iter()
+            .find(|m| m.name == "val_acc")
+            .ok_or("missing val_acc from 100% tqdm line")?;
+        assert_eq!(val_acc.epoch, Some(2));
+        assert_eq!(val_acc.unit.as_deref(), Some("%"));
+        assert!(approx_eq(val_acc.value_f64.ok_or("finite")?, 91.42, 1e-6));
+        assert!(!metrics.iter().any(|m| m.name == "epoch_2"));
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_stable_baselines3_hierarchical_kv_table_and_resets_on_dash_border()
+    -> Result<(), Box<dyn Error>> {
+        let lines: Vec<String> = vec![
+            "---------------------------------",
+            "| rollout/           |          |",
+            "|    ep_len_mean     | 200      |",
+            "|    ep_rew_mean     | 185.4    |",
+            "| time/              |          |",
+            "|    fps             | 412      |",
+            "|    total_timesteps | 50000    |",
+            "| train/             |          |",
+            "|    approx_kl       | 0.0124   |",
+            "|    loss            | 0.482    |",
+            "|    value_loss      | 1.23     |",
+            "---------------------------------",
+            "| stray_key          | 999      |",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let metrics = extract_metrics(&lines);
+        let expected = [
+            ("rollout/ep_len_mean", 200.0),
+            ("rollout/ep_rew_mean", 185.4),
+            ("time/fps", 412.0),
+            ("time/total_timesteps", 50000.0),
+            ("train/approx_kl", 0.0124),
+            ("train/loss", 0.482),
+            ("train/value_loss", 1.23),
+        ];
+
+        assert_eq!(metrics.len(), expected.len());
+        for (name, val) in expected {
+            let m = metrics
+                .iter()
+                .find(|m| m.name == name)
+                .ok_or_else(|| format!("missing SB3 metric {name}"))?;
+            assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
+        }
+        assert!(!metrics.iter().any(|m| m.name.contains("stray_key")));
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_fairseq_pipe_space_metrics_and_rejects_arbitrary_pipe_prose()
+    -> Result<(), Box<dyn Error>> {
+        let lines = vec![
+            "2026-01-01 12:00:00 | INFO | valid | epoch 003 | valid on 'valid' subset | loss 4.123 | nll_loss 3.851 | ppl 14.42 | bleu 34.81".to_owned(),
+            "2026-01-01 12:00:05 | INFO | server | workers 8 | port 8080 | queue 12".to_owned(),
+            "INFO | note | loss 1.23 | arbitrary single metric without coord".to_owned(),
+        ];
+
+        let metrics = extract_metrics(&lines);
+        let expected = [
+            ("loss", 4.123),
+            ("nll_loss", 3.851),
+            ("ppl", 14.42),
+            ("bleu", 34.81),
+        ];
+
+        assert_eq!(metrics.len(), expected.len());
+        for (name, val) in expected {
+            let m = metrics
+                .iter()
+                .find(|m| m.name == name)
+                .ok_or_else(|| format!("missing fairseq metric {name}"))?;
+            assert_eq!(m.epoch, Some(3));
+            assert_eq!(m.step, None);
+            assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
+        }
+        Ok(())
     }
 }

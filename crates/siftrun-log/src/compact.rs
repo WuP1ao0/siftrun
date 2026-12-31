@@ -462,6 +462,11 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     match bytes[0] {
+        b'+' | b'-'
+            if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) =>
+        {
+            return Some("<UV_INSTALL>");
+        }
         b'R' => {
             if trimmed.starts_with("Requirement already satisfied:") {
                 return Some("<PIP_SATISFIED>");
@@ -473,6 +478,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'C' => {
             if trimmed.starts_with("Collecting ") && !contains_error_or_failed(bytes) {
                 return Some("<PKG_DOWNLOAD>");
+            }
+            if trimmed.starts_with("Created wheel for ") && !contains_build_error_keyword(bytes) {
+                return Some("<PIP_WHEEL>");
             }
             if (trimmed.starts_with("Compiling ") || trimmed.starts_with("Checking "))
                 && contains_cargo_version_tag(bytes)
@@ -525,6 +533,10 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             {
                 return Some("<BUILD_STEP>");
             }
+            if trimmed.starts_with("Stored in directory: ") && !contains_build_error_keyword(bytes)
+            {
+                return Some("<PIP_WHEEL>");
+            }
         }
         b'G' if is_apt_get_line(bytes) && !contains_build_error_keyword(bytes) => {
             return Some("<APT_GET>");
@@ -532,8 +544,16 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'[' if is_prefixed_build_step(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<BUILD_STEP>");
         }
-        b'B' if is_bare_build_object_step(trimmed) && !contains_build_error_keyword(bytes) => {
-            return Some("<BUILD_STEP>");
+        b'B' if !contains_build_error_keyword(bytes) => {
+            if is_bare_build_object_step(trimmed) {
+                return Some("<BUILD_STEP>");
+            }
+            if trimmed.starts_with("Building wheel for ")
+                && !contains_ascii_ci(bytes, b"status 'error'")
+                && !contains_ascii_ci(bytes, b"status \"error\"")
+            {
+                return Some("<PIP_WHEEL>");
+            }
         }
         b'L' if is_bare_link_step(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<BUILD_STEP>");
@@ -541,10 +561,20 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'E' if trimmed.starts_with("Extracting ") && !contains_build_error_keyword(bytes) => {
             return Some("<EXTRACT_PKG>");
         }
+        b't' if trimmed.starts_with("test ")
+            && trimmed.trim_end().ends_with(" ... ok")
+            && !contains_build_error_keyword(bytes) =>
+        {
+            return Some("<TEST_PASS>");
+        }
         b'w' if trimmed.starts_with("warnings.warn(") => {
             return Some("<LIB_WARNING_CALL>");
         }
         _ => {}
+    }
+
+    if is_pytest_passing_line(trimmed) && !contains_build_error_keyword(bytes) {
+        return Some("<TEST_PASS>");
     }
 
     if is_third_party_warning_line(trimmed) {
@@ -552,6 +582,43 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_uv_install_package_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed
+        .strip_prefix("+ ")
+        .or_else(|| trimmed.strip_prefix("- "))
+    else {
+        return false;
+    };
+    let spec = rest.trim_end();
+    let Some((pkg, ver)) = spec.split_once("==") else {
+        return false;
+    };
+    if pkg.is_empty()
+        || ver.is_empty()
+        || spec.bytes().any(|b| b.is_ascii_whitespace())
+        || ver.contains("==")
+    {
+        return false;
+    }
+    pkg.as_bytes()[0].is_ascii_alphanumeric()
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && ver.as_bytes()[0].is_ascii_digit()
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!'))
+}
+
+fn is_pytest_passing_line(trimmed: &str) -> bool {
+    let trimmed_end = trimmed.trim_end();
+    if !trimmed_end.contains("::") {
+        return false;
+    }
+    let is_passed = trimmed_end.ends_with(" PASSED") || trimmed_end.contains(" PASSED [");
+    is_passed && !trimmed_end.contains("FAILED") && !trimmed_end.contains("ERROR")
 }
 
 fn contains_error_or_failed(bytes: &[u8]) -> bool {
@@ -1021,5 +1088,97 @@ mod tests {
 
         line_template_into("step=1 loss=2.1", &mut tmpl);
         assert_eq!(tmpl, "step=<N> loss=<N>");
+    }
+
+    #[test]
+    fn buckets_uv_wheel_pytest_and_cargo_test_pass_chatter_without_folding_failures_or_diffs() {
+        let mut tmpl = String::new();
+
+        line_template_into(" + torch==2.4.0", &mut tmpl);
+        assert_eq!(tmpl, "<UV_INSTALL>");
+
+        line_template_into(" + hydra-core==1.3.2", &mut tmpl);
+        assert_eq!(tmpl, "<UV_INSTALL>");
+
+        line_template_into(" - numpy==1.26.4", &mut tmpl);
+        assert_eq!(tmpl, "<UV_INSTALL>");
+
+        line_template_into(" + torch==2.4.0+cu121", &mut tmpl);
+        assert_eq!(tmpl, "<UV_INSTALL>");
+
+        line_template_into("+ return x + 1", &mut tmpl);
+        assert_ne!(tmpl, "<UV_INSTALL>");
+
+        line_template_into("- assert a == b", &mut tmpl);
+        assert_ne!(tmpl, "<UV_INSTALL>");
+
+        line_template_into("+ a==b", &mut tmpl);
+        assert_ne!(tmpl, "<UV_INSTALL>");
+
+        line_template_into(
+            "  Building wheel for flash-attn (pyproject.toml): started",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PIP_WHEEL>");
+
+        line_template_into(
+            "  Building wheel for flash-attn (pyproject.toml): finished with status 'done'",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PIP_WHEEL>");
+
+        line_template_into(
+            "  Created wheel for flash-attn: filename=flash_attn-1.0.0.whl size=42012",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PIP_WHEEL>");
+
+        line_template_into(
+            "  Stored in directory: /root/.cache/pip/wheels/ab/cd/ef/flash-attn",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PIP_WHEEL>");
+
+        line_template_into(
+            "  Building wheel for flash-attn (pyproject.toml): finished with status 'error'",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<PIP_WHEEL>");
+
+        line_template_into(
+            "tests/test_attention.py::test_flash_forward PASSED [  3%]",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<TEST_PASS>");
+
+        line_template_into("tests/test_error_paths.py::test_ok PASSED", &mut tmpl);
+        assert_eq!(tmpl, "<TEST_PASS>");
+
+        line_template_into(
+            "test attention::tests::flash_kernel_parity ... ok",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<TEST_PASS>");
+
+        line_template_into(
+            "FAILED tests/test_rope.py::test_rotary_emb - assert 0.42 == 0.85",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<TEST_PASS>");
+
+        line_template_into(
+            "ERROR tests/test_rope.py::test_rotary_emb PASSED [ 50%]",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<TEST_PASS>");
+
+        line_template_into("E       assert 0.42 == 0.85", &mut tmpl);
+        assert_ne!(tmpl, "<TEST_PASS>");
+
+        line_template_into(
+            "test attention::tests::flash_kernel_parity ... FAILED",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<TEST_PASS>");
     }
 }
