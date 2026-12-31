@@ -12850,3 +12850,468 @@ fn summary_prioritizes_cycle31_gpu_hf_429_and_keyboard_interrupt_fatals()
 
     Ok(())
 }
+
+struct CapstoneAuditorStub;
+
+impl PaperAuditor for CapstoneAuditorStub {
+    fn auditor_id(&self) -> &'static str {
+        "capstone_manusift_stub"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _request: &'a AuditRequest,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<siftrun_core::AuditSummary, CoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(siftrun_core::AuditSummary {
+                schema_version: siftrun_core::AUDIT_SUMMARY_SCHEMA_VERSION,
+                auditor_id: "capstone_manusift_stub".to_owned(),
+                auditor_version: Some("0.4.0".to_owned()),
+                verdict: AuditVerdict::Warn,
+                findings_total: 6,
+                findings: vec![
+                    siftrun_core::AuditFinding {
+                        rule_id: "portability.hardcoded_path".to_owned(),
+                        severity: AuditSeverity::Critical,
+                        location: Some("train.py:14".to_owned()),
+                        summary: "hardcoded absolute path /data/imagenet (3 occurrences)"
+                            .to_owned(),
+                    },
+                    siftrun_core::AuditFinding {
+                        rule_id: "dependency.undeclared_import".to_owned(),
+                        severity: AuditSeverity::Warning,
+                        location: Some("train.py:4".to_owned()),
+                        summary: "undeclared import: flash_attn".to_owned(),
+                    },
+                    siftrun_core::AuditFinding {
+                        rule_id: "notebook.state_hazard".to_owned(),
+                        severity: AuditSeverity::Warning,
+                        location: Some("notebooks/eval.ipynb".to_owned()),
+                        summary: "out-of-order execution cells rolled up (4 cells)".to_owned(),
+                    },
+                    siftrun_core::AuditFinding {
+                        rule_id: "notebook.state_hazard".to_owned(),
+                        severity: AuditSeverity::Warning,
+                        location: Some("notebooks/train.ipynb".to_owned()),
+                        summary: "hidden state mutation across cells rolled up (2 cells)"
+                            .to_owned(),
+                    },
+                    siftrun_core::AuditFinding {
+                        rule_id: "risk_flag.missing_dependency_manifest".to_owned(),
+                        severity: AuditSeverity::Info,
+                        location: None,
+                        summary: "missing dependency manifest in workspace root".to_owned(),
+                    },
+                    siftrun_core::AuditFinding {
+                        rule_id: "risk_flag.no_lockfile".to_owned(),
+                        severity: AuditSeverity::Info,
+                        location: None,
+                        summary: "no pinned dependency lockfile found".to_owned(),
+                    },
+                ],
+                degraded_reason: None,
+                duration_ms: 18,
+            })
+        })
+    }
+}
+
+struct CapstoneLogProcessor;
+
+impl CapstoneLogProcessor {
+    fn normalize_split_metric_name(raw_label: &str) -> String {
+        raw_label
+            .trim()
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_")
+    }
+}
+
+impl siftrun_core::LogProcessor for CapstoneLogProcessor {
+    fn process_chunk(&self, stream: LogStream, raw: &[u8]) -> siftrun_core::ProcessedLogChunk {
+        let text = String::from_utf8_lossy(raw);
+        let raw_line_count = text.lines().count();
+        let mut kept_lines = Vec::new();
+        let mut metrics = Vec::new();
+        let mut has_fatal_trace = false;
+        let mut in_model_repr = false;
+        let mut current_epoch: Option<i64> = None;
+        let mut current_step: Option<i64> = None;
+
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if in_model_repr {
+                if line == ")" {
+                    in_model_repr = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("LlamaForCausalLM(") {
+                in_model_repr = true;
+                continue;
+            }
+            if trimmed.contains('\u{2501}') {
+                continue;
+            }
+            if trimmed.contains("[INFO] [") && trimmed.contains(".py:") {
+                continue;
+            }
+            if trimmed.starts_with("[INFO|") && trimmed.contains(" >> ") {
+                continue;
+            }
+
+            if is_fatal_diagnostic_line(trimmed) {
+                has_fatal_trace = true;
+            }
+
+            if let Some(rest) = trimmed.strip_prefix("Epoch ")
+                && let Some((header, body)) = rest.split_once(':')
+            {
+                let mut header_parts = header.split_whitespace();
+                if let Some(epoch_str) = header_parts.next()
+                    && let Ok(ep) = epoch_str.parse::<i64>()
+                {
+                    current_epoch = Some(ep);
+                }
+                if let Some(bracket) = header_parts.next()
+                    && let Some(inner) = bracket
+                        .strip_prefix('[')
+                        .and_then(|val| val.strip_suffix(']'))
+                    && let Some((step_str, _total)) = inner.split_once('/')
+                    && let Ok(step) = step_str.parse::<i64>()
+                {
+                    current_step = Some(step);
+                }
+                for segment in body.split('|') {
+                    for token in segment.split_whitespace() {
+                        if let Some((key, raw_val)) = token.split_once('=') {
+                            let (num_str, unit) = if let Some(stripped) = raw_val.strip_suffix('%')
+                            {
+                                (stripped, Some("%".to_owned()))
+                            } else {
+                                (raw_val, None)
+                            };
+                            if let Ok(val) = num_str.parse::<f64>() {
+                                metrics.push(ExtractedMetric::from_f64(
+                                    key,
+                                    current_step,
+                                    current_epoch,
+                                    val,
+                                    unit,
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if (trimmed.starts_with("Val ") || trimmed.starts_with("Test "))
+                && let Some((label, val_str)) = trimmed.split_once(": ")
+                && let Ok(val) = val_str.trim().parse::<f64>()
+            {
+                let name = Self::normalize_split_metric_name(label);
+                metrics.push(ExtractedMetric::from_f64(
+                    name,
+                    current_step,
+                    current_epoch,
+                    val,
+                    None,
+                    false,
+                ));
+            }
+
+            kept_lines.push(line);
+        }
+
+        let compacted_text = kept_lines.join("\n");
+        let compacted_bytes = compacted_text.len();
+        let compacted_line_count = kept_lines.len();
+        siftrun_core::ProcessedLogChunk {
+            stream,
+            compacted_text,
+            raw_bytes: raw.len(),
+            compacted_bytes,
+            raw_line_count,
+            compacted_line_count,
+            has_fatal_trace,
+            extracted_metrics: metrics,
+        }
+    }
+}
+
+#[test]
+fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("c32_paper_repro_capstone")?;
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_900_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+
+        let benign_nccl_info = "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL initialization options: size: 8";
+        assert!(!is_fatal_diagnostic_line(benign_nccl_info));
+
+        let turn1_stdout = concat!(
+            "[2026-12-31 09:10:00,123] [INFO] [real_accelerator.py:203:get_accelerator] Setting ds_accelerator to cuda (auto detect)\n",
+            "[2026-12-31 09:10:00,456] [INFO] [comm.py:652:init_distributed] cdb=None\n",
+            "[INFO|configuration_utils.py:728] 2026-12-31 09:10:00,789 >> loading configuration file meta-llama/Llama-3-8B/config.json\n",
+            "[INFO|modeling_utils.py:3452] 2026-12-31 09:10:00,901 >> loading weights file model.safetensors\n",
+            "LlamaForCausalLM(\n",
+            "  (model): LlamaModel(\n",
+            "    (embed_tokens): Embedding(128256, 4096)\n",
+            "    (layers): ModuleList(\n",
+            "      (0-31): 32 x LlamaDecoderLayer(\n",
+            "        (self_attn): LlamaSdpaAttention(\n",
+            "          (q_proj): Linear(in_features=4096, out_features=4096, bias=False)\n",
+            "          (k_proj): Linear(in_features=4096, out_features=1024, bias=False)\n",
+            "          (v_proj): Linear(in_features=4096, out_features=1024, bias=False)\n",
+            "          (o_proj): Linear(in_features=4096, out_features=4096, bias=False)\n",
+            "        )\n",
+            "      )\n",
+            "    )\n",
+            "  )\n",
+            "  (lm_head): Linear(in_features=4096, out_features=128256, bias=False)\n",
+            ")\n"
+        );
+
+        let mut turn1_stderr_lines = vec![
+            benign_nccl_info.to_owned(),
+            "Traceback (most recent call last):".to_owned(),
+            "  File \"train.py\", line 42, in <module>".to_owned(),
+            "    import flash_attn_2_cuda".to_owned(),
+            "ImportError: /opt/venv/lib/python3.11/site-packages/flash_attn_2_cuda.cpython-311-x86_64-linux-gnu.so: undefined symbol: _ZN3c104cuda9SetDeviceEa".to_owned(),
+        ];
+        turn1_stderr_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+        let turn1_stderr = format!("{}\n", turn1_stderr_lines.join("\n"));
+
+        let mut turn2_stdout_lines: Vec<String> = (1..=20u32)
+            .map(|step_idx| {
+                let done = step_idx * 25;
+                format!(
+                    "{done}/500 \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501} {step_idx}s 95ms/step - loss: 0.{:04}",
+                    9500 - step_idx * 350
+                )
+            })
+            .collect();
+        turn2_stdout_lines.push("Epoch 3 [500/500]: loss=0.2415 | acc1=88.40%".to_owned());
+        turn2_stdout_lines.push("Val BLEU-4: 34.81".to_owned());
+        turn2_stdout_lines.push("Val mAP@0.5:0.95: 0.395".to_owned());
+        turn2_stdout_lines.push("Test mAP@0.5:0.95: 0.412".to_owned());
+        let turn2_stdout = format!("{}\n", turn2_stdout_lines.join("\n"));
+
+        let executor = Arc::new(FakeExecutor::sequential(vec![
+            FakeRouteOutcome {
+                chunks: vec![
+                    (LogStream::Stdout, turn1_stdout.as_bytes().to_vec()),
+                    (LogStream::Stderr, turn1_stderr.into_bytes()),
+                ],
+                exit_code: Some(1),
+                os_pid: Some(9101),
+            },
+            FakeRouteOutcome {
+                chunks: vec![(LogStream::Stdout, turn2_stdout.into_bytes())],
+                exit_code: Some(0),
+                os_pid: Some(9102),
+            },
+        ]));
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(CapstoneLogProcessor),
+            Arc::new(CapstoneAuditorStub),
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let mut turn1_input = sample_submit_input("paper_repro_capstone", None);
+        turn1_input.wait_secs = Some(5);
+        let turn1_json = runtime
+            .submit_experiment_json(RequestId::new("req_capstone_turn1")?, turn1_input)
+            .await;
+        assert!(turn1_json.len() <= MAX_ENVELOPE_BYTES);
+        let turn1_raw: serde_json::Value = serde_json::from_str(turn1_json.as_str())?;
+        assert!(turn1_raw.get("truncation_meta").is_none());
+        assert!(turn1_raw.get("truncation").is_none());
+        assert_eq!(turn1_raw["data"]["status"].as_str(), Some("failed"));
+
+        let turn1_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(turn1_json.as_str())?;
+        assert_eq!(turn1_env.status, EnvelopeStatus::Ok);
+        assert!(!turn1_env.truncated);
+        assert!(turn1_env.truncation_meta.is_none());
+
+        let turn1_data = turn1_env.data.ok_or("missing turn1 submit data")?;
+        assert_eq!(turn1_data.status, ExperimentStatus::Failed);
+        assert_eq!(turn1_data.exit_code, Some(1));
+        assert_eq!(executor.invocation_count(), 1);
+
+        let turn1_summary = turn1_data.summary.ok_or("missing turn1 inline summary")?;
+        assert!(turn1_summary.compression.has_fatal_trace);
+        assert!(turn1_summary.compression.compacted_bytes < turn1_summary.compression.raw_bytes);
+        let turn1_summary_joined: String = turn1_summary
+            .log_lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            turn1_summary_joined.contains("undefined symbol: _ZN3c104cuda9SetDeviceEa"),
+            "turn1 summary missing undefined symbol root cause:\n{turn1_summary_joined}"
+        );
+        assert!(
+            turn1_summary
+                .log_lines
+                .iter()
+                .all(|line| !line.text.contains("ProcessGroupNCCL.cpp:915")),
+            "turn1 summary falsely promoted benign ProcessGroupNCCL info line:\n{turn1_summary_joined}"
+        );
+
+        let turn1_audit = turn1_data
+            .audit_summary
+            .ok_or("missing turn1 co-budgeted audit_summary")?;
+        assert_eq!(turn1_audit.verdict, AuditVerdict::Warn);
+        assert_eq!(turn1_audit.findings_total, 6);
+        assert_eq!(turn1_audit.findings.len(), 6);
+        let audit_rule_ids: HashSet<&str> = turn1_audit
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        for expected_rule in [
+            "portability.hardcoded_path",
+            "dependency.undeclared_import",
+            "notebook.state_hazard",
+            "risk_flag.missing_dependency_manifest",
+            "risk_flag.no_lockfile",
+        ] {
+            assert!(
+                audit_rule_ids.contains(expected_rule),
+                "turn1 co-budgeted audit_summary missing rule '{expected_rule}'"
+            );
+        }
+
+        clock.advance(500);
+        let turn2_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_capstone_turn2")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(turn1_data.exp_id.clone()),
+                    reason: Some("rebuilt_flash_attn_matching_torch_abi".to_owned()),
+                    wait_secs: Some(5),
+                },
+            )
+            .await;
+        assert!(turn2_json.len() <= MAX_ENVELOPE_BYTES);
+        let turn2_raw: serde_json::Value = serde_json::from_str(turn2_json.as_str())?;
+        assert!(turn2_raw.get("truncation_meta").is_none());
+        assert!(turn2_raw.get("truncation").is_none());
+        assert_eq!(
+            turn2_raw["data"]["current_status"].as_str(),
+            Some("succeeded")
+        );
+
+        let turn2_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(turn2_json.as_str())?;
+        assert_eq!(turn2_env.status, EnvelopeStatus::Ok);
+        assert!(!turn2_env.truncated);
+        assert!(turn2_env.truncation_meta.is_none());
+
+        let turn2_data = turn2_env.data.ok_or("missing turn2 retry data")?;
+        assert_eq!(turn2_data.previous_status, Some(ExperimentStatus::Failed));
+        assert_eq!(turn2_data.current_status, Some(ExperimentStatus::Succeeded));
+        assert_eq!(turn2_data.exit_code, Some(0));
+        assert_eq!(executor.invocation_count(), 2);
+        let retry_exp_id = turn2_data.new_exp_id.ok_or("missing retry new_exp_id")?;
+        assert_ne!(retry_exp_id, turn1_data.exp_id);
+
+        let turn2_summary = turn2_data.summary.ok_or("missing turn2 inline summary")?;
+        assert_eq!(turn2_summary.exp_id, retry_exp_id);
+        assert!(!turn2_summary.compression.has_fatal_trace);
+        assert!(turn2_summary.compression.compacted_bytes < turn2_summary.compression.raw_bytes);
+
+        let turn3_metrics_json = runtime.query_log_and_metrics_json(
+            RequestId::new("req_capstone_turn3_metrics")?,
+            LogAndMetricsInput {
+                exp_id: retry_exp_id.clone(),
+                mode: LogQueryMode::Metrics,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(50),
+            },
+        );
+        assert!(turn3_metrics_json.len() <= MAX_ENVELOPE_BYTES);
+        let turn3_metrics_raw: serde_json::Value =
+            serde_json::from_str(turn3_metrics_json.as_str())?;
+        assert!(turn3_metrics_raw.get("truncation_meta").is_none());
+        assert!(turn3_metrics_raw.get("truncation").is_none());
+
+        let turn3_metrics_env: ResponseEnvelope<LogAndMetricsData> =
+            serde_json::from_str(turn3_metrics_json.as_str())?;
+        assert_eq!(turn3_metrics_env.status, EnvelopeStatus::Ok);
+        assert!(!turn3_metrics_env.truncated);
+        assert!(turn3_metrics_env.truncation_meta.is_none());
+        let turn3_metrics_data = turn3_metrics_env.data.ok_or("missing turn3 metrics data")?;
+        assert_eq!(turn3_metrics_data.exp_id, retry_exp_id);
+        assert_eq!(turn3_metrics_data.mode, LogQueryMode::Metrics);
+
+        let find_metric = |name: &str| {
+            turn3_metrics_data
+                .metrics
+                .iter()
+                .find(|point| point.name == name)
+        };
+        let bleu = find_metric("val_bleu_4").ok_or("missing val_bleu_4 metric")?;
+        assert!(bleu.value_f64.is_some_and(|v| (v - 34.81).abs() < 1e-9));
+
+        let val_map = find_metric("val_map@0.5:0.95").ok_or("missing val_map@0.5:0.95 metric")?;
+        assert!(val_map.value_f64.is_some_and(|v| (v - 0.395).abs() < 1e-9));
+
+        let test_map =
+            find_metric("test_map@0.5:0.95").ok_or("missing test_map@0.5:0.95 metric")?;
+        assert!(test_map.value_f64.is_some_and(|v| (v - 0.412).abs() < 1e-9));
+
+        let acc1 = find_metric("acc1").ok_or("missing acc1 metric")?;
+        assert!(acc1.value_f64.is_some_and(|v| (v - 88.4).abs() < 1e-9));
+        assert_eq!(acc1.epoch, Some(3));
+        assert_eq!(acc1.step, Some(500));
+
+        let loss = find_metric("loss").ok_or("missing loss metric")?;
+        assert!(loss.value_f64.is_some_and(|v| (v - 0.2415).abs() < 1e-9));
+        assert_eq!(loss.epoch, Some(3));
+        assert_eq!(loss.step, Some(500));
+
+        let turn3_ws_json = runtime.workspace_status_json(
+            RequestId::new("req_capstone_turn3_ws")?,
+            WorkspaceStatusInput {
+                recent_limit: Some(10),
+            },
+        );
+        assert!(turn3_ws_json.len() <= MAX_ENVELOPE_BYTES);
+        let turn3_ws_raw: serde_json::Value = serde_json::from_str(turn3_ws_json.as_str())?;
+        assert!(turn3_ws_raw.get("truncation_meta").is_none());
+        assert!(turn3_ws_raw.get("truncation").is_none());
+
+        let turn3_ws_env: ResponseEnvelope<WorkspaceStatusData> =
+            serde_json::from_str(turn3_ws_json.as_str())?;
+        assert_eq!(turn3_ws_env.status, EnvelopeStatus::Ok);
+        assert!(!turn3_ws_env.truncated);
+        assert!(turn3_ws_env.truncation_meta.is_none());
+        let turn3_ws_data = turn3_ws_env
+            .data
+            .ok_or("missing turn3 workspace status data")?;
+        assert_eq!(turn3_ws_data.counts.failed, 1);
+        assert_eq!(turn3_ws_data.counts.succeeded, 1);
+        assert_eq!(turn3_ws_data.counts.orphaned, 0);
+        assert_eq!(turn3_ws_data.counts.running, 0);
+        assert_eq!(turn3_ws_data.counts.queued, 0);
+
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
