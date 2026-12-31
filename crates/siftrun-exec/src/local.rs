@@ -21,7 +21,8 @@ use crate::path_guard::{
 };
 
 pub const STREAM_READ_BUFFER_BYTES: usize = 65_536;
-pub(crate) const DEFAULT_STREAM_ENV: [(&str, &str); 4] = [
+pub(crate) const DEFAULT_STREAM_ENV: [(&str, &str); 5] = [
+    ("DEBIAN_FRONTEND", "noninteractive"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("PIP_NO_INPUT", "1"),
     ("PYTHONIOENCODING", "utf-8"),

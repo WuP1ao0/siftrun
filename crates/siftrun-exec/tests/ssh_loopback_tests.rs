@@ -31,6 +31,7 @@ const AUTHORIZED_CLIENT_KEY_SEED: u8 = 0x33;
 const UNAUTHORIZED_CLIENT_KEY_SEED: u8 = 0x44;
 const HANG_READY_LINE: &str = "hang-stream-ready\n";
 const GRACEFUL_TERM_STDERR_LINE: &str = "graceful-term-flushed-stderr\n";
+const STDIN_EOF_OBSERVED_LINE: &str = "stdin-eof-observed\n";
 
 struct TempDirGuard {
     path: PathBuf,
@@ -138,6 +139,7 @@ struct ServerState {
     authorized_client_key: russh::keys::PublicKey,
     auth_attempts: AtomicUsize,
     exec_attempts: AtomicUsize,
+    channel_eof_count: AtomicUsize,
     signal_term_received: AtomicBool,
     signal_kill_received: AtomicBool,
     channel_closed: AtomicBool,
@@ -152,6 +154,7 @@ impl ServerState {
             authorized_client_key,
             auth_attempts: AtomicUsize::new(0),
             exec_attempts: AtomicUsize::new(0),
+            channel_eof_count: AtomicUsize::new(0),
             signal_term_received: AtomicBool::new(false),
             signal_kill_received: AtomicBool::new(false),
             channel_closed: AtomicBool::new(false),
@@ -166,6 +169,10 @@ impl ServerState {
 
     fn exec_attempts(&self) -> usize {
         self.exec_attempts.load(Ordering::SeqCst)
+    }
+
+    fn channel_eof_count(&self) -> usize {
+        self.channel_eof_count.load(Ordering::SeqCst)
     }
 
     fn signal_term_received(&self) -> bool {
@@ -244,6 +251,7 @@ struct LoopbackServerFactory {
 struct LoopbackSessionHandler {
     state: Arc<ServerState>,
     graceful_term_channels: HashSet<ChannelId>,
+    eof_waiting_channels: HashSet<ChannelId>,
 }
 
 impl Server for LoopbackServerFactory {
@@ -253,6 +261,7 @@ impl Server for LoopbackServerFactory {
         LoopbackSessionHandler {
             state: Arc::clone(&self.state),
             graceful_term_channels: HashSet::new(),
+            eof_waiting_channels: HashSet::new(),
         }
     }
 }
@@ -292,6 +301,21 @@ impl Handler for LoopbackSessionHandler {
     ) -> Result<(), Self::Error> {
         self.state.channel_closed.store(true, Ordering::SeqCst);
         self.state.termination_notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.state.channel_eof_count.fetch_add(1, Ordering::SeqCst);
+        if self.eof_waiting_channels.remove(&channel) {
+            session.data(channel, STDIN_EOF_OBSERVED_LINE.as_bytes().to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
         Ok(())
     }
 
@@ -383,6 +407,8 @@ impl Handler for LoopbackSessionHandler {
             session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
         } else if command.contains("SIFTRUN_TEST_HANG") {
             session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
+        } else if command.contains("SIFTRUN_TEST_WAIT_STDIN_EOF") {
+            self.eof_waiting_channels.insert(channel);
         } else if command.ends_with("&& exec -- './run.sh'") {
             session.data(channel, b"relative-exec-ok\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
@@ -931,7 +957,7 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .last_command()
             .ok_or("expected server to record default env command")?;
         assert!(default_cmd.contains(
-            "&& export GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
+            "&& export DEBIAN_FRONTEND='noninteractive' GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
         ));
 
         let mut override_env = BTreeMap::new();
@@ -960,7 +986,7 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .last_command()
             .ok_or("expected server to record override env command")?;
         assert!(override_cmd.contains(
-            "&& export CUSTOM_FLAG='enabled' GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='ascii' PYTHONUNBUFFERED='0' && exec --"
+            "&& export CUSTOM_FLAG='enabled' DEBIAN_FRONTEND='noninteractive' GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='ascii' PYTHONUNBUFFERED='0' && exec --"
         ));
         assert!(!override_cmd.contains("PYTHONUNBUFFERED='1'"));
         assert!(!override_cmd.contains("PYTHONIOENCODING='utf-8'"));
@@ -989,7 +1015,7 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .last_command()
             .ok_or("expected server to record partial override env command")?;
         assert!(partial_cmd.contains(
-            "&& export GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='0' && exec --"
+            "&& export DEBIAN_FRONTEND='noninteractive' GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='0' && exec --"
         ));
 
         let mut noninteractive_override_env = BTreeMap::new();
@@ -1024,10 +1050,45 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .last_command()
             .ok_or("expected server to record noninteractive override env command")?;
         assert!(noninteractive_override_cmd.contains(
-            "&& export GIT_TERMINAL_PROMPT='1' PIP_NO_INPUT='0' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
+            "&& export DEBIAN_FRONTEND='noninteractive' GIT_TERMINAL_PROMPT='1' PIP_NO_INPUT='0' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
         ));
         assert!(!noninteractive_override_cmd.contains("GIT_TERMINAL_PROMPT='0'"));
         assert!(!noninteractive_override_cmd.contains("PIP_NO_INPUT='1'"));
+
+        let mut debian_override_env = BTreeMap::new();
+        debian_override_env.insert("DEBIAN_FRONTEND".to_owned(), "readline".to_owned());
+        let debian_override_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_env_debian_override")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "runs".to_owned(),
+            command: vec!["runner".to_owned(), "SIFTRUN_TEST_STREAM_OK".to_owned()],
+            env: debian_override_env,
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let debian_override_sink = Arc::new(RecordingSink::default());
+        let debian_override_outcome = executor
+            .execute(
+                &debian_override_req,
+                CancelToken::new(),
+                debian_override_sink,
+            )
+            .await?;
+        assert_eq!(
+            debian_override_outcome.termination,
+            ExecTermination::Completed
+        );
+        assert_eq!(debian_override_outcome.exit_code, Some(0));
+        let debian_override_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record debian override env command")?;
+        assert!(debian_override_cmd.contains(
+            "&& export DEBIAN_FRONTEND='readline' GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
+        ));
+        assert!(!debian_override_cmd.contains("DEBIAN_FRONTEND='noninteractive'"));
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())
@@ -1394,6 +1455,50 @@ fn ssh_loopback_rejects_relative_executable_traversal_and_allows_in_workspace_re
             .ok_or("expected server to record sibling relative executable command")?;
         assert!(sibling_cmd.contains("cd -- '/workspace/remote/exp_sub'"));
         assert!(sibling_cmd.ends_with("&& exec -- '../shared/run.sh' 'SIFTRUN_TEST_STREAM_OK'"));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_sends_channel_eof_immediately_after_exec() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("stdin_eof")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+        let request = build_exec_request(
+            temp.path(),
+            "exp_ssh_stdin_eof",
+            "SIFTRUN_TEST_WAIT_STDIN_EOF",
+            5,
+        )?;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+
+        let start = Instant::now();
+        let outcome = executor
+            .execute(&request, CancelToken::new(), sink_dyn)
+            .await?;
+        let wall = start.elapsed();
+
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(sink.stdout_string(), STDIN_EOF_OBSERVED_LINE);
+        assert!(sink.stderr_string().is_empty());
+        assert_eq!(server.state().channel_eof_count(), 1);
+        assert!(wall < Duration::from_secs(3));
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())

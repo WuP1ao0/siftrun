@@ -1954,3 +1954,69 @@ fn local_executor_relative_missing_parent_returns_execution_failure_with_origina
     );
     Ok(())
 }
+
+#[test]
+fn local_executor_defaults_debian_frontend_noninteractive_and_honors_overrides()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("debian_frontend_env")?;
+    let executor = LocalExecutor::new();
+    let command = build_read_two_env_vars_command("DEBIAN_FRONTEND", "GIT_TERMINAL_PROMPT");
+
+    let default_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_debian_default")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let default_sink = Arc::new(RecordingSink::default());
+    let default_outcome =
+        rt.block_on(executor.execute(&default_req, CancelToken::new(), default_sink.clone()))?;
+    assert_eq!(default_outcome.termination, ExecTermination::Completed);
+    assert_eq!(default_outcome.exit_code, Some(0));
+    assert_eq!(default_sink.stdout_string(), "noninteractive|0");
+
+    let mut override_env = BTreeMap::new();
+    override_env.insert("DEBIAN_FRONTEND".to_owned(), "readline".to_owned());
+    let override_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_debian_override")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: override_env,
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let override_sink = Arc::new(RecordingSink::default());
+    let override_outcome =
+        rt.block_on(executor.execute(&override_req, CancelToken::new(), override_sink.clone()))?;
+    assert_eq!(override_outcome.termination, ExecTermination::Completed);
+    assert_eq!(override_outcome.exit_code, Some(0));
+    assert_eq!(override_sink.stdout_string(), "readline|0");
+
+    #[cfg(windows)]
+    {
+        let mut lower_env = BTreeMap::new();
+        lower_env.insert("debian_frontend".to_owned(), "readline".to_owned());
+        let lower_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_debian_win_case")?,
+            workspace_root: workspace.path().to_path_buf(),
+            cwd_rel: ".".to_owned(),
+            command,
+            env: lower_env,
+            target: ExecTargetSpec::Local,
+            timeout_secs: 30,
+        };
+        let lower_sink = Arc::new(RecordingSink::default());
+        let lower_outcome =
+            rt.block_on(executor.execute(&lower_req, CancelToken::new(), lower_sink.clone()))?;
+        assert_eq!(lower_outcome.termination, ExecTermination::Completed);
+        assert_eq!(lower_outcome.exit_code, Some(0));
+        assert_eq!(lower_sink.stdout_string(), "readline|0");
+    }
+
+    Ok(())
+}

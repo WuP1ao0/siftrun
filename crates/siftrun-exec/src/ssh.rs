@@ -774,6 +774,8 @@ async fn execute_ssh(
         }
     }
 
+    let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.eof()).await;
+
     let mut exit_code: Option<i32> = None;
     let mut termination = ExecTermination::Completed;
     let mut deadline_sleep = pin!(tokio::time::sleep_until(total_deadline));
