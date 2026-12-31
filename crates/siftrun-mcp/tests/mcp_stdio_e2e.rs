@@ -1256,3 +1256,95 @@ fn mcp_stdio_wait_secs_contract_and_compact_json_metrics() -> Result<(), Box<dyn
     assert!(max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }
+
+#[test]
+fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
+-> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("default_local_target")?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert!(
+        list_result_json.len() <= MAX_TOOLS_LIST_BYTES,
+        "tools/list serialized bytes {} exceeded {}B",
+        list_result_json.len(),
+        MAX_TOOLS_LIST_BYTES
+    );
+    let tools = list_result["tools"]
+        .as_array()
+        .ok_or("tools/list result.tools is not an array")?;
+    let exp_submit_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("exp_submit"))
+        .ok_or("missing exp_submit in tools/list")?;
+    let submit_required = exp_submit_tool["inputSchema"]
+        .get("required")
+        .and_then(Value::as_array)
+        .ok_or("exp_submit missing required array")?;
+    assert!(submit_required.contains(&json!("name")));
+    assert!(submit_required.contains(&json!("command")));
+    assert!(!submit_required.contains(&json!("target")));
+    assert_eq!(submit_required.len(), 2);
+    let target_variants = exp_submit_tool["inputSchema"]["properties"]["target"]["oneOf"]
+        .as_array()
+        .ok_or("exp_submit target missing oneOf variants")?;
+    assert_eq!(target_variants.len(), 2);
+
+    let (submit_env, submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "e2e_default_local_target",
+            "command": build_noisy_metrics_command(),
+            "wait_secs": 10,
+            "run_audit": false
+        }),
+    )?;
+    assert!(
+        !submit_err,
+        "exp_submit without target failed: {submit_env}"
+    );
+    assert_eq!(submit_env["status"], json!("ok"));
+    assert_eq!(submit_env["data"]["status"], json!("succeeded"));
+    assert_eq!(submit_env["data"]["exit_code"], json!(0));
+    assert_eq!(submit_env["data"]["deduplicated"], json!(false));
+
+    let summary = submit_env["data"]["summary"]
+        .as_object()
+        .ok_or("exp_submit response missing inline summary")?;
+    assert!(
+        summary
+            .get("compression")
+            .and_then(|c| c.get("raw_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        summary
+            .get("artifact_ref")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    );
+    let metrics = summary
+        .get("metrics")
+        .and_then(Value::as_array)
+        .ok_or("inline summary missing metrics array")?;
+    let loss_val = metrics
+        .iter()
+        .find(|m| m["name"] == json!("loss"))
+        .and_then(|m| m["value_f64"].as_f64())
+        .ok_or("inline summary missing loss metric")?;
+    assert!((loss_val - 0.412).abs() <= 1e-6);
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(
+        exit_status.success(),
+        "server exited non-zero: {exit_status}"
+    );
+    assert!(line_count >= 3);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
