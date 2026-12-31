@@ -1,3 +1,5 @@
+const MAX_FATAL_CONTINUATION_LINES: usize = 12;
+
 pub(crate) struct DiagnosticAnalysis {
     pub(crate) has_fatal_trace: bool,
     pub(crate) protected_lines: Vec<bool>,
@@ -8,6 +10,18 @@ enum LineDiagnosticKind {
     Normal,
     Preserve,
     Fatal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FatalContinuation {
+    None,
+    RustcSpan {
+        remaining: usize,
+    },
+    ExceptionDetail {
+        remaining: usize,
+        is_validation: bool,
+    },
 }
 
 pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
@@ -21,11 +35,13 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
     let mut has_fatal_trace = false;
     let mut in_traceback = false;
     let mut bare_tb_until: Option<usize> = None;
+    let mut continuation = FatalContinuation::None;
     let mut prev_non_tb: Option<(&str, LineDiagnosticKind)> = None;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line = raw_line.as_ref();
         if !in_traceback
+            && continuation == FatalContinuation::None
             && let Some((prev_line, prev_kind)) = prev_non_tb
             && line == prev_line
         {
@@ -46,6 +62,7 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
         if is_traceback_header(line) {
             in_traceback = true;
             bare_tb_until = None;
+            continuation = FatalContinuation::None;
             has_fatal_trace = true;
             fatal_lines[idx] = true;
             protected_lines[idx] = true;
@@ -62,6 +79,7 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
                     has_fatal_trace = true;
                     in_traceback = false;
                     bare_tb_until = None;
+                    continuation = fatal_continuation_for_line(line);
                 }
                 continue;
             }
@@ -72,19 +90,34 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
                 continue;
             }
             let kind = classify_non_traceback_line(line);
-            prev_non_tb = Some((line, kind));
             if kind == LineDiagnosticKind::Fatal {
                 has_fatal_trace = true;
                 fatal_lines[idx] = true;
                 protected_lines[idx] = true;
                 in_traceback = false;
+                continuation = fatal_continuation_for_line(line);
+                prev_non_tb = (continuation == FatalContinuation::None).then_some((line, kind));
                 continue;
             }
+            prev_non_tb = Some((line, kind));
             in_traceback = false;
             if kind == LineDiagnosticKind::Preserve {
                 protected_lines[idx] = true;
             }
             continue;
+        }
+
+        if continuation != FatalContinuation::None {
+            let next_line = lines.get(idx + 1).map(AsRef::as_ref);
+            if let Some(next_cont) = advance_fatal_continuation(continuation, line, next_line) {
+                has_fatal_trace = true;
+                fatal_lines[idx] = true;
+                protected_lines[idx] = true;
+                continuation = next_cont;
+                prev_non_tb = None;
+                continue;
+            }
+            continuation = FatalContinuation::None;
         }
 
         let is_file_header = is_python_file_line_header(line);
@@ -99,17 +132,22 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
         }
 
         let kind = classify_non_traceback_line(line);
-        prev_non_tb = (!is_file_header).then_some((line, kind));
         match kind {
             LineDiagnosticKind::Fatal => {
                 has_fatal_trace = true;
                 fatal_lines[idx] = true;
                 protected_lines[idx] = true;
+                continuation = fatal_continuation_for_line(line);
+                prev_non_tb = (!is_file_header && continuation == FatalContinuation::None)
+                    .then_some((line, kind));
             }
             LineDiagnosticKind::Preserve => {
                 protected_lines[idx] = true;
+                prev_non_tb = (!is_file_header).then_some((line, kind));
             }
-            LineDiagnosticKind::Normal => {}
+            LineDiagnosticKind::Normal => {
+                prev_non_tb = (!is_file_header).then_some((line, kind));
+            }
         }
     }
 
@@ -207,6 +245,8 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     }
 
     if trimmed.starts_with("FAILED ")
+        || starts_with_ascii_ci(bytes, b"error:")
+        || (starts_with_ascii_ci(bytes, b"error[") && contains_ascii_ci(bytes, b"]:"))
         || starts_with_ascii_ci(bytes, b"could not override ")
         || starts_with_ascii_ci(bytes, b"cmake error")
         || is_gnu_make_fatal(bytes)
@@ -290,12 +330,19 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'c', b'h') => {
-                if starts_with_ascii_ci(rest, b"childfailederror") {
+                if starts_with_ascii_ci(rest, b"childfailederror")
+                    || starts_with_ascii_ci(rest, b"check failed:")
+                {
                     return LineDiagnosticKind::Fatal;
                 }
             }
             (b'c', b'r') => {
                 if starts_with_ascii_ci(rest, b"critical:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'd', b'a') => {
+                if starts_with_ascii_ci(rest, b"data_loss:") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -343,6 +390,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'f', b'a') => {
                 if starts_with_ascii_ci(rest, b"fatal error")
                     || starts_with_ascii_ci(rest, b"fatal:")
+                    || starts_with_ascii_ci(rest, b"failed_precondition:")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -458,6 +506,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     return LineDiagnosticKind::Fatal;
                 }
             }
+            (b'r', b'e') => {
+                if starts_with_ascii_ci(rest, b"resource_exhausted:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b's', b'l') => {
                 if starts_with_ascii_ci(rest, b"slurmstepd") && has_slurmstepd_indicator(bytes) {
                     return LineDiagnosticKind::Fatal;
@@ -525,6 +578,129 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     } else {
         LineDiagnosticKind::Normal
     }
+}
+
+fn fatal_continuation_for_line(line: &str) -> FatalContinuation {
+    let body = strip_optional_rank_prefix(line);
+    let trimmed = body.trim();
+    let bytes = trimmed.as_bytes();
+    if is_rustc_error_header(trimmed) {
+        return FatalContinuation::RustcSpan {
+            remaining: MAX_FATAL_CONTINUATION_LINES,
+        };
+    }
+    if contains_error_or_exception_colon(bytes) {
+        let is_validation = contains_ascii_ci(bytes, b"validationerror:");
+        return FatalContinuation::ExceptionDetail {
+            remaining: MAX_FATAL_CONTINUATION_LINES,
+            is_validation,
+        };
+    }
+    FatalContinuation::None
+}
+
+fn advance_fatal_continuation(
+    state: FatalContinuation,
+    line: &str,
+    next_line: Option<&str>,
+) -> Option<FatalContinuation> {
+    let body = strip_optional_rank_prefix(line);
+    match state {
+        FatalContinuation::None => None,
+        FatalContinuation::RustcSpan { remaining } => {
+            if remaining == 0 || !is_rustc_snippet_line(body.trim()) {
+                return None;
+            }
+            let next_remaining = remaining - 1;
+            Some(if next_remaining == 0 {
+                FatalContinuation::None
+            } else {
+                FatalContinuation::RustcSpan {
+                    remaining: next_remaining,
+                }
+            })
+        }
+        FatalContinuation::ExceptionDetail {
+            remaining,
+            is_validation,
+        } => {
+            if remaining == 0 {
+                return None;
+            }
+            let is_indented =
+                (body.starts_with(' ') || body.starts_with('\t')) && !body.trim().is_empty();
+            let is_validation_field = is_validation
+                && is_validation_field_path_line(body)
+                && next_line.is_some_and(is_indented_validation_detail_line);
+            if !is_indented && !is_validation_field {
+                return None;
+            }
+            let next_remaining = remaining - 1;
+            Some(if next_remaining == 0 {
+                FatalContinuation::None
+            } else {
+                FatalContinuation::ExceptionDetail {
+                    remaining: next_remaining,
+                    is_validation,
+                }
+            })
+        }
+    }
+}
+
+fn is_rustc_error_header(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    starts_with_ascii_ci(bytes, b"error:")
+        || (starts_with_ascii_ci(bytes, b"error[") && contains_ascii_ci(bytes, b"]:"))
+}
+
+fn is_rustc_snippet_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("--> ")
+        || trimmed == "|"
+        || trimmed.starts_with("| ")
+        || trimmed.starts_with("= note:")
+        || trimmed.starts_with("= help:")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let digits_end = consume_ascii_digits(bytes, 0);
+    if digits_end == 0 {
+        return false;
+    }
+    let mut j = digits_end;
+    while j < bytes.len() && bytes[j] == b' ' {
+        j += 1;
+    }
+    j < bytes.len()
+        && bytes[j] == b'|'
+        && (j + 1 == bytes.len() || matches!(bytes[j + 1], b' ' | b'\t'))
+}
+
+fn is_validation_field_path_line(body: &str) -> bool {
+    if body.starts_with(' ') || body.starts_with('\t') {
+        return false;
+    }
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']' | b'/'))
+}
+
+fn is_indented_validation_detail_line(line: &str) -> bool {
+    let body = strip_optional_rank_prefix(line);
+    if !(body.starts_with(' ') || body.starts_with('\t')) {
+        return false;
+    }
+    let trimmed = body.trim();
+    !trimmed.is_empty()
+        && (trimmed.contains("[type=") || trimmed.contains("For further information visit"))
 }
 
 fn strip_optional_rank_prefix(line: &str) -> &str {
@@ -1105,4 +1281,84 @@ fn looks_like_unicode_table_separator(trimmed: &str) -> bool {
         }
     }
     has_horizontal && !has_bottom_corner
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{MAX_FATAL_CONTINUATION_LINES, analyze_diagnostics};
+
+    #[test]
+    fn protects_einops_and_pydantic_continuations_and_resets_on_blank_or_non_matching() {
+        let lines = vec![
+            "einops.EinopsError: Error while processing rearrange pattern b n (h d) -> b h n d.",
+            "  Input tensor shape: (4, 128, 768). Additional info: h=16 d=64.",
+            "  Shape mismatch, can't divide axis of length 768 in chunks of 1024",
+            "",
+            "  unrelated indented line after blank",
+            "pydantic_core._pydantic_core.ValidationError: 2 validation errors for ModelConfig",
+            "hidden_size",
+            "  Input should be a valid integer [type=int_parsing, input_value='auto']",
+            "    For further information visit https://errors.pydantic.dev/2.10/v/int_parsing",
+            "num_heads",
+            "  Field required [type=missing, input_value={}]",
+            "teardown_token",
+            "normal teardown line",
+        ];
+
+        let diag = analyze_diagnostics(&lines, 0, 0);
+        assert!(diag.has_fatal_trace);
+        assert_eq!(
+            diag.protected_lines,
+            vec![
+                true, true, true, false, false, true, true, true, true, true, true, false, false,
+            ]
+        );
+    }
+
+    #[test]
+    fn protects_rustc_spans_abseil_xla_fatals_and_caps_at_twelve_lines() {
+        let lines = vec![
+            "error[E0308]: mismatched types",
+            "  --> crates/kernel/src/attn.rs:88:17",
+            "   |",
+            "88 |     let scale: f32 = head_dim;",
+            "   |                ---   ^^^^^^^^ expected f32, found usize",
+            "   = note: expected `f32`, found `usize`",
+            "   = help: try `head_dim as f32`",
+            "normal build tail",
+            "F1230 23:00:01.123456 12345 pjrt_client.cc:412] Check failed: device_count > 0",
+            "E1230 23:00:01.124000 12345 xla_compiler.cc:901] FAILED_PRECONDITION: DNN init failed",
+            "E1230 23:00:01.125000 12345 allocator.cc:210] RESOURCE_EXHAUSTED: OOM",
+            "E1230 23:00:01.126000 12345 storage.cc:77] DATA_LOSS: bad crc",
+        ];
+
+        let diag = analyze_diagnostics(&lines, 0, 0);
+        assert!(diag.has_fatal_trace);
+        assert_eq!(
+            diag.protected_lines,
+            vec![
+                true, true, true, true, true, true, true, false, true, true, true, true,
+            ]
+        );
+
+        let mut rustc_capped = vec!["error: long span".to_owned()];
+        for idx in 1..=15 {
+            rustc_capped.push(format!("{idx} |     let v_{idx} = {idx};"));
+        }
+        let capped_diag = analyze_diagnostics(&rustc_capped, 0, 0);
+        assert!(capped_diag.has_fatal_trace);
+        assert!(capped_diag.protected_lines[0]);
+        for idx in 1..=MAX_FATAL_CONTINUATION_LINES {
+            assert!(
+                capped_diag.protected_lines[idx],
+                "expected continuation line {idx} to be protected"
+            );
+        }
+        for idx in (MAX_FATAL_CONTINUATION_LINES + 1)..rustc_capped.len() {
+            assert!(
+                !capped_diag.protected_lines[idx],
+                "expected line {idx} past cap to be unprotected"
+            );
+        }
+    }
 }

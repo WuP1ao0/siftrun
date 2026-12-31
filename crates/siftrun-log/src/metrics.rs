@@ -318,22 +318,47 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
 
         active_table = None;
 
+        let mut json_matched = false;
         if feats.has_lbrace
             && let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
-            && (!json_metrics.is_empty() || trimmed.starts_with('{'))
         {
-            active_csv_headers = None;
-            let can_skip = !has_conflicting_same_name_uncoord(&json_metrics);
-            for metric in json_metrics {
+            json_matched = true;
+            if !json_metrics.is_empty() || trimmed.starts_with('{') {
+                active_csv_headers = None;
+                let can_skip = !has_conflicting_same_name_uncoord(&json_metrics);
+                for metric in json_metrics {
+                    push_deduped(
+                        metric,
+                        &mut results,
+                        &mut seen_coord_metrics,
+                        &mut last_uncoord_by_name,
+                    );
+                }
+                prev_fast_skip_line = can_skip.then_some(trimmed);
+                continue;
+            }
+        }
+
+        if !json_matched
+            && feats.has_eq_or_colon
+            && matches!(trimmed.as_bytes().first(), Some(b'"' | b'\''))
+        {
+            if let Some(quoted_metric) = try_extract_quoted_kv_line(trimmed, banner_epoch) {
+                active_csv_headers = None;
                 push_deduped(
-                    metric,
+                    quoted_metric,
                     &mut results,
                     &mut seen_coord_metrics,
                     &mut last_uncoord_by_name,
                 );
+                prev_fast_skip_line = Some(trimmed);
+                continue;
             }
-            prev_fast_skip_line = can_skip.then_some(trimmed);
-            continue;
+            if is_quoted_kv_non_metric_literal(trimmed) {
+                active_csv_headers = None;
+                prev_fast_skip_line = Some(trimmed);
+                continue;
+            }
         }
 
         if feats.has_comma
@@ -2816,6 +2841,107 @@ fn try_extract_json_line(line: &str, banner_epoch: Option<i64>) -> Option<Vec<Ex
     Some(out)
 }
 
+fn parse_quoted_kv_parts(trimmed: &str) -> Option<(&str, &str)> {
+    let bytes = trimmed.as_bytes();
+    let quote = match bytes.first().copied() {
+        Some(q @ (b'"' | b'\'')) => q,
+        _ => return None,
+    };
+    let mut i = 1;
+    while i < bytes.len() && bytes[i] != quote {
+        if bytes[i] == b'\\' {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || i == 1 {
+        return None;
+    }
+    let key_raw = &trimmed[1..i];
+    if key_raw.len() < 2 || key_raw.len() > 64 {
+        return None;
+    }
+    let after_quote = trimmed[i + 1..].trim_start();
+    let after_colon = after_quote.strip_prefix(':')?.trim();
+    let val_slice = after_colon
+        .strip_suffix(',')
+        .map_or(after_colon, str::trim_end);
+    if val_slice.is_empty() {
+        return None;
+    }
+    Some((key_raw, val_slice))
+}
+
+fn is_quoted_kv_non_metric_literal(trimmed: &str) -> bool {
+    let Some((_, val_slice)) = parse_quoted_kv_parts(trimmed) else {
+        return false;
+    };
+    let val_bytes = val_slice.as_bytes();
+    let first = val_bytes[0];
+    if matches!(first, b'"' | b'\'') {
+        return val_bytes.len() >= 2 && val_bytes[val_bytes.len() - 1] == first;
+    }
+    matches!(
+        val_slice,
+        "true" | "false" | "True" | "False" | "null" | "None"
+    )
+}
+
+fn try_extract_quoted_kv_line(line: &str, banner_epoch: Option<i64>) -> Option<ExtractedMetric> {
+    let trimmed = line.trim();
+    let (key_raw, val_slice) = parse_quoted_kv_parts(trimmed)?;
+    let key_lower = key_raw.to_ascii_lowercase();
+    if is_ignored_key(&key_lower)
+        || !is_valid_metric_key(&key_lower)
+        || is_step_key(&key_lower)
+        || is_epoch_key(&key_lower)
+    {
+        return None;
+    }
+
+    let val_bytes = val_slice.as_bytes();
+    let first = val_bytes[0];
+    if matches!(first, b'{' | b'[') {
+        return None;
+    }
+
+    let parsed = if matches!(first, b'"' | b'\'') {
+        if val_bytes.len() < 2 || val_bytes[val_bytes.len() - 1] != first {
+            return None;
+        }
+        let inner = val_slice[1..val_slice.len() - 1].trim();
+        if inner.is_empty() || inner.contains(first as char) {
+            return None;
+        }
+        if let Some(special) = parse_special_float(inner) {
+            ParsedValue::Special(special)
+        } else if let Some(pct_str) = inner.strip_suffix('%')
+            && let Some(val_f64) = parse_strict_finite_f64(pct_str.trim())
+        {
+            ParsedValue::Finite {
+                value: val_f64,
+                unit: Some("%"),
+            }
+        } else if let Some(p @ ParsedValue::Finite { unit, .. }) = parse_metric_value(inner)
+            && (unit.is_some() || find_pm_separator(inner).is_some())
+        {
+            p
+        } else {
+            return None;
+        }
+    } else {
+        if matches!(
+            val_slice,
+            "true" | "false" | "True" | "False" | "null" | "None"
+        ) {
+            return None;
+        }
+        parse_metric_value(val_slice)?
+    };
+
+    Some(build_metric(key_lower, None, banner_epoch, parsed))
+}
+
 fn extract_json_coords(map: &serde_json::Map<String, Value>) -> (Option<i64>, Option<i64>) {
     let mut step: Option<i64> = None;
     let mut epoch: Option<i64> = None;
@@ -4203,7 +4329,11 @@ fn is_ignored_key(key: &str) -> bool {
 mod unit_tests {
     use std::error::Error;
 
-    use super::{IGNORED_KEYS, extract_metrics, has_progress_bar_marker};
+    use siftrun_core::MetricSpecialValue;
+
+    use super::{
+        IGNORED_KEYS, extract_metrics, has_progress_bar_marker, try_extract_quoted_kv_line,
+    };
 
     fn approx_eq(actual: f64, expected: f64, tol: f64) -> bool {
         (actual - expected).abs() <= tol
@@ -4418,6 +4548,89 @@ mod unit_tests {
             assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
         }
         assert!(!metrics.iter().any(|m| m.name.starts_with("fake/")));
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_quoted_kv_lines_and_rejects_non_metric_literals_and_plain_quoted_numbers()
+    -> Result<(), Box<dyn Error>> {
+        let lines: Vec<String> = vec![
+            "{",
+            "  \"eval_loss\": 0.2412,",
+            "  \"eval_accuracy\": 0.9185,",
+            "  \"eval_f1\": 0.9120,",
+            "  \"val/perplexity\": 8.42,",
+            "  \"model\": \"llama\",",
+            "  \"ok\": true,",
+            "  \"id\": \"12345\"",
+            "}",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let metrics = extract_metrics(&lines);
+        let expected = [
+            ("eval_loss", 0.2412),
+            ("eval_accuracy", 0.9185),
+            ("eval_f1", 0.9120),
+            ("val/perplexity", 8.42),
+        ];
+        assert_eq!(metrics.len(), expected.len());
+        for (name, val) in expected {
+            let m = metrics
+                .iter()
+                .find(|m| m.name == name)
+                .ok_or_else(|| format!("missing pretty json metric {name}"))?;
+            assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
+        }
+
+        let acc = try_extract_quoted_kv_line("  \"acc\": \"89.5%\",", Some(3))
+            .ok_or("expected quoted percentage metric")?;
+        assert_eq!(acc.name, "acc");
+        assert_eq!(acc.epoch, Some(3));
+        assert_eq!(acc.unit.as_deref(), Some("%"));
+        assert!(approx_eq(acc.value_f64.ok_or("finite")?, 89.5, 1e-6));
+
+        let ci = try_extract_quoted_kv_line("  'score': '0.91 ± 0.02'", Some(2))
+            .ok_or("expected quoted pm metric")?;
+        assert_eq!(ci.name, "score");
+        assert_eq!(ci.epoch, Some(2));
+        assert!(approx_eq(ci.value_f64.ok_or("finite")?, 0.91, 1e-6));
+
+        let nan_m = try_extract_quoted_kv_line("  \"loss\": \"NaN\",", None)
+            .ok_or("expected quoted NaN metric")?;
+        assert_eq!(nan_m.special_value, Some(MetricSpecialValue::Nan));
+        assert!(nan_m.is_anomaly);
+
+        let inf_m = try_extract_quoted_kv_line("  \"grad_norm\": -Infinity,", None)
+            .ok_or("expected unquoted -Infinity metric")?;
+        assert_eq!(inf_m.special_value, Some(MetricSpecialValue::NegInf));
+        assert!(inf_m.is_anomaly);
+
+        for rejected in [
+            "  \"id\": \"12345\",",
+            "  \"run_tag\": \"12345\",",
+            "  \"version\": \"v1.2\",",
+            "  \"model\": \"llama\",",
+            "  \"ok\": true,",
+            "  \"ok\": false,",
+            "  \"flag\": True,",
+            "  \"flag\": False,",
+            "  \"empty\": null,",
+            "  \"empty\": None,",
+            "  \"nested\": {",
+            "  \"items\": [1, 2, 3],",
+            "  \"step\": 100,",
+            "  \"epoch\": 2,",
+            "  \"eval_loss\": \"0.2412\",",
+            "  \"eval_loss\": 0.2412,,",
+        ] {
+            assert!(
+                try_extract_quoted_kv_line(rejected, None).is_none(),
+                "expected quoted kv rejection for: {rejected}"
+            );
+        }
         Ok(())
     }
 }
