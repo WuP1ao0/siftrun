@@ -638,30 +638,78 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 fn looks_like_pipe_row(line: &str) -> bool {
-    let mut count = 0u8;
-    for &b in line.as_bytes() {
-        if b == b'|' {
-            count += 1;
-            if count >= 2 {
-                return true;
+    let bytes = line.as_bytes();
+    let mut ascii_pipes = 0u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'|' => {
+                ascii_pipes += 1;
+                if ascii_pipes >= 2 {
+                    return true;
+                }
             }
+            0xE2 if i + 2 < bytes.len() => {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 == 0x94 && matches!(b2, 0x82 | 0x83)) || (b1 == 0x95 && b2 == 0x91) {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+            _ => {}
         }
+        i += 1;
     }
     false
 }
 
 fn looks_like_table_separator(line: &str) -> bool {
-    if !looks_like_pipe_row(line) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let trimmed = line.trim();
+    if looks_like_ascii_table_separator(trimmed) {
+        return true;
+    }
+    looks_like_unicode_table_separator(trimmed)
+}
+
+fn looks_like_ascii_table_separator(trimmed: &str) -> bool {
     let mut has_dash = false;
+    let mut pipe_count = 0u8;
+    let mut plus_count = 0u8;
     for &b in trimmed.as_bytes() {
         match b {
             b'-' | b'=' => has_dash = true,
-            b'|' | b':' | b'+' | b' ' | b'\t' => {}
+            b'|' => pipe_count = pipe_count.saturating_add(1),
+            b'+' => plus_count = plus_count.saturating_add(1),
+            b':' | b' ' | b'\t' => {}
             _ => return false,
         }
     }
-    has_dash
+    has_dash && (pipe_count >= 2 || plus_count >= 2)
+}
+
+fn looks_like_unicode_table_separator(trimmed: &str) -> bool {
+    let mut has_horizontal = false;
+    let mut has_bottom_corner = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !('\u{2500}'..='\u{257F}').contains(&ch) {
+            return false;
+        }
+        match ch {
+            '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '╌' | '╍' => {
+                has_horizontal = true
+            }
+            '└' | '┕' | '┖' | '┗' | '┘' | '┙' | '┚' | '┛' | '╘' | '╙' | '╚' | '╛' | '╜' | '╝'
+            | '╰' | '╯' | '┴' | '┻' | '╩' | '╧' | '╨' => has_bottom_corner = true,
+            _ => {}
+        }
+    }
+    has_horizontal && !has_bottom_corner
 }

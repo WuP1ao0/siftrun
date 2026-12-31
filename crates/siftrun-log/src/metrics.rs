@@ -59,7 +59,8 @@ impl MetricDedupKey {
 
 #[derive(Clone, Copy)]
 struct LineFeatures {
-    pipe_count: u8,
+    has_table_bar: bool,
+    has_box_drawing: bool,
     has_lbrace: bool,
     has_eq_or_colon: bool,
     has_percent: bool,
@@ -68,19 +69,36 @@ struct LineFeatures {
 }
 
 fn scan_line_features(bytes: &[u8]) -> LineFeatures {
-    let mut pipe_count = 0u8;
+    let mut bar_count = 0u8;
+    let mut has_unicode_bar = false;
+    let mut has_box_drawing = false;
     let mut has_lbrace = false;
     let mut has_eq_or_colon = false;
     let mut has_percent = false;
     let mut has_lparen = false;
     let mut has_plus = false;
 
-    for &b in bytes {
-        match b {
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n {
+        match bytes[i] {
             b'|' => {
-                if pipe_count < 2 {
-                    pipe_count += 1;
+                if bar_count < 2 {
+                    bar_count += 1;
                 }
+            }
+            0xE2 if i + 2 < n && matches!(bytes[i + 1], 0x94 | 0x95) => {
+                has_box_drawing = true;
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 == 0x94 && matches!(b2, 0x82 | 0x83)) || (b1 == 0x95 && b2 == 0x91) {
+                    has_unicode_bar = true;
+                    if bar_count < 2 {
+                        bar_count += 1;
+                    }
+                }
+                i += 3;
+                continue;
             }
             b'{' => has_lbrace = true,
             b'=' | b':' => has_eq_or_colon = true,
@@ -89,10 +107,12 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
             b'+' => has_plus = true,
             _ => {}
         }
+        i += 1;
     }
 
     LineFeatures {
-        pipe_count,
+        has_table_bar: bar_count >= 2 || has_unicode_bar,
+        has_box_drawing,
         has_lbrace,
         has_eq_or_colon,
         has_percent,
@@ -109,32 +129,35 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     let mut results = Vec::new();
     let mut seen_coord_metrics: HashSet<MetricDedupKey> = HashSet::new();
     let mut last_uncoord_by_name: HashMap<String, MetricDedupKey> = HashMap::new();
-    let mut active_table_headers: Option<Vec<TableHeaderCol>> = None;
+    let mut active_table: Option<ActiveTableState> = None;
     let mut banner_epoch: Option<i64> = None;
     let mut prev_fast_skip_line: Option<&str> = None;
 
     for (line_idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.as_ref().trim();
         if trimmed.is_empty() {
-            active_table_headers = None;
+            active_table = None;
             prev_fast_skip_line = None;
             continue;
         }
 
-        if active_table_headers.is_none() && prev_fast_skip_line == Some(trimmed) {
+        if active_table.is_none() && prev_fast_skip_line == Some(trimmed) {
             continue;
         }
 
         let feats = scan_line_features(trimmed.as_bytes());
 
-        if feats.has_plus && is_ascii_table_border_line(trimmed) {
+        if let Some(border_kind) = classify_table_border_line(trimmed, &feats) {
+            if border_kind == TableBorderKind::ClosingBottom {
+                active_table = None;
+            }
             prev_fast_skip_line = None;
             continue;
         }
 
-        if feats.pipe_count >= 2
+        if feats.has_table_bar
             && let Some(table_metrics) =
-                try_parse_table_line(trimmed, &mut active_table_headers, banner_epoch)
+                try_parse_table_line(trimmed, &mut active_table, banner_epoch)
         {
             prev_fast_skip_line = None;
             for metric in table_metrics {
@@ -148,7 +171,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
-        active_table_headers = None;
+        active_table = None;
 
         if feats.has_lbrace
             && let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
@@ -311,9 +334,31 @@ fn is_exploding_metric(name: &str, value: f64) -> bool {
     (name.contains("loss") || name.contains("grad_norm")) && value.abs() >= LOSS_EXPLOSION_THRESHOLD
 }
 
+enum ActiveTableState {
+    Horizontal(Vec<TableHeaderCol>),
+    VerticalKv,
+    Ignored { cols: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableBorderKind {
+    OpenOrMiddle,
+    ClosingBottom,
+}
+
 struct TableHeaderCol {
     name: String,
     default_unit: Option<&'static str>,
+}
+
+fn classify_table_border_line(line: &str, feats: &LineFeatures) -> Option<TableBorderKind> {
+    if feats.has_plus && is_ascii_table_border_line(line) {
+        return Some(TableBorderKind::OpenOrMiddle);
+    }
+    if feats.has_box_drawing {
+        return classify_unicode_table_border_line(line);
+    }
+    None
 }
 
 fn is_ascii_table_border_line(line: &str) -> bool {
@@ -334,12 +379,73 @@ fn is_ascii_table_border_line(line: &str) -> bool {
     plus_count >= 2 && has_dash
 }
 
+fn classify_unicode_table_border_line(line: &str) -> Option<TableBorderKind> {
+    let mut has_horizontal = false;
+    let mut first_char: Option<char> = None;
+    let mut last_char: Option<char> = None;
+    let mut has_bottom_junction = false;
+    let mut has_non_bottom_junction = false;
+
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !('\u{2500}'..='\u{257F}').contains(&ch) {
+            return None;
+        }
+        if first_char.is_none() {
+            first_char = Some(ch);
+        }
+        last_char = Some(ch);
+        match ch {
+            '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '╌' | '╍' => {
+                has_horizontal = true
+            }
+            '└' | '┕' | '┖' | '┗' | '┘' | '┙' | '┚' | '┛' | '╘' | '╙' | '╚' | '╛' | '╜' | '╝'
+            | '╰' | '╯' | '┴' | '┵' | '┶' | '┷' | '┸' | '┹' | '┺' | '┻' | '╧' | '╨' | '╩' =>
+            {
+                has_bottom_junction = true;
+            }
+            '┌' | '┍' | '┎' | '┏' | '┐' | '┑' | '┒' | '┓' | '╒' | '╓' | '╔' | '╕' | '╖' | '╗'
+            | '╭' | '╮' | '┬' | '┭' | '┮' | '┯' | '┰' | '┱' | '┲' | '┳' | '╤' | '╥' | '╦' | '├'
+            | '┝' | '┞' | '┟' | '┠' | '┡' | '┢' | '┣' | '┤' | '┥' | '┦' | '┧' | '┨' | '┩' | '┪'
+            | '┫' | '┼' | '┽' | '┾' | '┿' | '╀' | '╁' | '╂' | '╃' | '╄' | '╅' | '╆' | '╇' | '╈'
+            | '╉' | '╊' | '╋' | '╞' | '╟' | '╠' | '╡' | '╢' | '╣' | '╪' | '╫' | '╬' =>
+            {
+                has_non_bottom_junction = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_horizontal {
+        return None;
+    }
+
+    let is_closing = has_bottom_junction
+        && !has_non_bottom_junction
+        && matches!(
+            first_char,
+            Some('└' | '┕' | '┖' | '┗' | '╘' | '╙' | '╚' | '╰' | '─' | '━' | '═')
+        )
+        && matches!(
+            last_char,
+            Some('┘' | '┙' | '┚' | '┛' | '╛' | '╜' | '╝' | '╯' | '─' | '━' | '═')
+        );
+
+    if is_closing {
+        Some(TableBorderKind::ClosingBottom)
+    } else {
+        Some(TableBorderKind::OpenOrMiddle)
+    }
+}
+
 fn try_parse_table_line(
     line: &str,
-    active_headers: &mut Option<Vec<TableHeaderCol>>,
+    active_table: &mut Option<ActiveTableState>,
     banner_epoch: Option<i64>,
 ) -> Option<Vec<ExtractedMetric>> {
-    let cells = split_pipe_cells(line);
+    let cells = split_table_cells(line);
     if cells.len() < 2 {
         if cells.len() == 1 && cells[0].contains('+') && is_separator_cell(cells[0]) {
             return Some(Vec::new());
@@ -351,90 +457,151 @@ fn try_parse_table_line(
         return Some(Vec::new());
     }
 
-    if let Some(headers) = active_headers.as_ref()
-        && cells.len() == headers.len()
-    {
-        let mut parsed_cells: Vec<Option<ParsedValue>> = Vec::with_capacity(cells.len());
-        let mut any_numeric = false;
-        for cell in &cells {
-            let parsed = parse_metric_value(cell);
-            if parsed.is_some() {
-                any_numeric = true;
-            }
-            parsed_cells.push(parsed);
+    match active_table.as_ref() {
+        Some(ActiveTableState::Ignored { cols }) if cells.len() == *cols => {
+            return Some(Vec::new());
         }
-
-        if any_numeric {
-            let mut row_step: Option<i64> = None;
-            let mut row_epoch: Option<i64> = None;
-            let mut has_epoch_col = false;
-
-            for (header, parsed) in headers.iter().zip(parsed_cells.iter()) {
-                if is_step_key(&header.name) {
-                    if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
-                        row_step = float_to_coord(*value);
-                    }
-                } else if is_epoch_key(&header.name) {
-                    has_epoch_col = true;
-                    if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
-                        row_epoch = float_to_coord(*value);
-                    }
-                }
-            }
-
-            if !has_epoch_col {
-                row_epoch = banner_epoch;
-            }
-
-            let mut out = Vec::new();
-            for (header, parsed) in headers.iter().zip(parsed_cells) {
-                if is_step_key(&header.name)
-                    || is_epoch_key(&header.name)
-                    || is_ignored_key(&header.name)
+        Some(ActiveTableState::VerticalKv) if cells.len() == 2 => {
+            if let Some(val) = parse_metric_value(cells[1]) {
+                let mut out = Vec::new();
+                if let Some(col) = parse_table_header_cell(cells[0])
+                    && !is_step_key(&col.name)
+                    && !is_epoch_key(&col.name)
+                    && !is_ignored_key(&col.name)
                 {
-                    continue;
-                }
-                if let Some(val) = parsed {
                     let adjusted = match val {
-                        ParsedValue::Finite { value, unit: None }
-                            if header.default_unit.is_some() =>
-                        {
+                        ParsedValue::Finite { value, unit: None } if col.default_unit.is_some() => {
                             ParsedValue::Finite {
                                 value,
-                                unit: header.default_unit,
+                                unit: col.default_unit,
                             }
                         }
                         other => other,
                     };
-                    out.push(build_metric(
-                        header.name.clone(),
-                        row_step,
-                        row_epoch,
-                        adjusted,
-                    ));
+                    out.push(build_metric(col.name, None, banner_epoch, adjusted));
                 }
+                return Some(out);
             }
-            return Some(out);
+            if is_vertical_kv_table_header(&cells) {
+                return Some(Vec::new());
+            }
+            if is_non_metric_2col_header(&cells) {
+                *active_table = Some(ActiveTableState::Ignored { cols: 2 });
+                return Some(Vec::new());
+            }
+            if let Some(headers) = parse_table_header_row(&cells)
+                && headers
+                    .iter()
+                    .any(|h| is_step_key(&h.name) || is_epoch_key(&h.name))
+            {
+                *active_table = Some(ActiveTableState::Horizontal(headers));
+                return Some(Vec::new());
+            }
+            return Some(Vec::new());
         }
+        Some(ActiveTableState::Horizontal(headers)) if cells.len() == headers.len() => {
+            let mut parsed_cells: Vec<Option<ParsedValue>> = Vec::with_capacity(cells.len());
+            let mut any_numeric = false;
+            for cell in &cells {
+                let parsed = parse_metric_value(cell);
+                if parsed.is_some() {
+                    any_numeric = true;
+                }
+                parsed_cells.push(parsed);
+            }
+
+            if any_numeric {
+                let mut row_step: Option<i64> = None;
+                let mut row_epoch: Option<i64> = None;
+                let mut has_epoch_col = false;
+
+                for (header, parsed) in headers.iter().zip(parsed_cells.iter()) {
+                    if is_step_key(&header.name) {
+                        if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
+                            row_step = float_to_coord(*value);
+                        }
+                    } else if is_epoch_key(&header.name) {
+                        has_epoch_col = true;
+                        if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
+                            row_epoch = float_to_coord(*value);
+                        }
+                    }
+                }
+
+                if !has_epoch_col {
+                    row_epoch = banner_epoch;
+                }
+
+                let mut out = Vec::new();
+                for (header, parsed) in headers.iter().zip(parsed_cells) {
+                    if is_step_key(&header.name)
+                        || is_epoch_key(&header.name)
+                        || is_ignored_key(&header.name)
+                    {
+                        continue;
+                    }
+                    if let Some(val) = parsed {
+                        let adjusted = match val {
+                            ParsedValue::Finite { value, unit: None }
+                                if header.default_unit.is_some() =>
+                            {
+                                ParsedValue::Finite {
+                                    value,
+                                    unit: header.default_unit,
+                                }
+                            }
+                            other => other,
+                        };
+                        out.push(build_metric(
+                            header.name.clone(),
+                            row_step,
+                            row_epoch,
+                            adjusted,
+                        ));
+                    }
+                }
+                return Some(out);
+            }
+        }
+        _ => {}
+    }
+
+    if is_vertical_kv_table_header(&cells) {
+        *active_table = Some(ActiveTableState::VerticalKv);
+        return Some(Vec::new());
+    }
+
+    if is_non_metric_2col_header(&cells) {
+        *active_table = Some(ActiveTableState::Ignored { cols: cells.len() });
+        return Some(Vec::new());
     }
 
     if let Some(headers) = parse_table_header_row(&cells) {
-        *active_headers = Some(headers);
+        *active_table = Some(ActiveTableState::Horizontal(headers));
         return Some(Vec::new());
     }
 
     None
 }
 
-fn split_pipe_cells(line: &str) -> Vec<&str> {
+#[inline]
+fn is_table_bar_char(ch: char) -> bool {
+    matches!(ch, '|' | '│' | '┃' | '║')
+}
+
+fn split_table_cells(line: &str) -> Vec<&str> {
     let mut slice = line.trim();
-    if let Some(stripped) = slice.strip_prefix('|') {
-        slice = stripped;
+    if let Some(first) = slice.chars().next()
+        && is_table_bar_char(first)
+    {
+        slice = &slice[first.len_utf8()..];
     }
-    if let Some(stripped) = slice.strip_suffix('|') {
-        slice = stripped;
+    if let Some(last) = slice.chars().next_back()
+        && is_table_bar_char(last)
+    {
+        slice = &slice[..slice.len() - last.len_utf8()];
     }
-    slice.split('|').map(str::trim).collect()
+    slice.split(is_table_bar_char).map(str::trim).collect()
 }
 
 fn is_separator_cell(cell: &str) -> bool {
@@ -442,14 +609,152 @@ fn is_separator_cell(cell: &str) -> bool {
         return false;
     }
     let mut has_dash = false;
-    for &b in cell.as_bytes() {
-        match b {
-            b'-' | b'=' => has_dash = true,
-            b':' | b'+' | b' ' => {}
+    for ch in cell.chars() {
+        match ch {
+            '-' | '=' | '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '╌' | '╍' => {
+                has_dash = true
+            }
+            ':' | '+' | ' ' | '\t' => {}
+            c if ('\u{2500}'..='\u{257F}').contains(&c) => {}
             _ => return false,
         }
     }
     has_dash
+}
+
+fn normalize_header_label(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut prev_space = false;
+    for ch in cell.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn is_vertical_kv_table_header(cells: &[&str]) -> bool {
+    if cells.len() != 2 || parse_metric_value(cells[1]).is_some() {
+        return false;
+    }
+    let c0 = normalize_header_label(cells[0]);
+    let c1 = normalize_header_label(cells[1]);
+    let left_ok = matches!(
+        c0.as_str(),
+        "metric"
+            | "metrics"
+            | "test metric"
+            | "test_metric"
+            | "val metric"
+            | "val_metric"
+            | "validate metric"
+            | "validate_metric"
+            | "validation metric"
+            | "validation_metric"
+            | "train metric"
+            | "train_metric"
+            | "eval metric"
+            | "eval_metric"
+            | "metric name"
+            | "metric_name"
+    );
+    if !left_ok {
+        return false;
+    }
+    matches!(
+        c1.as_str(),
+        "value"
+            | "values"
+            | "score"
+            | "scores"
+            | "result"
+            | "results"
+            | "mean"
+            | "avg"
+            | "test"
+            | "val"
+            | "eval"
+    ) || c1.starts_with("dataloader")
+        || c1.starts_with("run ")
+        || c1.starts_with("seed ")
+        || c1.starts_with("split ")
+}
+
+fn is_non_metric_2col_header(cells: &[&str]) -> bool {
+    if cells.len() != 2 {
+        return false;
+    }
+    let c0 = normalize_header_label(cells[0]);
+    let c1 = normalize_header_label(cells[1]);
+    let left_is_non_metric = matches!(
+        c0.as_str(),
+        "config"
+            | "configuration"
+            | "hyperparameter"
+            | "hyperparameters"
+            | "hparam"
+            | "hparams"
+            | "param"
+            | "params"
+            | "parameter"
+            | "parameters"
+            | "arg"
+            | "args"
+            | "argument"
+            | "arguments"
+            | "option"
+            | "options"
+            | "setting"
+            | "settings"
+            | "field"
+            | "fields"
+            | "key"
+            | "keys"
+            | "flag"
+            | "flags"
+            | "layer"
+            | "layers"
+            | "module"
+            | "modules"
+            | "component"
+            | "components"
+            | "property"
+            | "properties"
+            | "attribute"
+            | "attributes"
+            | "env"
+            | "variable"
+            | "variables"
+    );
+    let right_is_generic = matches!(
+        c1.as_str(),
+        "value"
+            | "values"
+            | "default"
+            | "defaults"
+            | "setting"
+            | "settings"
+            | "config"
+            | "type"
+            | "dtype"
+            | "shape"
+            | "output shape"
+            | "param"
+            | "params"
+            | "parameter"
+            | "parameters"
+            | "trainable"
+            | "description"
+            | "desc"
+            | "info"
+    );
+    left_is_non_metric || right_is_generic
 }
 
 fn parse_table_header_row(cells: &[&str]) -> Option<Vec<TableHeaderCol>> {
@@ -1065,8 +1370,9 @@ fn collect_json_metrics(
                             unit: Some("%"),
                         },
                     ));
-                } else if let Some(parsed @ ParsedValue::Finite { unit: Some(_), .. }) =
+                } else if let Some(parsed @ ParsedValue::Finite { unit, .. }) =
                     parse_metric_value(trimmed)
+                    && (unit.is_some() || find_pm_separator(trimmed).is_some())
                 {
                     let metric_name = qualify_json_key(prefix, &key_lower);
                     out.push(build_metric(metric_name, step, epoch, parsed));
@@ -1204,12 +1510,27 @@ fn extract_kv_line(
                     if !is_ignored_key(key_lower)
                         && is_valid_metric_key(key_lower)
                         && !looks_like_user_at_host_port(key_lower, delim, sep, v_start)
-                        && let Some(parsed) = parse_metric_value(val_raw)
                     {
-                        let at_chunk_start = is_chunk_head_line && key_start == 0;
-                        raw_pairs.push((key_lower.to_owned(), parsed, at_chunk_start));
-                        i = v_end;
-                        continue;
+                        let mut chosen_end = v_end;
+                        let parsed = if let Some(pm_end) =
+                            try_extend_kv_pm_span(line, bytes, v_start, v_end)
+                        {
+                            let pm_raw = trim_value_punctuation(&line[v_start..pm_end]);
+                            if let Some(pm_parsed) = parse_metric_value(pm_raw) {
+                                chosen_end = pm_end;
+                                Some(pm_parsed)
+                            } else {
+                                parse_metric_value(val_raw)
+                            }
+                        } else {
+                            parse_metric_value(val_raw)
+                        };
+                        if let Some(parsed) = parsed {
+                            let at_chunk_start = is_chunk_head_line && key_start == 0;
+                            raw_pairs.push((key_lower.to_owned(), parsed, at_chunk_start));
+                            i = chosen_end;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1653,6 +1974,76 @@ fn parse_unit_suffix(suffix: &str) -> Option<&'static str> {
     }
 }
 
+fn find_pm_separator(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == 0xC2 && i + 1 < n && bytes[i + 1] == 0xB1 {
+            return Some((i, 2));
+        }
+        if bytes[i] == b'+' {
+            if i + 2 < n && bytes[i + 1] == b'/' && bytes[i + 2] == b'-' {
+                return Some((i, 3));
+            }
+            if i + 1 < n && bytes[i + 1] == b'-' {
+                return Some((i, 2));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_pm_separator(bytes: &[u8], idx: usize) -> Option<usize> {
+    let n = bytes.len();
+    if idx + 1 < n && bytes[idx] == 0xC2 && bytes[idx + 1] == 0xB1 {
+        return Some(2);
+    }
+    if idx + 2 < n && bytes[idx] == b'+' && bytes[idx + 1] == b'/' && bytes[idx + 2] == b'-' {
+        return Some(3);
+    }
+    if idx + 1 < n && bytes[idx] == b'+' && bytes[idx + 1] == b'-' {
+        return Some(2);
+    }
+    None
+}
+
+fn ends_with_pm_separator(slice: &str) -> bool {
+    slice.ends_with('±') || slice.ends_with("+/-") || slice.ends_with("+-")
+}
+
+fn try_extend_kv_pm_span(line: &str, bytes: &[u8], v_start: usize, v_end: usize) -> Option<usize> {
+    let n = bytes.len();
+    let std_start = if ends_with_pm_separator(&line[v_start..v_end]) {
+        skip_ascii_hspaces(bytes, v_end)
+    } else {
+        let sep_pos = skip_ascii_hspaces(bytes, v_end);
+        let sep_len = starts_with_pm_separator(bytes, sep_pos)?;
+        skip_ascii_hspaces(bytes, sep_pos + sep_len)
+    };
+    if std_start >= n {
+        return None;
+    }
+    let mut pm_end = scan_value_token_end(bytes, std_start);
+    if pm_end <= std_start {
+        return None;
+    }
+    let after_std = skip_ascii_hspaces(bytes, pm_end);
+    if after_std < n && after_std > pm_end {
+        let unit_end = scan_value_token_end(bytes, after_std);
+        if unit_end > after_std {
+            let unit_cand = trim_value_punctuation(&line[after_std..unit_end]);
+            let next_non_ws = skip_ascii_hspaces(bytes, unit_end);
+            let followed_by_kv_sep = next_non_ws < n && matches!(bytes[next_non_ws], b'=' | b':');
+            if !followed_by_kv_sep && parse_unit_suffix(unit_cand).is_some() {
+                pm_end = unit_end;
+            }
+        }
+    }
+    Some(pm_end)
+}
+
 fn parse_metric_value(raw: &str) -> Option<ParsedValue> {
     let token = raw.trim();
     let bytes = token.as_bytes();
@@ -1665,16 +2056,55 @@ fn parse_metric_value(raw: &str) -> Option<ParsedValue> {
 
     let num_end = scan_finite_f64_prefix(bytes)?;
     let num_str = &token[..num_end];
-    let suffix = &token[num_end..];
-    let unit = if suffix.is_empty() {
+    let rest = &token[num_end..];
+    if rest.is_empty() {
+        let value = num_str.parse::<f64>().ok()?;
+        return value
+            .is_finite()
+            .then_some(ParsedValue::Finite { value, unit: None });
+    }
+    if let Some(unit) = parse_unit_suffix(rest) {
+        let value = num_str.parse::<f64>().ok()?;
+        return value.is_finite().then_some(ParsedValue::Finite {
+            value,
+            unit: Some(unit),
+        });
+    }
+
+    let (sep_pos, sep_len) = find_pm_separator(rest)?;
+    let before_sep = rest[..sep_pos].trim_matches([' ', '\t']);
+    let unit1 = if before_sep.is_empty() {
         None
     } else {
-        Some(parse_unit_suffix(suffix)?)
+        Some(parse_unit_suffix(before_sep)?)
+    };
+
+    let after_sep = rest[sep_pos + sep_len..].trim_start_matches([' ', '\t']);
+    let after_bytes = after_sep.as_bytes();
+    if after_bytes.is_empty() || matches!(after_bytes[0], b'+' | b'-') {
+        return None;
+    }
+
+    let std_end = scan_finite_f64_prefix(after_bytes)?;
+    let std_str = &after_sep[..std_end];
+    let std_val = std_str.parse::<f64>().ok()?;
+    if !std_val.is_finite() || std_val < 0.0 {
+        return None;
+    }
+
+    let std_rest = after_sep[std_end..].trim_matches([' ', '\t']);
+    let unit2 = if std_rest.is_empty() {
+        None
+    } else {
+        Some(parse_unit_suffix(std_rest)?)
     };
 
     let value = num_str.parse::<f64>().ok()?;
     if value.is_finite() {
-        Some(ParsedValue::Finite { value, unit })
+        Some(ParsedValue::Finite {
+            value,
+            unit: unit1.or(unit2),
+        })
     } else {
         None
     }
