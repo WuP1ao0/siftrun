@@ -1706,7 +1706,7 @@ fn is_benign_stderr_info_or_progress_line(line: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if is_tqdm_progress_bar_line(trimmed) {
+    if is_tqdm_progress_bar_line(trimmed) || is_benign_torch_cpp_info_line(trimmed) {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -2309,6 +2309,164 @@ fn is_python_system_exit_line(trimmed: &str) -> bool {
     trimmed == "SystemExit" || trimmed.starts_with("SystemExit:")
 }
 
+fn is_python_keyboard_interrupt_line(trimmed: &str) -> bool {
+    trimmed == "KeyboardInterrupt" || trimmed.starts_with("KeyboardInterrupt:")
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &needle_lower[1..];
+    let last_start = haystack.len() - nlen;
+    let mut i = 0;
+
+    if first_is_alpha {
+        while i <= last_start {
+            if (haystack[i] | 0x20) == first && haystack[i + 1..i + nlen].eq_ignore_ascii_case(tail)
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    } else {
+        while i <= last_start {
+            if haystack[i] == first && haystack[i + 1..i + nlen].eq_ignore_ascii_case(tail) {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+
+    None
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    find_ascii_ci(haystack, needle_lower).is_some()
+}
+
+fn contains_alnum_word_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = haystack.len();
+    let m = needle_lower.len();
+    if m == 0 || m > n {
+        return false;
+    }
+    let last = n - m;
+    let mut i = 0;
+    while i <= last {
+        if haystack[i..i + m].eq_ignore_ascii_case(needle_lower) {
+            let left_ok = i == 0 || !haystack[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + m == n || !haystack[i + m].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_torch_cpp_log_header(trimmed: &str) -> Option<(u8, &str, &str)> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 24
+        || bytes[0] != b'['
+        || !matches!(bytes[1], b'I' | b'W')
+        || bytes[6] != b' '
+        || bytes[9] != b':'
+        || bytes[12] != b':'
+        || bytes[15] != b'.'
+    {
+        return None;
+    }
+    if !(bytes[2..6].iter().all(u8::is_ascii_digit)
+        && bytes[7..9].iter().all(u8::is_ascii_digit)
+        && bytes[10..12].iter().all(u8::is_ascii_digit)
+        && bytes[13..15].iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    let level = bytes[1];
+    let mut i = 16;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 16 {
+        return None;
+    }
+    let ws_start = i;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i == ws_start {
+        return None;
+    }
+    let file_start = i;
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !matches!(bytes[i], b':' | b']' | b'[')
+    {
+        i += 1;
+    }
+    if i == file_start || i >= bytes.len() || bytes[i] != b':' {
+        return None;
+    }
+    let file_name = &trimmed[file_start..i];
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty()
+        || stem.ends_with('/')
+        || ext.is_empty()
+        || ext.len() > 8
+        || !ext.as_bytes()[0].is_ascii_alphabetic()
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    i += 1;
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == line_start || i >= bytes.len() || bytes[i] != b']' {
+        return None;
+    }
+    let after_bracket = &trimmed[i + 1..];
+    if !after_bracket.starts_with(' ') {
+        return None;
+    }
+    let payload = after_bracket.trim_start_matches(' ');
+    if payload.is_empty() {
+        return None;
+    }
+    Some((level, file_name, payload))
+}
+
+fn is_benign_torch_cpp_info_line(trimmed: &str) -> bool {
+    let Some((level, _, payload)) = parse_torch_cpp_log_header(trimmed) else {
+        return false;
+    };
+    if level != b'I' {
+        return false;
+    }
+    let payload_bytes = payload.as_bytes();
+    !contains_ascii_ci(payload_bytes, b"error")
+        && !contains_ascii_ci(payload_bytes, b"fatal")
+        && !contains_ascii_ci(payload_bytes, b"exception")
+        && !contains_ascii_ci(payload_bytes, b"traceback")
+        && !contains_alnum_word_ci(payload_bytes, b"oom")
+        && !contains_alnum_word_ci(payload_bytes, b"nan")
+        && !contains_alnum_word_ci(payload_bytes, b"inf")
+}
+
+fn has_fatal_process_group_nccl(trimmed: &str, lower: &str) -> bool {
+    lower.contains("processgroupnccl") && !is_benign_torch_cpp_info_line(trimmed)
+}
+
 fn has_glibc_version_not_found(lower: &str) -> bool {
     (lower.contains("glibcxx_")
         || lower.contains("version `glibc")
@@ -2346,6 +2504,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         || is_r_bioconductor_fatal_line(trimmed)
         || is_bibtex_or_latexmk_fatal_line(trimmed)
         || is_python_system_exit_line(trimmed)
+        || is_python_keyboard_interrupt_line(trimmed)
     {
         return true;
     }
@@ -2376,6 +2535,10 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "cuda out of memory",
         "outofmemoryerror",
         "cuda error:",
+        "cuda driver version is insufficient",
+        "found no nvidia driver on your system",
+        "cannot access gated repo",
+        "429 too many requests",
         "an illegal memory access was encountered",
         "device-side assert triggered",
         "cublas_status_",
@@ -2389,7 +2552,6 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "unhandled cuda error",
         "watchdog caught",
         "collective operation timeout",
-        "processgroupnccl",
         "nccl communicator",
         "nccl unhandled",
         "slurmstepd: error",
@@ -2454,6 +2616,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     }
     if is_cmake_error_line(&lower)
         || is_gnu_make_fatal_line(&lower)
+        || has_fatal_process_group_nccl(trimmed, &lower)
         || has_glibc_version_not_found(&lower)
         || has_hydra_not_in_struct(&lower)
         || has_hydra_config_load_error(&lower)

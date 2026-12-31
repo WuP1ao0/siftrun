@@ -12429,3 +12429,424 @@ fn summary_prioritizes_cycle30_cuda_abi_nccl_and_systemexit_fatals() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn summary_closes_v29a_benign_nccl_info_parity_and_retains_real_nccl_errors()
+-> Result<(), Box<dyn Error>> {
+    let benign_nccl_info_lines = [
+        "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL initialization options: size: 8",
+        "[I1231 09:10:01.000010 ProcessGroupNCCL.cpp:1022] [Rank 1] ProcessGroupNCCL created with device cuda:1 on host gpu01",
+        "[rank0]: [I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL initialization options: size: 8",
+        "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL info ready",
+    ];
+    for benign in benign_nccl_info_lines {
+        assert!(
+            !is_fatal_diagnostic_line(benign),
+            "benign PyTorch 2.3+ ProcessGroupNCCL info line unexpectedly classified fatal: '{benign}'"
+        );
+    }
+
+    let stage_names = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu", "amber", "bronze",
+        "cobalt", "emerald", "garnet", "indigo", "jade", "onyx", "quartz",
+    ];
+
+    let v29a_benign_line = "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL initialization options: size: 8";
+    for stream in [LogStream::Stdout, LogStream::Stderr] {
+        let exp_id = ExperimentId::new(format!(
+            "exp_c31_v29a_benign_{}",
+            if stream == LogStream::Stderr {
+                "err"
+            } else {
+                "out"
+            }
+        ))?;
+        let mut lines = vec![v29a_benign_line.to_owned()];
+        for name in stage_names {
+            lines.push(format!("INFO completed_stage_{name} status=ok"));
+        }
+        let chunk = make_chunk_record(
+            &exp_id,
+            1,
+            1,
+            stream,
+            false,
+            format!("{}\n", lines.join("\n")),
+        );
+        let (selected, envelope_bytes) = assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+        assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+        assert!(
+            !selected
+                .first()
+                .is_some_and(|line| line.contains("ProcessGroupNCCL.cpp:915")),
+            "v29a benign NCCL info line was promoted to summary.log_lines[0] on {stream:?}:\n{}",
+            selected.join("\n")
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|line| !line.contains("ProcessGroupNCCL.cpp:915")),
+            "v29a benign NCCL info line was not evicted cleanly on {stream:?}:\n{}",
+            selected.join("\n")
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|line| line.contains("completed_stage_quartz"))
+        );
+    }
+
+    let mixed_exp_id = ExperimentId::new("exp_c31_v29a_benign_mixed_streams")?;
+    let stderr_chunk = make_chunk_record(
+        &mixed_exp_id,
+        1,
+        1,
+        LogStream::Stderr,
+        false,
+        format!("{v29a_benign_line}\n"),
+    );
+    let stdout_lines: Vec<String> = stage_names
+        .iter()
+        .map(|name| format!("INFO completed_stage_{name} status=ok"))
+        .collect();
+    let stdout_chunk = make_chunk_record(
+        &mixed_exp_id,
+        2,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", stdout_lines.join("\n")),
+    );
+    let (mixed_selected, mixed_bytes) =
+        assemble_summary_bounded_envelope(&mixed_exp_id, &[stderr_chunk, stdout_chunk], 12)?;
+    assert!(mixed_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        mixed_selected
+            .iter()
+            .all(|line| !line.contains("ProcessGroupNCCL.cpp:915")),
+        "v29a benign stderr NCCL info line was promoted over stdout INFO lines:\n{}",
+        mixed_selected.join("\n")
+    );
+
+    let fatal_nccl_cases: [(&str, &str, &str); 10] = [
+        (
+            "pt23_e1231_collective_error",
+            "[E1231 09:10:05.123456 ProcessGroupNCCL.cpp:1538] [Rank 3] Caught collective operation error on device 3",
+            "ProcessGroupNCCL.cpp:1538",
+        ),
+        (
+            "pt_legacy_e_watchdog",
+            "[E ProcessGroupNCCL.cpp:1289] Watchdog caught collective operation timeout",
+            "ProcessGroupNCCL.cpp:1289",
+        ),
+        (
+            "pt_rank_e_watchdog",
+            "[rank0]:[E ProcessGroupNCCL.cpp:1289] [Rank 0] Watchdog caught collective operation timeout",
+            "Watchdog caught collective operation timeout",
+        ),
+        (
+            "pt23_w1231_nccl_warn",
+            "[W1231 09:10:05.123456 ProcessGroupNCCL.cpp:1538] [Rank 3] ProcessGroupNCCL degraded communicator",
+            "ProcessGroupNCCL degraded communicator",
+        ),
+        (
+            "pt23_i1231_fatal_payload",
+            "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL fatal failure",
+            "ProcessGroupNCCL fatal failure",
+        ),
+        (
+            "pt23_i1231_error_payload",
+            "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL caught error during init",
+            "ProcessGroupNCCL caught error during init",
+        ),
+        (
+            "pt23_i1231_oom_payload",
+            "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL hit OOM on buffer alloc",
+            "ProcessGroupNCCL hit OOM on buffer alloc",
+        ),
+        (
+            "pt23_i1231_exception_payload",
+            "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL exception in ring",
+            "ProcessGroupNCCL exception in ring",
+        ),
+        (
+            "pt23_i1231_nan_payload",
+            "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL observed nan",
+            "ProcessGroupNCCL observed nan",
+        ),
+        (
+            "pt23_i1231_inf_payload",
+            "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL observed inf",
+            "ProcessGroupNCCL observed inf",
+        ),
+    ];
+
+    for (idx, (name, fatal_line, expected_needle)) in fatal_nccl_cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "fatal NCCL case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            for has_fatal_flag in [false, true] {
+                let exp_id = ExperimentId::new(format!(
+                    "exp_c31_nccl_fatal_{name}_{}_{}",
+                    if stream == LogStream::Stderr {
+                        "err"
+                    } else {
+                        "out"
+                    },
+                    usize::from(has_fatal_flag)
+                ))?;
+                let mut lines: Vec<String> = (0..8u32)
+                    .map(|i| format!("INFO warmup_step_{i} status=ok"))
+                    .collect();
+                lines.push((*fatal_line).to_owned());
+                lines.extend(distinct_teardown_35_lines("INFO teardown"));
+                let chunk = make_chunk_record(
+                    &exp_id,
+                    i64::try_from(idx + 1).unwrap_or(1),
+                    1,
+                    stream,
+                    has_fatal_flag,
+                    format!("{}\n", lines.join("\n")),
+                );
+                let (selected, envelope_bytes) =
+                    assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+                assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+                let joined = selected.join("\n");
+                assert!(
+                    joined.contains(expected_needle),
+                    "fatal NCCL case {name} ({stream:?}, has_fatal={has_fatal_flag}) missing '{expected_needle}':\n{joined}"
+                );
+            }
+        }
+    }
+
+    let adversarial_benign_nccl = format!(
+        "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] {}",
+        "ProcessGroupNCCL ".repeat(4096)
+    );
+    let started_benign = std::time::Instant::now();
+    assert!(!is_fatal_diagnostic_line(&adversarial_benign_nccl));
+    assert!(started_benign.elapsed() < Duration::from_secs(2));
+
+    let adversarial_fatal_nccl = format!(
+        "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] {}error",
+        "ProcessGroupNCCL ".repeat(4096)
+    );
+    let started_fatal = std::time::Instant::now();
+    assert!(is_fatal_diagnostic_line(&adversarial_fatal_nccl));
+    assert!(started_fatal.elapsed() < Duration::from_secs(2));
+
+    let adversarial_utf8_nccl = format!(
+        "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] {}\u{4e2d}\u{6587}",
+        "ProcessGroupNCCL ".repeat(4096)
+    );
+    assert!(!is_fatal_diagnostic_line(&adversarial_utf8_nccl));
+
+    Ok(())
+}
+
+#[test]
+fn summary_prioritizes_cycle31_gpu_hf_429_and_keyboard_interrupt_fatals()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 15] = [
+        (
+            "cuda_driver_insuff_py",
+            "RuntimeError: CUDA driver version is insufficient for CUDA runtime version",
+            "CUDA driver version is insufficient",
+        ),
+        (
+            "cuda_driver_insuff_bare",
+            "CUDA driver version is insufficient for CUDA runtime version",
+            "CUDA driver version is insufficient",
+        ),
+        (
+            "no_nvidia_driver_py",
+            "RuntimeError: Found no NVIDIA driver on your system",
+            "Found no NVIDIA driver on your system",
+        ),
+        (
+            "no_nvidia_driver_bare",
+            "Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU",
+            "Found no NVIDIA driver on your system",
+        ),
+        (
+            "hf_gated_repo_err",
+            "GatedRepoError: 401 Client Error: Unauthorized for url: https://huggingface.co/meta-llama/Llama-3-8B/resolve/main/config.json. Cannot access gated repo for url",
+            "Cannot access gated repo",
+        ),
+        (
+            "hf_gated_repo_bare",
+            "401 Client Error: Unauthorized. Cannot access gated repo for url https://huggingface.co/org/private",
+            "Cannot access gated repo",
+        ),
+        (
+            "http_429_err",
+            "HTTPError: 429 Too Many Requests for url: https://huggingface.co/api/models/org/repo",
+            "429 Too Many Requests",
+        ),
+        (
+            "http_429_bare",
+            "429 Too Many Requests: rate limit exceeded",
+            "429 Too Many Requests",
+        ),
+        (
+            "keyboard_interrupt_bare",
+            "KeyboardInterrupt",
+            "KeyboardInterrupt",
+        ),
+        (
+            "keyboard_interrupt_colon",
+            "KeyboardInterrupt: user abort",
+            "KeyboardInterrupt: user abort",
+        ),
+        (
+            "keyboard_interrupt_rank0",
+            "[rank0]: KeyboardInterrupt",
+            "[rank0]: KeyboardInterrupt",
+        ),
+        (
+            "keyboard_interrupt_rank0_msg",
+            "[rank0]: KeyboardInterrupt: cancelled by SIGINT",
+            "[rank0]: KeyboardInterrupt: cancelled by SIGINT",
+        ),
+        (
+            "keyboard_interrupt_rank_space",
+            "Rank 3: KeyboardInterrupt",
+            "Rank 3: KeyboardInterrupt",
+        ),
+        (
+            "keyboard_interrupt_mpi_stderr",
+            "[1,0]<stderr>: KeyboardInterrupt",
+            "[1,0]<stderr>: KeyboardInterrupt",
+        ),
+        (
+            "keyboard_interrupt_leading_ws",
+            "   KeyboardInterrupt: ctrl-c",
+            "KeyboardInterrupt: ctrl-c",
+        ),
+    ];
+
+    assert!(is_fatal_diagnostic_line(
+        "CUDA DRIVER VERSION IS INSUFFICIENT"
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "FOUND NO NVIDIA DRIVER ON YOUR SYSTEM"
+    ));
+    assert!(is_fatal_diagnostic_line("CANNOT ACCESS GATED REPO"));
+    assert!(is_fatal_diagnostic_line("429 TOO MANY REQUESTS"));
+
+    for (idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "Cycle 31 fatal case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            for has_fatal_flag in [false, true] {
+                let exp_id = ExperimentId::new(format!(
+                    "exp_c31_{name}_{}_{}",
+                    if stream == LogStream::Stderr {
+                        "err"
+                    } else {
+                        "out"
+                    },
+                    usize::from(has_fatal_flag)
+                ))?;
+                let mut lines: Vec<String> = (0..10u32)
+                    .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                    .collect();
+                lines.push((*fatal_line).to_owned());
+                lines.extend(distinct_teardown_35_lines("INFO teardown"));
+                let chunk = make_chunk_record(
+                    &exp_id,
+                    i64::try_from(idx + 1).unwrap_or(1),
+                    1,
+                    stream,
+                    has_fatal_flag,
+                    format!("{}\n", lines.join("\n")),
+                );
+                let (selected, envelope_bytes) =
+                    assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+                assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+                let joined = selected.join("\n");
+                assert!(
+                    joined.contains(expected_needle),
+                    "Cycle 31 case {name} ({stream:?}, has_fatal={has_fatal_flag}) missing '{expected_needle}' in summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    let anti_fp_lines = [
+        "nvidia driver version: 550.54",
+        "cuda driver version: 550.54",
+        "gated attention layer",
+        "0 requests",
+        "429 requests completed",
+        "catching KeyboardInterrupt cleanly",
+        "KeyboardInterruptHandler ready",
+        "KeyboardInterruptHandler: ready",
+        "keyboardinterrupt",
+        "keyboardinterrupt: user abort",
+        "KeyboardInterrupt 2",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "Cycle 31 anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c31_v29d1_antifp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "Cycle 31 anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    let adversarial_benign = format!(
+        "{}{}{}{}{}",
+        "cuda driver version is ".repeat(2048),
+        "found no nvidia driver ".repeat(2048),
+        "cannot access gated ".repeat(2048),
+        "429 too many ".repeat(2048),
+        "KeyboardInterruptHandler ".repeat(2048)
+    );
+    let started_benign = std::time::Instant::now();
+    assert!(!is_fatal_diagnostic_line(&adversarial_benign));
+    assert!(started_benign.elapsed() < Duration::from_secs(2));
+
+    let adversarial_utf8_fatal = format!(
+        "{}Cannot access gated repo for url",
+        "\u{4e2d}\u{6587} ".repeat(8192)
+    );
+    let started_fatal = std::time::Instant::now();
+    assert!(is_fatal_diagnostic_line(&adversarial_utf8_fatal));
+    assert!(started_fatal.elapsed() < Duration::from_secs(2));
+
+    let adversarial_utf8_benign = format!(
+        "{}nvidia driver version: 550.54",
+        "\u{4e2d}\u{6587} ".repeat(8192)
+    );
+    assert!(!is_fatal_diagnostic_line(&adversarial_utf8_benign));
+
+    Ok(())
+}
