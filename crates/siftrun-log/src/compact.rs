@@ -462,10 +462,16 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     match bytes[0] {
-        b'+' | b'-'
-            if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) =>
-        {
+        b'+' if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<UV_INSTALL>");
+        }
+        b'-' => {
+            if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<UV_INSTALL>");
+            }
+            if is_cmake_configure_chatter_line(trimmed) {
+                return Some("<CMAKE_CONFIGURE>");
+            }
         }
         b'#' if is_docker_buildkit_step_line(trimmed)
             && !contains_docker_build_error_keyword(bytes) =>
@@ -596,6 +602,36 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_cmake_configure_chatter_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("-- ") else {
+        return false;
+    };
+    let bytes = trimmed.as_bytes();
+    if contains_build_error_keyword(bytes)
+        || contains_ascii_ci(bytes, b"notfound")
+        || contains_ascii_ci(bytes, b"not found")
+    {
+        return false;
+    }
+    let trimmed_end = trimmed.trim_end();
+    if ends_with_ascii_ci(trimmed_end.as_bytes(), b" - failed")
+        || ends_with_ascii_ci(trimmed_end.as_bytes(), b" - not found")
+    {
+        return false;
+    }
+    (rest.starts_with("The ") && contains_ascii_ci(rest.as_bytes(), b"compiler identification"))
+        || rest.starts_with("Detecting ")
+        || rest.starts_with("Check for ")
+        || rest.starts_with("Found ")
+        || rest.starts_with("Looking for ")
+        || rest.starts_with("Performing Test ")
+}
+
+fn ends_with_ascii_ci(haystack: &[u8], suffix_lower: &[u8]) -> bool {
+    haystack.len() >= suffix_lower.len()
+        && haystack[haystack.len() - suffix_lower.len()..].eq_ignore_ascii_case(suffix_lower)
 }
 
 fn is_uv_install_package_line(trimmed: &str) -> bool {
@@ -1385,5 +1421,48 @@ mod tests {
             &mut tmpl,
         );
         assert_ne!(tmpl, "<DOCKER_BUILD_STEP>");
+    }
+
+    #[test]
+    fn buckets_cmake_configure_chatter_without_folding_errors_or_missing_checks() {
+        let mut tmpl = String::new();
+
+        for chatter in [
+            "-- The C compiler identification is GNU 11.4.0",
+            "-- The CXX compiler identification is GNU 11.4.0",
+            "-- The CUDA compiler identification is NVIDIA 12.1.105",
+            "-- Detecting C compiler ABI info",
+            "-- Detecting C compiler ABI info - done",
+            "-- Check for working C compiler: /usr/bin/cc - skipped",
+            "-- Found Python3: /usr/bin/python3 (found version \"3.11.8\")",
+            "-- Looking for pthread.h",
+            "-- Looking for pthread.h - found",
+            "-- Performing Test CMAKE_HAVE_LIBC_PTHREAD",
+            "-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success",
+        ] {
+            line_template_into(chatter, &mut tmpl);
+            assert_eq!(
+                tmpl, "<CMAKE_CONFIGURE>",
+                "expected CMake configure fold for: {chatter}"
+            );
+        }
+
+        for preserved in [
+            "-- Performing Test HAS_AVX512 - Failed",
+            "-- Performing Test HAS_FP8 - FAILED",
+            "-- Looking for sys/types.h - not found",
+            "-- Looking for nccl.h - Not Found",
+            "-- Found NCCL: NCCL_LIBRARY-NOTFOUND",
+            "-- Could NOT find NCCL (missing: NCCL_LIBRARIES NCCL_INCLUDE_DIRS)",
+            "CMake Error at CMakeLists.txt:94 (find_package):",
+            "-- The project version is 1.2.3",
+            "-- Found CUDA: error: driver mismatch",
+        ] {
+            line_template_into(preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<CMAKE_CONFIGURE>",
+                "must NOT fold CMake diagnostic/non-chatter line: {preserved}"
+            );
+        }
     }
 }

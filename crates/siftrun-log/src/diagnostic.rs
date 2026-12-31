@@ -257,7 +257,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         return LineDiagnosticKind::Fatal;
     }
 
-    let mut preserve = false;
+    let mut preserve = starts_with_ascii_ci(bytes, b"-- could not find ");
     let mut i = 0;
     let limit = n - 1;
 

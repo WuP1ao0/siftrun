@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -493,6 +494,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             is_chunk_head_line,
             feats.has_percent,
             feats.has_lbracket,
+            feats.has_lparen,
         );
         if !had_metrics && let Some(ep) = line_epoch {
             banner_epoch = Some(ep);
@@ -1212,6 +1214,8 @@ fn try_extract_pipe_kv_line(
     banner_epoch: Option<i64>,
     has_percent: bool,
 ) -> Option<(Vec<ExtractedMetric>, Option<i64>)> {
+    let unwrapped = unwrap_scalar_tensor_wrappers(line);
+    let line = unwrapped.as_ref();
     if is_system_error_kv_skip_line(line)
         || starts_with_error_class_prefix(line)
         || (has_percent && has_progress_bar_marker(line))
@@ -2889,7 +2893,7 @@ fn is_quoted_kv_non_metric_literal(trimmed: &str) -> bool {
 
 fn try_extract_quoted_kv_line(line: &str, banner_epoch: Option<i64>) -> Option<ExtractedMetric> {
     let trimmed = line.trim();
-    let (key_raw, val_slice) = parse_quoted_kv_parts(trimmed)?;
+    let (key_raw, raw_val_slice) = parse_quoted_kv_parts(trimmed)?;
     let key_lower = key_raw.to_ascii_lowercase();
     if is_ignored_key(&key_lower)
         || !is_valid_metric_key(&key_lower)
@@ -2899,6 +2903,8 @@ fn try_extract_quoted_kv_line(line: &str, banner_epoch: Option<i64>) -> Option<E
         return None;
     }
 
+    let val_cow = unwrap_scalar_tensor_wrappers(raw_val_slice);
+    let val_slice = val_cow.as_ref();
     let val_bytes = val_slice.as_bytes();
     let first = val_bytes[0];
     if matches!(first, b'{' | b'[') {
@@ -2974,7 +2980,8 @@ fn parse_json_object_lenient(slice: &str) -> Option<Value> {
         return Some(val);
     }
 
-    let normalized_nonfinite = replace_bare_nonfinite_json_tokens(slice);
+    let unwrapped = unwrap_scalar_tensor_wrappers(slice);
+    let normalized_nonfinite = replace_bare_nonfinite_json_tokens(&unwrapped);
     if let Ok(val) = serde_json::from_str::<Value>(&normalized_nonfinite)
         && val.is_object()
     {
@@ -2989,6 +2996,303 @@ fn parse_json_object_lenient(slice: &str) -> Option<Value> {
     }
 
     None
+}
+
+const SCALAR_WRAPPER_PREFIXES: &[&str] = &[
+    "torch.tensor(",
+    "numpy.float16(",
+    "numpy.float32(",
+    "numpy.float64(",
+    "numpy.int32(",
+    "numpy.int64(",
+    "DeviceArray(",
+    "np.float16(",
+    "np.float32(",
+    "np.float64(",
+    "np.int32(",
+    "np.int64(",
+    "jnp.array(",
+    "tf.Tensor(",
+    "tensor(",
+    "Array(",
+];
+
+fn contains_scalar_wrapper_hint(input: &str) -> bool {
+    if !input.contains('(') {
+        return false;
+    }
+    input.contains("tensor(")
+        || input.contains("Tensor(")
+        || input.contains("float")
+        || input.contains("int")
+        || input.contains("Array(")
+        || input.contains("jnp.array(")
+}
+
+fn unwrap_scalar_tensor_wrappers(input: &str) -> Cow<'_, str> {
+    if !contains_scalar_wrapper_hint(input) {
+        return Cow::Borrowed(input);
+    }
+
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'"' {
+            if let Some(close_idx) = find_closing_quote(bytes, i, b'"') {
+                i = close_idx + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            let is_apostrophe = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            if !is_apostrophe && let Some(close_idx) = find_closing_quote(bytes, i, b'\'') {
+                i = close_idx + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(prefix_len) = match_scalar_wrapper_prefix(input, i) {
+            let open_paren_idx = i + prefix_len - 1;
+            if let Some((end_idx, scalar)) = parse_scalar_wrapper_at(input, open_paren_idx) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(n));
+                buf.push_str(&input[last_copied..i]);
+                buf.push_str(&scalar);
+                last_copied = end_idx;
+                i = end_idx;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            if last_copied < n {
+                buf.push_str(&input[last_copied..]);
+            }
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn find_closing_quote(bytes: &[u8], open_idx: usize, quote: u8) -> Option<usize> {
+    let mut i = open_idx + 1;
+    let n = bytes.len();
+    while i < n {
+        if bytes[i] == b'\\' && i + 1 < n {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_scalar_wrapper_prefix(input: &str, idx: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if idx > 0 {
+        let prev = bytes[idx - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' {
+            return None;
+        }
+    }
+    if !matches!(bytes[idx], b't' | b'n' | b'D' | b'j' | b'A') {
+        return None;
+    }
+    let rest = &input[idx..];
+    for &prefix in SCALAR_WRAPPER_PREFIXES {
+        if rest.starts_with(prefix) {
+            return Some(prefix.len());
+        }
+    }
+    None
+}
+
+fn scan_balanced_wrapper(
+    bytes: &[u8],
+    open_paren_idx: usize,
+    mut top_commas: Option<&mut Vec<usize>>,
+) -> Option<usize> {
+    let n = bytes.len();
+    let mut j = open_paren_idx + 1;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut angle_depth: usize = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while j < n {
+        let b = bytes[j];
+        if in_single {
+            if b == b'\\' && j + 1 < n {
+                j += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            j += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && j + 1 < n {
+                j += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            j += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    if bracket_depth == 0 && brace_depth == 0 && angle_depth == 0 {
+                        return Some(j);
+                    }
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                bracket_depth = bracket_depth.checked_sub(1)?;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                brace_depth = brace_depth.checked_sub(1)?;
+            }
+            b'<' => angle_depth += 1,
+            b'>' => {
+                angle_depth = angle_depth.checked_sub(1)?;
+            }
+            b',' if paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && angle_depth == 0 =>
+            {
+                if let Some(commas) = top_commas.as_mut() {
+                    commas.push(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+
+    None
+}
+
+fn find_balanced_wrapper_end(bytes: &[u8], open_paren_idx: usize) -> Option<usize> {
+    scan_balanced_wrapper(bytes, open_paren_idx, None).map(|close_idx| close_idx + 1)
+}
+
+fn parse_scalar_wrapper_at(input: &str, open_paren_idx: usize) -> Option<(usize, Cow<'_, str>)> {
+    let mut top_commas: Vec<usize> = Vec::new();
+    let close_idx = scan_balanced_wrapper(input.as_bytes(), open_paren_idx, Some(&mut top_commas))?;
+    let first_end = top_commas.first().copied().unwrap_or(close_idx);
+    let first_arg = input[open_paren_idx + 1..first_end].trim();
+    let scalar_literal = normalize_scalar_wrapper_number(first_arg)?;
+
+    for (idx, &comma_pos) in top_commas.iter().enumerate() {
+        let arg_end = top_commas.get(idx + 1).copied().unwrap_or(close_idx);
+        let kwarg = input[comma_pos + 1..arg_end].trim();
+        if !is_valid_wrapper_metadata_kwarg(kwarg) {
+            return None;
+        }
+    }
+
+    Some((close_idx + 1, scalar_literal))
+}
+
+fn normalize_scalar_wrapper_number(raw: &str) -> Option<Cow<'_, str>> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(special) = parse_special_float(raw) {
+        return Some(Cow::Borrowed(match special {
+            MetricSpecialValue::Nan => "NaN",
+            MetricSpecialValue::PosInf => "inf",
+            MetricSpecialValue::NegInf => "-inf",
+        }));
+    }
+    parse_strict_finite_f64(raw)?;
+
+    let without_plus = raw.strip_prefix('+').unwrap_or(raw);
+    let (sign, unsigned) = match without_plus.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", without_plus),
+    };
+    let exp_pos = unsigned.find(['e', 'E']);
+    let (mantissa, exponent) = match exp_pos {
+        Some(pos) => (&unsigned[..pos], &unsigned[pos..]),
+        None => (unsigned, ""),
+    };
+    let needs_leading_zero = mantissa.starts_with('.');
+    let needs_trailing_zero = mantissa.ends_with('.');
+    if !needs_leading_zero && !needs_trailing_zero && raw.len() == without_plus.len() {
+        return Some(Cow::Borrowed(raw));
+    }
+
+    let mut out = String::with_capacity(without_plus.len() + 2);
+    out.push_str(sign);
+    if needs_leading_zero {
+        out.push('0');
+    }
+    out.push_str(mantissa);
+    if needs_trailing_zero {
+        out.push('0');
+    }
+    out.push_str(exponent);
+    Some(Cow::Owned(out))
+}
+
+fn is_valid_wrapper_metadata_kwarg(kwarg: &str) -> bool {
+    let Some((raw_key, raw_val)) = kwarg.split_once('=') else {
+        return false;
+    };
+    let key = raw_key.trim();
+    let val = raw_val.trim();
+    let key_bytes = key.as_bytes();
+    if key_bytes.is_empty() || key_bytes.len() > 32 || val.is_empty() {
+        return false;
+    }
+    if !(key_bytes[0].is_ascii_alphabetic() || key_bytes[0] == b'_') {
+        return false;
+    }
+    if !key_bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    if key == "shape" {
+        return val
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(|inner| inner.trim().is_empty());
+    }
+    true
 }
 
 fn push_next_utf8_char(input: &str, bytes: &[u8], i: usize, out: &mut String) -> usize {
@@ -3286,7 +3590,15 @@ fn extract_kv_line(
     is_chunk_head_line: bool,
     has_percent: bool,
     has_lbracket: bool,
+    has_lparen: bool,
 ) -> (Vec<ExtractedMetric>, Option<i64>, bool) {
+    let unwrapped = if has_lparen {
+        unwrap_scalar_tensor_wrappers(line)
+    } else {
+        Cow::Borrowed(line)
+    };
+    let line = unwrapped.as_ref();
+    let check_wrapper_skip = has_lparen && line.contains('(');
     let bracket_coords = if has_lbracket {
         parse_bracketed_coords(line)
     } else {
@@ -3315,6 +3627,14 @@ fn extract_kv_line(
             while i < n && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
+            continue;
+        }
+
+        if check_wrapper_skip
+            && let Some(prefix_len) = match_scalar_wrapper_prefix(line, i)
+            && let Some(end_idx) = find_balanced_wrapper_end(bytes, i + prefix_len - 1)
+        {
+            i = end_idx;
             continue;
         }
 
@@ -4327,12 +4647,14 @@ fn is_ignored_key(key: &str) -> bool {
 
 #[cfg(test)]
 mod unit_tests {
+    use std::borrow::Cow;
     use std::error::Error;
 
     use siftrun_core::MetricSpecialValue;
 
     use super::{
         IGNORED_KEYS, extract_metrics, has_progress_bar_marker, try_extract_quoted_kv_line,
+        unwrap_scalar_tensor_wrappers,
     };
 
     fn approx_eq(actual: f64, expected: f64, tol: f64) -> bool {
@@ -4632,5 +4954,72 @@ mod unit_tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn unwraps_scalar_tensor_numpy_jax_tf_wrappers_and_blocks_non_scalars() {
+        assert!(matches!(
+            unwrap_scalar_tensor_wrappers("loss=0.25 acc=91.4"),
+            Cow::Borrowed("loss=0.25 acc=91.4")
+        ));
+        assert!(matches!(
+            unwrap_scalar_tensor_wrappers("score=foo(3.14) vec=tensor([1.0, 2.0])"),
+            Cow::Borrowed("score=foo(3.14) vec=tensor([1.0, 2.0])")
+        ));
+        assert!(matches!(
+            unwrap_scalar_tensor_wrappers("x=my_tensor(3.14) y=foo.tensor(1.5)"),
+            Cow::Borrowed("x=my_tensor(3.14) y=foo.tensor(1.5)")
+        ));
+        assert!(matches!(
+            unwrap_scalar_tensor_wrappers(
+                "bad=tensor(1.0, 2.0) shape=tf.Tensor(0.95, shape=(2,), dtype=float32)"
+            ),
+            Cow::Borrowed("bad=tensor(1.0, 2.0) shape=tf.Tensor(0.95, shape=(2,), dtype=float32)")
+        ));
+        assert!(matches!(
+            unwrap_scalar_tensor_wrappers("{\"note\": \"tensor(nan)\"}"),
+            Cow::Borrowed("{\"note\": \"tensor(nan)\"}")
+        ));
+
+        assert_eq!(
+            unwrap_scalar_tensor_wrappers(
+                "{'epoch': 2, 'train/loss': tensor(0.3412, device='cuda:0'), 'val/acc': np.float64(89.45)}"
+            )
+            .as_ref(),
+            "{'epoch': 2, 'train/loss': 0.3412, 'val/acc': 89.45}"
+        );
+        assert_eq!(
+            unwrap_scalar_tensor_wrappers(
+                "a=torch.tensor(0.15, dtype=torch.float32) b=tensor(0.2815, grad_fn=<MeanBackward0>) c=tf.Tensor(0.95, shape=(), dtype=float32)"
+            )
+            .as_ref(),
+            "a=0.15 b=0.2815 c=0.95"
+        );
+        assert_eq!(
+            unwrap_scalar_tensor_wrappers(
+                "a=np.float16(0.5) b=np.float32(1.24) c=np.int32(7) d=np.int64(100) e=numpy.float32(2.5) f=numpy.float64(3.5)"
+            )
+            .as_ref(),
+            "a=0.5 b=1.24 c=7 d=100 e=2.5 f=3.5"
+        );
+        assert_eq!(
+            unwrap_scalar_tensor_wrappers(
+                "a=Array(0.4120, dtype=float32) b=DeviceArray(0.88, dtype=float32, weak_type=True) c=jnp.array(0.91)"
+            )
+            .as_ref(),
+            "a=0.4120 b=0.88 c=0.91"
+        );
+        assert_eq!(
+            unwrap_scalar_tensor_wrappers(
+                "a=tensor(nan, device='cuda:0') b=tensor(-inf, device='cuda:0') c=np.float32(inf) d=tensor(1., device='cuda:0') e=tensor(.5)"
+            )
+            .as_ref(),
+            "a=NaN b=-inf c=inf d=1.0 e=0.5"
+        );
+        assert_eq!(
+            unwrap_scalar_tensor_wrappers("model's eval_loss: tensor(0.2815, device='cuda:0')")
+                .as_ref(),
+            "model's eval_loss: 0.2815"
+        );
     }
 }
