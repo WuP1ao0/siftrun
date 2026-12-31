@@ -11,9 +11,9 @@ use siftrun_core::{
     AuditMode, AuditRequest, AuditVerdict, Clock, CommandExecutor, CompressionStats, CoreError,
     EnvelopeStatus, ExecTargetSpec, ExpSubmitInput, ExperimentId, ExperimentStatus,
     ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogProcessor,
-    LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MetricQuery, NewExperiment, NewLogChunk,
-    PaperAuditor, ProcessedLogChunk, RequestId, ResponseEnvelope, SystemClock, WorkspaceConfig,
-    WorkspaceId,
+    LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MetricQuery, MetricSpecialValue, NewExperiment,
+    NewLogChunk, PaperAuditor, ProcessedLogChunk, RequestId, ResponseEnvelope, SystemClock,
+    WorkspaceConfig, WorkspaceId,
 };
 use siftrun_exec::{LocalExecutor, build_remote_exec_command};
 use siftrun_log::DeterministicLogProcessor;
@@ -766,6 +766,62 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
             fatal_payload: "slurmstepd: job 42 preempted by higher priority partition",
             expected_sentinels: &["job 42 preempted by higher priority partition"],
         },
+        PositiveFatalCase {
+            case_id: "c30_abi_glibcxx_not_found",
+            stream: LogStream::Stderr,
+            fatal_payload: "ImportError: /lib/x86_64-linux-gnu/libstdc++.so.6: version 'GLIBCXX_3.4.30' not found",
+            expected_sentinels: &["version 'GLIBCXX_3.4.30' not found"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_abi_glibc_backtick_not_found",
+            stream: LogStream::Stderr,
+            fatal_payload: "/lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by _ext.so)",
+            expected_sentinels: &["version `GLIBC_2.34' not found"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_abi_undefined_symbol",
+            stream: LogStream::Stderr,
+            fatal_payload: "ImportError: /opt/venv/lib/python3.11/site-packages/_C.so: undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            expected_sentinels: &[
+                "undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c30_nccl_unhandled_system_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "NCCL WARN Call to connect returned Connection refused, unhandled system error",
+            expected_sentinels: &["unhandled system error"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_nccl_unhandled_cuda_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "NCCL WARN Call to connect returned Connection refused, unhandled cuda error",
+            expected_sentinels: &["unhandled cuda error"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_cuda_illegal_memory_access",
+            stream: LogStream::Stderr,
+            fatal_payload: "CUDA error: an illegal memory access was encountered",
+            expected_sentinels: &["an illegal memory access was encountered"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_cuda_device_side_assert",
+            stream: LogStream::Stderr,
+            fatal_payload: "CUDA error: device-side assert triggered",
+            expected_sentinels: &["device-side assert triggered"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_python_system_exit_2",
+            stream: LogStream::Stderr,
+            fatal_payload: "SystemExit: 2",
+            expected_sentinels: &["SystemExit: 2"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_python_rank0_system_exit_1",
+            stream: LogStream::Stderr,
+            fatal_payload: "[rank0]: SystemExit: 1",
+            expected_sentinels: &["SystemExit: 1"],
+        },
     ]
 }
 
@@ -950,6 +1006,31 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             case_id: "c29_allocated_memory_antifp",
             stream: LogStream::Stdout,
             payload: "allocated memory: 12 GB",
+        },
+        NegativeBenignCase {
+            case_id: "c30_glibcxx_available_antifp",
+            stream: LogStream::Stdout,
+            payload: "GLIBCXX_3.4.30 available",
+        },
+        NegativeBenignCase {
+            case_id: "c30_zero_undefined_symbols_antifp",
+            stream: LogStream::Stdout,
+            payload: "0 undefined symbols",
+        },
+        NegativeBenignCase {
+            case_id: "c30_memory_access_latency_antifp",
+            stream: LogStream::Stdout,
+            payload: "memory access latency: 12ns",
+        },
+        NegativeBenignCase {
+            case_id: "c30_catching_system_exit_antifp",
+            stream: LogStream::Stdout,
+            payload: "catching SystemExit cleanly in test harness",
+        },
+        NegativeBenignCase {
+            case_id: "c30_system_exit_handler_antifp",
+            stream: LogStream::Stdout,
+            payload: "SystemExitHandler initialized",
         },
     ]
 }
@@ -4292,4 +4373,631 @@ fn c29_lander_parity_npm_and_slurm_preempt_lock() -> Result<(), Box<dyn Error>> 
         },
     ];
     assert_c29_fatal_parity_batch("c29_lander_parity", 96_000, &positives, &negatives)
+}
+
+fn assert_c30_fatal_parity_batch(
+    label: &str,
+    base_ts: i64,
+    positives: &[PositiveFatalCase],
+    negatives: &[NegativeBenignCase],
+) -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new(label)?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    for (idx, case) in positives.iter().enumerate() {
+        let raw = build_padded_fatal_chunk(case.fatal_payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            processed.has_fatal_trace,
+            "DeterministicLogProcessor missed Cycle 30 fatal case '{}'",
+            case.case_id
+        );
+        assert!(
+            processed.compacted_line_count >= 45,
+            "Cycle 30 fatal case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_pos_{idx:02}"),
+            case.case_id,
+            base_ts + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 100 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_pos_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 30 summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(
+            parsed.status,
+            EnvelopeStatus::Ok,
+            "summary query failed for Cycle 30 case '{}'",
+            case.case_id
+        );
+        let summary = parsed
+            .data
+            .ok_or_else(|| format!("missing summary data for Cycle 30 case '{}'", case.case_id))?;
+        assert!(
+            summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace was false for Cycle 30 case '{}'",
+            case.case_id
+        );
+        for &sentinel in case.expected_sentinels {
+            assert!(
+                summary
+                    .log_lines
+                    .iter()
+                    .any(|line| line.text.contains(sentinel)),
+                "split-brain drift on Cycle 30 case '{}': expected sentinel {:?} in summary.log_lines={:?}",
+                case.case_id,
+                sentinel,
+                summary.log_lines
+            );
+        }
+    }
+
+    for (idx, case) in negatives.iter().enumerate() {
+        let raw = build_padded_negative_chunk(case.payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            !processed.has_fatal_trace,
+            "DeterministicLogProcessor false-positived Cycle 30 benign case '{}': {:?}",
+            case.case_id, case.payload
+        );
+        assert!(
+            processed.compacted_line_count >= 36,
+            "Cycle 30 benign case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_neg_{idx:02}"),
+            case.case_id,
+            base_ts + 500 + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 600 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_neg_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 30 anti-FP summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        let summary = parsed.data.ok_or_else(|| {
+            format!(
+                "missing summary data for Cycle 30 benign case '{}'",
+                case.case_id
+            )
+        })?;
+        assert!(
+            !summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace false-positived Cycle 30 benign case '{}'",
+            case.case_id
+        );
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .all(|line| !line.text.contains(case.payload)),
+            "summary.rs promoted Cycle 30 benign case '{}' as fatal ahead of teardown lines: {:?}",
+            case.case_id,
+            summary.log_lines
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c30_pt23_cpp_compaction_and_error_preservation_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c30_pt23_cpp")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let mut raw = String::new();
+    for rank in 0..8usize {
+        let _ = writeln!(
+            raw,
+            "[I1231 09:10:01.00000{rank} ProcessGroupNCCL.cpp:915] [Rank {rank}] ProcessGroupNCCL initialization options: size: 8, global rank: {rank}, TIMEOUT(ms): 1800000"
+        );
+        let _ = writeln!(
+            raw,
+            "[I1231 09:10:01.00001{rank} ProcessGroupNCCL.cpp:1022] [Rank {rank}] ProcessGroupNCCL created with device cuda:{rank} on host gpu01"
+        );
+        let _ = writeln!(
+            raw,
+            "[W1231 09:10:02.00000{rank} socket.cpp:697] [c10d] The client socket has failed to connect to [gpu01]:29500 (errno: 111 - Connection refused)."
+        );
+    }
+    let fatal_line = "[E1231 09:10:05.123456 ProcessGroupNCCL.cpp:1538] [Rank 3] Caught collective operation error on device 3";
+    let _ = writeln!(raw, "{fatal_line}");
+
+    let processed = processor.process_chunk(LogStream::Stderr, raw.as_bytes());
+    let stats = CompressionStats::from_totals(
+        processed.raw_bytes as u64,
+        processed.compacted_bytes as u64,
+        processed.has_fatal_trace,
+    );
+
+    assert!(
+        processed.has_fatal_trace,
+        "DeterministicLogProcessor missed [E1231 ... ProcessGroupNCCL.cpp:1538] fatal"
+    );
+    assert!(
+        stats.compression_ratio >= 0.82,
+        "expected >= 0.82 compaction ratio on Cycle 30 PT 2.3+ C++ startup stream, got {:.4} ({} -> {} B)\n{}",
+        stats.compression_ratio,
+        processed.raw_bytes,
+        processed.compacted_bytes,
+        processed.compacted_text
+    );
+    assert!(
+        processed.compacted_text.contains("[repeated "),
+        "expected PT 2.3+ C++ startup stream to fold into [repeated ...]: {}",
+        processed.compacted_text
+    );
+    assert!(
+        processed
+            .compacted_text
+            .lines()
+            .any(|line| line == fatal_line),
+        "fatal error line missing from compacted text: expected {fatal_line:?} in {:?}",
+        processed.compacted_text
+    );
+
+    let exp_id = register_experiment(&store, "exp_c30_pt23_cpp", "c30_pt23_cpp", 97_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 97_001, &processed)?;
+
+    let bounded_tail = worker.query_log_and_metrics_json(
+        RequestId::new("req_c30_pt23_cpp_tail")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Tail,
+            query: None,
+            stream: Some(LogStream::Stderr),
+            metric_names: None,
+            cursor: None,
+            limit: Some(25),
+        },
+    );
+    assert!(
+        bounded_tail.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 30 PT 2.3+ tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_tail.len()
+    );
+    let parsed_tail: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_tail.as_str())?;
+    assert_eq!(parsed_tail.status, EnvelopeStatus::Ok);
+    let tail_data = parsed_tail
+        .data
+        .ok_or("missing Cycle 30 PT 2.3+ tail data")?;
+    assert!(
+        tail_data.compression.compression_ratio >= 0.82,
+        "tail compression ratio dropped below 0.82: {:.4}",
+        tail_data.compression.compression_ratio
+    );
+    assert!(
+        tail_data.compression.has_fatal_trace,
+        "Cycle 30 PT 2.3+ tail.compression.has_fatal_trace was false"
+    );
+    assert!(
+        tail_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == fatal_line),
+        "expected verbatim [E1231 ... ProcessGroupNCCL.cpp:1538] in WorkerRuntime tail: {:?}",
+        tail_data.log_lines
+    );
+
+    let bounded_summary = worker.query_log_and_metrics_json(
+        RequestId::new("req_c30_pt23_cpp_summary")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_summary.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 30 PT 2.3+ summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_summary.len()
+    );
+    let parsed_summary: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_summary.as_str())?;
+    assert_eq!(parsed_summary.status, EnvelopeStatus::Ok);
+    let summary_data = parsed_summary
+        .data
+        .ok_or("missing Cycle 30 PT 2.3+ summary data")?;
+    assert!(
+        summary_data.compression.has_fatal_trace,
+        "Cycle 30 PT 2.3+ summary.compression.has_fatal_trace was false"
+    );
+    assert!(
+        summary_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == fatal_line),
+        "expected verbatim [E1231 ... ProcessGroupNCCL.cpp:1538] in WorkerRuntime summary.log_lines: {:?}",
+        summary_data.log_lines
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c30_sacrebleu_v1_and_grad_norm_metrics_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c30_sacrebleu_v1")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let chunk1_raw = concat!(
+        "BLEU+case.mixed+numrefs.1+smooth.exp+tok.13a+version.1.5.1 = 34.81 67.2/42.1/28.9/20.4 (BP = 0.985, ratio = 0.985)\n",
+        "Grad Norm: inf\n",
+    );
+    let chunk2_raw = concat!("Grad Norm: 1.24\n", "Gradient Norm = 0.85\n");
+
+    let processed1 = processor.process_chunk(LogStream::Stdout, chunk1_raw.as_bytes());
+    let processed2 = processor.process_chunk(LogStream::Stdout, chunk2_raw.as_bytes());
+    assert!(!processed1.has_fatal_trace);
+    assert!(!processed2.has_fatal_trace);
+
+    let bleu = processed1
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "bleu")
+        .ok_or("missing bleu from Cycle 30 SacreBLEU v1 signature line")?;
+    assert!(
+        approx_eq(
+            bleu.value_f64.ok_or("missing finite bleu value")?,
+            34.81,
+            1e-6
+        ),
+        "unexpected SacreBLEU v1 bleu value: {:?}",
+        bleu.value_f64
+    );
+    assert_eq!(bleu.special_value, None);
+    assert!(!bleu.is_anomaly);
+
+    let grad_norm_inf = processed1
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "grad_norm")
+        .ok_or("missing grad_norm from Grad Norm: inf")?;
+    assert_eq!(grad_norm_inf.value_f64, None);
+    assert_eq!(
+        grad_norm_inf.special_value,
+        Some(MetricSpecialValue::PosInf)
+    );
+    assert!(grad_norm_inf.is_anomaly);
+
+    let grad_norm_finite = processed2
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "grad_norm")
+        .ok_or("missing grad_norm from Grad Norm: 1.24")?;
+    assert!(approx_eq(
+        grad_norm_finite
+            .value_f64
+            .ok_or("missing finite grad_norm value")?,
+        1.24,
+        1e-6
+    ));
+    assert_eq!(grad_norm_finite.special_value, None);
+    assert!(!grad_norm_finite.is_anomaly);
+
+    let gradient_norm = processed2
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "gradient_norm")
+        .ok_or("missing gradient_norm from Gradient Norm = 0.85")?;
+    assert!(approx_eq(
+        gradient_norm
+            .value_f64
+            .ok_or("missing finite gradient_norm value")?,
+        0.85,
+        1e-6
+    ));
+    assert_eq!(gradient_norm.special_value, None);
+    assert!(!gradient_norm.is_anomaly);
+
+    assert!(
+        processed1
+            .extracted_metrics
+            .iter()
+            .chain(processed2.extracted_metrics.iter())
+            .all(|m| m.name != "norm"),
+        "unexpected bare norm false-positive metric emitted: chunk1={:?}, chunk2={:?}",
+        processed1.extracted_metrics,
+        processed2.extracted_metrics
+    );
+
+    let exp_id = register_experiment(&store, "exp_c30_sacrebleu_v1", "c30_sacrebleu_v1", 98_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 98_001, &processed1)?;
+    store.record_metrics(&exp_id, 1, 98_001, &processed1.extracted_metrics)?;
+    persist_processed_chunk(&store, &exp_id, 2, 98_002, &processed2)?;
+    store.record_metrics(&exp_id, 2, 98_002, &processed2.extracted_metrics)?;
+
+    let store_metrics = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: None,
+        limit: 20,
+    })?;
+    assert!(
+        store_metrics.iter().all(|m| m.name != "norm"),
+        "bare norm leaked into SQLite store metrics: {store_metrics:?}"
+    );
+    assert!(
+        store_metrics
+            .iter()
+            .any(|m| m.name == "bleu" && m.value_f64.is_some_and(|v| approx_eq(v, 34.81, 1e-6))),
+        "bleu=34.81 missing from SQLite store metrics: {store_metrics:?}"
+    );
+    assert!(
+        store_metrics.iter().any(|m| {
+            m.name == "grad_norm"
+                && m.value_f64.is_none()
+                && m.special_value == Some(MetricSpecialValue::PosInf)
+                && m.is_anomaly
+        }),
+        "grad_norm=pos_inf anomaly missing from SQLite store metrics: {store_metrics:?}"
+    );
+    assert!(
+        store_metrics.iter().any(|m| {
+            m.name == "grad_norm"
+                && m.value_f64.is_some_and(|v| approx_eq(v, 1.24, 1e-6))
+                && m.special_value.is_none()
+                && !m.is_anomaly
+        }),
+        "grad_norm=1.24 missing from SQLite store metrics: {store_metrics:?}"
+    );
+    assert!(
+        store_metrics.iter().any(|m| {
+            m.name == "gradient_norm"
+                && m.value_f64.is_some_and(|v| approx_eq(v, 0.85, 1e-6))
+                && m.special_value.is_none()
+                && !m.is_anomaly
+        }),
+        "gradient_norm=0.85 missing from SQLite store metrics: {store_metrics:?}"
+    );
+
+    let bounded_metrics = worker.query_log_and_metrics_json(
+        RequestId::new("req_c30_sacrebleu_v1_metrics")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(
+        bounded_metrics.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 30 SacreBLEU/grad_norm metrics exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_metrics.len()
+    );
+    let parsed_metrics: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_metrics.as_str())?;
+    assert_eq!(parsed_metrics.status, EnvelopeStatus::Ok);
+    let metrics_data = parsed_metrics
+        .data
+        .ok_or("missing Cycle 30 SacreBLEU/grad_norm metrics data")?;
+    assert!(
+        metrics_data.anomalies_detected >= 1,
+        "expected anomalies_detected >= 1 for Grad Norm: inf, got {}",
+        metrics_data.anomalies_detected
+    );
+    assert!(
+        metrics_data.metrics.iter().all(|m| m.name != "norm"),
+        "bare norm leaked into WorkerRuntime metrics: {:?}",
+        metrics_data.metrics
+    );
+    assert!(
+        metrics_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "bleu" && m.value_f64.is_some_and(|v| approx_eq(v, 34.81, 1e-6))),
+        "bleu=34.81 missing from WorkerRuntime metrics: {:?}",
+        metrics_data.metrics
+    );
+    assert!(
+        metrics_data.metrics.iter().any(|m| {
+            m.name == "grad_norm"
+                && m.value_f64.is_none()
+                && m.special_value == Some(MetricSpecialValue::PosInf)
+                && m.is_anomaly
+        }),
+        "grad_norm=pos_inf anomaly missing from WorkerRuntime metrics: {:?}",
+        metrics_data.metrics
+    );
+    assert!(
+        metrics_data.metrics.iter().any(|m| {
+            m.name == "grad_norm"
+                && m.value_f64.is_some_and(|v| approx_eq(v, 1.24, 1e-6))
+                && m.special_value.is_none()
+                && !m.is_anomaly
+        }),
+        "grad_norm=1.24 missing from WorkerRuntime metrics: {:?}",
+        metrics_data.metrics
+    );
+    assert!(
+        metrics_data.metrics.iter().any(|m| {
+            m.name == "gradient_norm"
+                && m.value_f64.is_some_and(|v| approx_eq(v, 0.85, 1e-6))
+                && m.special_value.is_none()
+                && !m.is_anomaly
+        }),
+        "gradient_norm=0.85 missing from WorkerRuntime metrics: {:?}",
+        metrics_data.metrics
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c30_cuda_abi_fatals_differential_parity_lock() -> Result<(), Box<dyn Error>> {
+    let positives = [
+        PositiveFatalCase {
+            case_id: "c30_abi_glibcxx_import_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "ImportError: /lib/x86_64-linux-gnu/libstdc++.so.6: version 'GLIBCXX_3.4.30' not found",
+            expected_sentinels: &["version 'GLIBCXX_3.4.30' not found"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_abi_glibc_backtick_not_found",
+            stream: LogStream::Stderr,
+            fatal_payload: "/lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by _ext.so)",
+            expected_sentinels: &["version `GLIBC_2.34' not found"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_abi_undefined_symbol_import_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "ImportError: /opt/venv/lib/python3.11/site-packages/_C.so: undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            expected_sentinels: &[
+                "undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c30_abi_undefined_symbol_bare",
+            stream: LogStream::Stderr,
+            fatal_payload: "/opt/venv/lib/python3.11/site-packages/flash_attn_2_cuda.so: undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            expected_sentinels: &[
+                "undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c30_nccl_unhandled_system_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "NCCL WARN Call to connect returned Connection refused, unhandled system error",
+            expected_sentinels: &["unhandled system error"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_nccl_unhandled_cuda_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "NCCL WARN Call to connect returned Connection refused, unhandled cuda error",
+            expected_sentinels: &["unhandled cuda error"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_cuda_illegal_memory_access",
+            stream: LogStream::Stderr,
+            fatal_payload: "CUDA error: an illegal memory access was encountered",
+            expected_sentinels: &["an illegal memory access was encountered"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_cuda_illegal_memory_access_bare",
+            stream: LogStream::Stderr,
+            fatal_payload: "CUDA kernel failure: an illegal memory access was encountered",
+            expected_sentinels: &["an illegal memory access was encountered"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_cuda_device_side_assert",
+            stream: LogStream::Stderr,
+            fatal_payload: "CUDA error: device-side assert triggered",
+            expected_sentinels: &["device-side assert triggered"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_cuda_device_side_assert_bare",
+            stream: LogStream::Stderr,
+            fatal_payload: "CUDA kernel failure: device-side assert triggered",
+            expected_sentinels: &["device-side assert triggered"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_python_system_exit_2",
+            stream: LogStream::Stderr,
+            fatal_payload: "SystemExit: 2",
+            expected_sentinels: &["SystemExit: 2"],
+        },
+        PositiveFatalCase {
+            case_id: "c30_python_rank0_system_exit_1",
+            stream: LogStream::Stderr,
+            fatal_payload: "[rank0]: SystemExit: 1",
+            expected_sentinels: &["SystemExit: 1"],
+        },
+    ];
+    let negatives = [
+        NegativeBenignCase {
+            case_id: "c30_glibcxx_available",
+            stream: LogStream::Stdout,
+            payload: "GLIBCXX_3.4.30 available",
+        },
+        NegativeBenignCase {
+            case_id: "c30_zero_undefined_symbols",
+            stream: LogStream::Stdout,
+            payload: "0 undefined symbols",
+        },
+        NegativeBenignCase {
+            case_id: "c30_memory_access_latency",
+            stream: LogStream::Stdout,
+            payload: "memory access latency: 12ns",
+        },
+        NegativeBenignCase {
+            case_id: "c30_catching_system_exit",
+            stream: LogStream::Stdout,
+            payload: "catching SystemExit cleanly in test harness",
+        },
+        NegativeBenignCase {
+            case_id: "c30_system_exit_handler",
+            stream: LogStream::Stdout,
+            payload: "SystemExitHandler initialized",
+        },
+    ];
+    assert_c30_fatal_parity_batch("c30_cuda_abi_fatals", 99_000, &positives, &negatives)
 }
