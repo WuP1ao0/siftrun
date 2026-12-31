@@ -21,7 +21,7 @@ use crate::error::{
 };
 use crate::fts::{
     extract_search_terms, format_fts5_query, matches_all_lowercase_terms,
-    matches_all_terms_ignore_ascii_case, partition_search_terms,
+    matches_all_terms_ignore_ascii_case, partition_search_terms, partition_symbol_search_terms,
 };
 use crate::migration::{initialize_connection, read_user_version};
 
@@ -526,33 +526,25 @@ impl ExperimentStore for SqliteExperimentStore {
         };
         let stream_str = stream.map(LogStream::as_str);
 
+        let fts_plan = build_fts_sql_plan(&FtsSearchParams {
+            escaped_query: &escaped_query,
+            exp_id,
+            stream: stream_str,
+            after_seq: after_seq_i64,
+            terms: &terms,
+            limit,
+        });
+        let needs_rust_symbol_filter = !fts_plan.rust_ascii_symbol_terms.is_empty()
+            || !fts_plan.rust_unicode_symbol_terms.is_empty();
+
         let conn = self.lock_conn()?;
         let mut chunks = {
             let mut stmt = conn
-                .prepare(
-                    "SELECT \
-                         c.chunk_id, c.exp_id, c.stream, c.seq, c.raw_bytes, c.compacted_bytes, \
-                         c.raw_line_count, c.compacted_line_count, c.has_fatal_trace, \
-                         c.content_text, c.artifact_ref, c.created_at_ms \
-                     FROM log_chunks_fts \
-                     INNER JOIN log_chunks c ON c.chunk_id = log_chunks_fts.rowid \
-                     WHERE log_chunks_fts MATCH ?1 \
-                       AND c.exp_id = ?2 \
-                       AND (?3 IS NULL OR c.stream = ?3) \
-                       AND (?4 IS NULL OR c.seq > ?4) \
-                     ORDER BY c.seq ASC, c.chunk_id ASC \
-                     LIMIT ?5;",
-                )
+                .prepare(&fts_plan.sql)
                 .map_err(|err| sqlite_err("prepare search_logs_fts", err))?;
 
             let mut rows = stmt
-                .query(params![
-                    escaped_query.as_str(),
-                    exp_id.as_str(),
-                    stream_str,
-                    after_seq_i64,
-                    u32_to_i64(limit),
-                ])
+                .query(params_from_iter(fts_plan.bound_values.iter()))
                 .map_err(|err| sqlite_err("query search_logs_fts", err))?;
 
             let mut matched = Vec::new();
@@ -560,7 +552,34 @@ impl ExperimentStore for SqliteExperimentStore {
                 .next()
                 .map_err(|err| sqlite_err("iterate search_logs_fts", err))?
             {
+                if needs_rust_symbol_filter {
+                    let content_text = row
+                        .get_ref(9)
+                        .map_err(|err| sqlite_err("read fts log_chunks.content_text", err))?
+                        .as_str()
+                        .map_err(|err| corrupted_row("log_chunks.content_text", err.to_string()))?;
+
+                    if !fts_plan.rust_ascii_symbol_terms.is_empty()
+                        && !matches_all_terms_ignore_ascii_case(
+                            content_text,
+                            &fts_plan.rust_ascii_symbol_terms,
+                        )
+                    {
+                        continue;
+                    }
+                    if !fts_plan.rust_unicode_symbol_terms.is_empty()
+                        && !matches_all_lowercase_terms(
+                            content_text,
+                            &fts_plan.rust_unicode_symbol_terms,
+                        )
+                    {
+                        continue;
+                    }
+                }
                 matched.push(decode_log_chunk(row)?);
+                if matched.len() >= limit_usize {
+                    break;
+                }
             }
             matched
         };
@@ -1210,6 +1229,82 @@ fn merge_retained_metrics(
 
     merged.sort_by_key(|rec| rec.metric_id);
     merged
+}
+
+struct FtsSearchParams<'a> {
+    escaped_query: &'a str,
+    exp_id: &'a ExperimentId,
+    stream: Option<&'a str>,
+    after_seq: Option<i64>,
+    terms: &'a [String],
+    limit: u32,
+}
+
+struct FtsSqlPlan {
+    sql: String,
+    bound_values: Vec<Value>,
+    rust_ascii_symbol_terms: Vec<String>,
+    rust_unicode_symbol_terms: Vec<String>,
+}
+
+fn build_fts_sql_plan(params_in: &FtsSearchParams<'_>) -> FtsSqlPlan {
+    let mut partitioned = partition_symbol_search_terms(params_in.terms);
+    let rust_ascii_symbol_terms = if partitioned.ascii_lower.len() > MAX_SQL_ASCII_TERM_PREDICATES {
+        partitioned
+            .ascii_lower
+            .split_off(MAX_SQL_ASCII_TERM_PREDICATES)
+    } else {
+        Vec::new()
+    };
+    let sql_ascii_symbol_terms = partitioned.ascii_lower;
+    let rust_unicode_symbol_terms = partitioned.unicode_lower;
+    let needs_rust_symbol_filter =
+        !rust_ascii_symbol_terms.is_empty() || !rust_unicode_symbol_terms.is_empty();
+
+    let mut sql = String::from(
+        "SELECT \
+             c.chunk_id, c.exp_id, c.stream, c.seq, c.raw_bytes, c.compacted_bytes, \
+             c.raw_line_count, c.compacted_line_count, c.has_fatal_trace, \
+             c.content_text, c.artifact_ref, c.created_at_ms \
+         FROM log_chunks_fts \
+         INNER JOIN log_chunks c ON c.chunk_id = log_chunks_fts.rowid \
+         WHERE log_chunks_fts MATCH ?1 \
+           AND c.exp_id = ?2 \
+           AND (?3 IS NULL OR c.stream = ?3) \
+           AND (?4 IS NULL OR c.seq > ?4)",
+    );
+
+    let mut bound_values = Vec::with_capacity(5 + sql_ascii_symbol_terms.len());
+    bound_values.push(Value::Text(params_in.escaped_query.to_owned()));
+    bound_values.push(Value::Text(params_in.exp_id.as_str().to_owned()));
+    bound_values.push(
+        params_in
+            .stream
+            .map_or(Value::Null, |s| Value::Text(s.to_owned())),
+    );
+    bound_values.push(params_in.after_seq.map_or(Value::Null, Value::Integer));
+
+    for ascii_term in sql_ascii_symbol_terms {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" AND instr(lower(c.content_text), ?{idx}) > 0"));
+        bound_values.push(Value::Text(ascii_term));
+    }
+
+    sql.push_str(" ORDER BY c.seq ASC, c.chunk_id ASC");
+
+    if !needs_rust_symbol_filter {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" LIMIT ?{idx}"));
+        bound_values.push(Value::Integer(u32_to_i64(params_in.limit)));
+    }
+    sql.push(';');
+
+    FtsSqlPlan {
+        sql,
+        bound_values,
+        rust_ascii_symbol_terms,
+        rust_unicode_symbol_terms,
+    }
 }
 
 struct FallbackSearchParams<'a> {
@@ -3360,6 +3455,167 @@ mod tests {
         );
         assert!(!padded_4096.iter().any(|m| m.name == "grad_norm"));
         assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn fts_sql_plan_pushes_ascii_symbol_filters_and_uses_fts5_virtual_table_index()
+    -> Result<(), Box<dyn Error>> {
+        use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
+        use siftrun_core::ExperimentId;
+
+        use super::{FtsSearchParams, MAX_SQL_ASCII_TERM_PREDICATES, build_fts_sql_plan};
+        use crate::fts::{extract_search_terms, format_fts5_query};
+
+        let exp_id = ExperimentId::new("exp_fts_sym_plan")?;
+
+        let plain_terms = extract_search_terms("NCCL timeout");
+        let plain_escaped =
+            format_fts5_query(&plain_terms).ok_or("expected non-empty plain fts query")?;
+        let plain_plan = build_fts_sql_plan(&FtsSearchParams {
+            escaped_query: &plain_escaped,
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: None,
+            terms: &plain_terms,
+            limit: 5,
+        });
+        assert!(plain_plan.rust_ascii_symbol_terms.is_empty());
+        assert!(plain_plan.rust_unicode_symbol_terms.is_empty());
+        assert!(!plain_plan.sql.contains("instr("));
+        assert!(
+            plain_plan
+                .sql
+                .contains("ORDER BY c.seq ASC, c.chunk_id ASC LIMIT ?5;")
+        );
+        assert_eq!(
+            plain_plan.bound_values,
+            vec![
+                Value::Text("\"NCCL\" AND \"timeout\"".to_owned()),
+                Value::Text("exp_fts_sym_plan".to_owned()),
+                Value::Null,
+                Value::Null,
+                Value::Integer(5),
+            ]
+        );
+
+        let cpp_terms = extract_search_terms("C++ lr=1e-4");
+        let cpp_escaped =
+            format_fts5_query(&cpp_terms).ok_or("expected non-empty cpp fts query")?;
+        let cpp_plan = build_fts_sql_plan(&FtsSearchParams {
+            escaped_query: &cpp_escaped,
+            exp_id: &exp_id,
+            stream: Some("stderr"),
+            after_seq: Some(2),
+            terms: &cpp_terms,
+            limit: 5,
+        });
+        assert!(cpp_plan.rust_ascii_symbol_terms.is_empty());
+        assert!(cpp_plan.rust_unicode_symbol_terms.is_empty());
+        assert!(
+            cpp_plan
+                .sql
+                .contains("AND instr(lower(c.content_text), ?5) > 0")
+        );
+        assert!(
+            cpp_plan
+                .sql
+                .contains("AND instr(lower(c.content_text), ?6) > 0")
+        );
+        assert!(
+            cpp_plan
+                .sql
+                .contains("ORDER BY c.seq ASC, c.chunk_id ASC LIMIT ?7;")
+        );
+        assert!(!cpp_plan.sql.contains("c++"));
+        assert!(!cpp_plan.sql.contains("lr=1e-4"));
+        assert_eq!(
+            cpp_plan.bound_values,
+            vec![
+                Value::Text("\"C++\" AND \"lr=1e-4\"".to_owned()),
+                Value::Text("exp_fts_sym_plan".to_owned()),
+                Value::Text("stderr".to_owned()),
+                Value::Integer(2),
+                Value::Text("lr=1e-4".to_owned()),
+                Value::Text("c++".to_owned()),
+                Value::Integer(5),
+            ]
+        );
+
+        let unicode_terms = extract_search_terms("C++ 精度=99%");
+        let unicode_escaped =
+            format_fts5_query(&unicode_terms).ok_or("expected non-empty unicode fts query")?;
+        let unicode_plan = build_fts_sql_plan(&FtsSearchParams {
+            escaped_query: &unicode_escaped,
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: None,
+            terms: &unicode_terms,
+            limit: 5,
+        });
+        assert!(unicode_plan.rust_ascii_symbol_terms.is_empty());
+        assert_eq!(
+            unicode_plan.rust_unicode_symbol_terms,
+            vec!["精度=99%".to_owned()]
+        );
+        assert!(
+            unicode_plan
+                .sql
+                .contains("AND instr(lower(c.content_text), ?5) > 0")
+        );
+        assert!(!unicode_plan.sql.contains("LIMIT"));
+        assert!(!unicode_plan.sql.contains("精度=99%"));
+
+        let overflow_query: String = (0..(MAX_SQL_ASCII_TERM_PREDICATES + 4))
+            .map(|idx| format!("k{idx}=1"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let overflow_terms = extract_search_terms(&overflow_query);
+        let overflow_escaped =
+            format_fts5_query(&overflow_terms).ok_or("expected non-empty overflow fts query")?;
+        let overflow_plan = build_fts_sql_plan(&FtsSearchParams {
+            escaped_query: &overflow_escaped,
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: None,
+            terms: &overflow_terms,
+            limit: 5,
+        });
+        assert_eq!(overflow_plan.rust_ascii_symbol_terms.len(), 4);
+        assert!(!overflow_plan.sql.contains("LIMIT"));
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        for (label, plan) in [
+            ("plain_fts", plain_plan),
+            ("cpp_symbol_fts", cpp_plan),
+            ("unicode_symbol_fts", unicode_plan),
+        ] {
+            let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+            let mut stmt = conn.prepare(&explain_sql)?;
+            let mut rows = stmt.query(params_from_iter(plan.bound_values.iter()))?;
+            let mut details = Vec::new();
+            while let Some(row) = rows.next()? {
+                let detail: String = row.get(3)?;
+                details.push(detail);
+            }
+            let combined = details.join(" | ");
+            assert!(
+                combined.contains("log_chunks_fts") && combined.contains("VIRTUAL TABLE INDEX"),
+                "expected {label} to drive join from log_chunks_fts virtual table index, got: {combined}"
+            );
+            assert!(
+                combined.contains("INTEGER PRIMARY KEY"),
+                "expected {label} to probe log_chunks by INTEGER PRIMARY KEY, got: {combined}"
+            );
+            assert!(
+                details
+                    .iter()
+                    .all(|d| !d.contains("SCAN c") && !d.contains("SCAN log_chunks ")),
+                "expected {label} to avoid full scan of log_chunks, got: {combined}"
+            );
+        }
         Ok(())
     }
 }

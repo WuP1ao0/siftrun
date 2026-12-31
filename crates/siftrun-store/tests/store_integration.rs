@@ -3008,3 +3008,345 @@ fn query_metrics_trims_padded_names_skips_blank_entries_and_retains_rare_series(
     assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
     Ok(())
 }
+
+#[test]
+fn search_logs_fts_symbol_exact_cpp_ignores_gcc_minus_c_false_positives()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c20_cpp_exact")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c20_cpp_exact",
+        "exp_c20_cpp_exact",
+        None,
+        1000,
+    )?)?;
+
+    for seq in 1..=15u64 {
+        let idx = seq - 1;
+        let text = format!("build step {idx}: gcc -c src/module_{idx}.c -o build/module_{idx}.o");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let cpp_fatal = "fatal: C++ ABI mismatch (_GLIBCXX_USE_CXX11_ABI=0) REAL_CPP_SENTINEL";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 16,
+        raw_bytes: cpp_fatal.len(),
+        compacted_bytes: cpp_fatal.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: cpp_fatal.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1016,
+    })?;
+
+    let hits = store.search_logs_fts(&exp.exp_id, "C++", None, None, 5)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].seq, 16);
+    assert_eq!(hits[0].stream, LogStream::Stderr);
+    assert!(hits[0].content_text.contains("REAL_CPP_SENTINEL"));
+    assert!(hits.iter().all(|c| !c.content_text.contains("gcc -c")));
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn search_logs_fts_symbol_exact_filters_compiler_error_lr_and_metric_symbols()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c20_symbols")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c20_symbols",
+        "exp_c20_symbols",
+        None,
+        1000,
+    )?)?;
+
+    let chunks = [
+        (
+            1u64,
+            LogStream::Stdout,
+            "gcc -g -O2 src/kernel.c -o build/kernel.o",
+        ),
+        (
+            2u64,
+            LogStream::Stderr,
+            "g++ -std=c++17 src/ops.cc -o build/ops.o",
+        ),
+        (
+            3u64,
+            LogStream::Stdout,
+            "error note E0308 reference without brackets",
+        ),
+        (
+            4u64,
+            LogStream::Stderr,
+            "error[E0308]: mismatched types in tensor op",
+        ),
+        (
+            5u64,
+            LogStream::Stdout,
+            "config lr schedule 1e 4 warmup finished",
+        ),
+        (
+            6u64,
+            LogStream::Stdout,
+            "optimizer adamw lr=1e-4 weight_decay=0.01",
+        ),
+        (7u64, LogStream::Stdout, "eval epoch 1 Acc summary logged"),
+        (
+            8u64,
+            LogStream::Stdout,
+            "eval epoch 1 Acc@1=78.42% Acc@5=94.10%",
+        ),
+        (9u64, LogStream::Stdout, "dataset mnt data imagenet 1k note"),
+        (
+            10u64,
+            LogStream::Stdout,
+            "loading /mnt/data/imagenet-1k/val.tar",
+        ),
+    ];
+    for (seq, stream, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: stream == LogStream::Stderr,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let gpp_hits = store.search_logs_fts(&exp.exp_id, "g++", None, None, 5)?;
+    assert_eq!(gpp_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![2]);
+
+    let rustc_hits = store.search_logs_fts(&exp.exp_id, "error[E0308]", None, None, 5)?;
+    assert_eq!(
+        rustc_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![4]
+    );
+
+    let lr_hits = store.search_logs_fts(&exp.exp_id, "lr=1e-4", None, None, 5)?;
+    assert_eq!(lr_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![6]);
+
+    let acc_hits = store.search_logs_fts(&exp.exp_id, "Acc@1", None, None, 5)?;
+    assert_eq!(acc_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![8]);
+
+    let path_hits = store.search_logs_fts(&exp.exp_id, "/mnt/data/imagenet-1k", None, None, 5)?;
+    assert_eq!(
+        path_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![10]
+    );
+
+    let acc_lower_hits = store.search_logs_fts(&exp.exp_id, "acc@1", None, None, 5)?;
+    assert_eq!(
+        acc_lower_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![8]
+    );
+
+    let cpp17_hits = store.search_logs_fts(&exp.exp_id, "C++17", None, None, 5)?;
+    assert_eq!(
+        cpp17_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![2]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn search_logs_fts_unicode_symbol_term_filters_distractors_with_limit() -> Result<(), Box<dyn Error>>
+{
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c20_unicode_sym")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c20_unicode_sym",
+        "exp_c20_unicode_sym",
+        None,
+        1000,
+    )?)?;
+
+    let chunks = [
+        (1u64, "step 1 精度 99 评估完成 (无等号)"),
+        (2u64, "step 2 精度 99 指标记录"),
+        (3u64, "step 3 精度 99 基线检查"),
+        (4u64, "step 4 checkpoint 精度=99% 已保存 FIRST_UNICODE_HIT"),
+        (5u64, "step 5 精度 99 噪声日志"),
+        (6u64, "step 6 eval 精度=99% 达标 SECOND_UNICODE_HIT"),
+        (7u64, "step 7 final 精度=99% 完成 THIRD_UNICODE_HIT"),
+        (8u64, "step 8 model übung=10% C++ verified MIXED_CASE_HIT"),
+    ];
+    for (seq, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let top2 = store.search_logs_fts(&exp.exp_id, "精度=99%", None, None, 2)?;
+    assert_eq!(top2.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![4, 6]);
+    assert!(top2[0].content_text.contains("FIRST_UNICODE_HIT"));
+    assert!(top2[1].content_text.contains("SECOND_UNICODE_HIT"));
+
+    let next_page = store.search_logs_fts(&exp.exp_id, "精度=99%", None, Some(6), 2)?;
+    assert_eq!(next_page.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![7]);
+    assert!(next_page[0].content_text.contains("THIRD_UNICODE_HIT"));
+
+    let mixed_unicode_case = store.search_logs_fts(&exp.exp_id, "c++ Übung=10%", None, None, 5)?;
+    assert_eq!(
+        mixed_unicode_case.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![8]
+    );
+    assert!(
+        mixed_unicode_case[0]
+            .content_text
+            .contains("MIXED_CASE_HIT")
+    );
+    Ok(())
+}
+
+#[test]
+fn search_logs_fts_dual_stream_shared_seq_and_zero_seq_symbol_query_preserves_sr012()
+-> Result<(), Box<dyn Error>> {
+    use std::collections::HashSet;
+
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c20_sr012_sym")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c20_sr012_sym",
+        "exp_c20_sr012_sym",
+        None,
+        1000,
+    )?)?;
+
+    let rows = [
+        (
+            0u64,
+            LogStream::Stderr,
+            "ZERO_SEQ_STDERR libstdc++ ABI mismatch",
+            true,
+        ),
+        (
+            0u64,
+            LogStream::Stdout,
+            "ZERO_SEQ_STDOUT C++ compiler probe ok",
+            false,
+        ),
+        (
+            1u64,
+            LogStream::Stdout,
+            "build step 1: gcc -c src/a.c -o build/a.o",
+            false,
+        ),
+        (
+            1u64,
+            LogStream::Stderr,
+            "SHARED_SEQ_1_STDERR libstdc++ symbol missing",
+            true,
+        ),
+        (
+            2u64,
+            LogStream::Stdout,
+            "SHARED_SEQ_2_STDOUT C++ header detected",
+            false,
+        ),
+        (
+            2u64,
+            LogStream::Stderr,
+            "SHARED_SEQ_2_STDERR C++ linker failure",
+            true,
+        ),
+        (
+            3u64,
+            LogStream::Stdout,
+            "build step 3: gcc -c src/b.c -o build/b.o",
+            false,
+        ),
+        (
+            4u64,
+            LogStream::Stdout,
+            "SEQ_4_STDOUT C++ runtime ready",
+            false,
+        ),
+        (
+            5u64,
+            LogStream::Stdout,
+            "SEQ_5_STDOUT C++ test passed",
+            false,
+        ),
+    ];
+    for (idx, (seq, stream, text, has_fatal_trace)) in rows.into_iter().enumerate() {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + idx as i64,
+        })?;
+    }
+
+    let page1 = store.search_logs_fts(&exp.exp_id, "C++", None, None, 5)?;
+    assert_eq!(page1.len(), 5);
+    assert_eq!(
+        page1.iter().map(|c| (c.stream, c.seq)).collect::<Vec<_>>(),
+        vec![
+            (LogStream::Stderr, 0),
+            (LogStream::Stdout, 0),
+            (LogStream::Stderr, 1),
+            (LogStream::Stdout, 2),
+            (LogStream::Stderr, 2),
+        ]
+    );
+    assert!(page1[0].content_text.contains("ZERO_SEQ_STDERR"));
+    assert!(page1[1].content_text.contains("ZERO_SEQ_STDOUT"));
+    assert!(page1[2].content_text.contains("SHARED_SEQ_1_STDERR"));
+    assert!(page1.iter().all(|c| !c.content_text.contains("gcc -c")));
+    let ids: HashSet<i64> = page1.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(ids.len(), page1.len());
+
+    let page2 = store.search_logs_fts(&exp.exp_id, "C++", None, Some(2), 5)?;
+    assert_eq!(
+        page2.iter().map(|c| (c.stream, c.seq)).collect::<Vec<_>>(),
+        vec![(LogStream::Stdout, 4), (LogStream::Stdout, 5)]
+    );
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}

@@ -45,6 +45,24 @@ pub(crate) fn partition_search_terms(terms: &[String]) -> PartitionedSearchTerms
     }
 }
 
+pub(crate) fn is_symbol_carrying_term(term: &str) -> bool {
+    term.chars()
+        .any(|ch| !ch.is_alphanumeric() && !ch.is_whitespace())
+}
+
+pub(crate) fn partition_symbol_search_terms(terms: &[String]) -> PartitionedSearchTerms {
+    let symbol_terms: Vec<String> = terms
+        .iter()
+        .filter(|term| is_symbol_carrying_term(term))
+        .cloned()
+        .collect();
+    let mut partitioned = partition_search_terms(&symbol_terms);
+    partitioned
+        .unicode_lower
+        .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    partitioned
+}
+
 pub(crate) fn matches_all_lowercase_terms(haystack: &str, lowercase_terms: &[String]) -> bool {
     if lowercase_terms.is_empty() {
         return true;
@@ -151,8 +169,9 @@ fn quote_fts5_term(term: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_fts5_query, extract_search_terms, matches_all_lowercase_terms,
-        matches_all_terms_ignore_ascii_case, partition_search_terms,
+        escape_fts5_query, extract_search_terms, is_symbol_carrying_term,
+        matches_all_lowercase_terms, matches_all_terms_ignore_ascii_case, partition_search_terms,
+        partition_symbol_search_terms,
     };
 
     #[test]
@@ -298,5 +317,44 @@ mod tests {
             &unicode_terms,
         ));
         assert!(matches_all_lowercase_terms("any content", &[]));
+    }
+
+    #[test]
+    fn symbol_carrying_terms_are_identified_and_partitioned_longest_first() {
+        for sym in [
+            "C++",
+            "g++",
+            "c++17",
+            "lr=1e-4",
+            "error[E0308]",
+            "Acc@1",
+            "/mnt/data/imagenet-1k",
+            "精度=99%",
+        ] {
+            assert!(is_symbol_carrying_term(sym), "expected symbol term: {sym}");
+        }
+        for plain in ["NCCL", "timeout", "CUDA out of memory", "进度", "Übung"] {
+            assert!(
+                !is_symbol_carrying_term(plain),
+                "expected plain term: {plain}"
+            );
+        }
+
+        let terms = extract_search_terms(
+            "NCCL C++ lr=1e-4 c++ error[E0308] 精度=99% Übung=1 精度=99% \"CUDA out of memory\"",
+        );
+        let partitioned = partition_symbol_search_terms(&terms);
+        assert_eq!(
+            partitioned.ascii_lower,
+            vec![
+                "error[e0308]".to_owned(),
+                "lr=1e-4".to_owned(),
+                "c++".to_owned(),
+            ]
+        );
+        assert_eq!(
+            partitioned.unicode_lower,
+            vec!["精度=99%".to_owned(), "übung=1".to_owned()]
+        );
     }
 }
