@@ -1,21 +1,26 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use siftrun_core::{
-    Clock, CommandExecutor, EnvelopeStatus, ExecTargetSpec, ExperimentId, ExperimentStore,
-    ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogProcessor, LogQueryMode, LogStream,
+    AuditMode, AuditRequest, AuditVerdict, Clock, CommandExecutor, CompressionStats, CoreError,
+    EnvelopeStatus, ExecTargetSpec, ExperimentId, ExperimentStore, ExtractedMetric,
+    LogAndMetricsData, LogAndMetricsInput, LogProcessor, LogQueryMode, LogStream,
     MAX_ENVELOPE_BYTES, MetricQuery, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
     RequestId, ResponseEnvelope, SystemClock, WorkspaceConfig, WorkspaceId,
 };
-use siftrun_exec::LocalExecutor;
+use siftrun_exec::{LocalExecutor, build_remote_exec_command};
 use siftrun_log::DeterministicLogProcessor;
 use siftrun_store::SqliteExperimentStore;
-use siftrun_worker::{NoopPaperAuditor, WorkerConfig, WorkerRuntime, executors_from_iter};
+use siftrun_worker::{
+    ManuSiftAdapter, ManuSiftAdapterConfig, NoopPaperAuditor, WorkerConfig, WorkerRuntime,
+    executors_from_iter,
+};
 
 static TEMP_WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -34,7 +39,7 @@ struct PositiveFatalCase {
     case_id: &'static str,
     stream: LogStream,
     fatal_payload: &'static str,
-    expected_sentinel: &'static str,
+    expected_sentinels: &'static [&'static str],
 }
 
 struct NegativeBenignCase {
@@ -204,19 +209,19 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
                 "    out = layer(x)\n",
                 "RuntimeError: shape mismatch",
             ),
-            expected_sentinel: "RuntimeError: shape mismatch",
+            expected_sentinels: &["RuntimeError: shape mismatch"],
         },
         PositiveFatalCase {
             case_id: "torch_cuda_oom",
             stream: LogStream::Stderr,
             fatal_payload: "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.00 GiB",
-            expected_sentinel: "CUDA out of memory. Tried to allocate 4.00 GiB",
+            expected_sentinels: &["CUDA out of memory. Tried to allocate 4.00 GiB"],
         },
         PositiveFatalCase {
             case_id: "cuda_assertion_failed",
             stream: LogStream::Stderr,
             fatal_payload: "Assertion `srcIndex < srcSelectDimSize` failed.",
-            expected_sentinel: "Assertion `srcIndex < srcSelectDimSize` failed.",
+            expected_sentinels: &["Assertion `srcIndex < srcSelectDimSize` failed."],
         },
         PositiveFatalCase {
             case_id: "libstdcxx_terminate_what",
@@ -225,7 +230,7 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
                 "terminate called after throwing an instance of 'c10::Error'\n",
                 "  what():  CUDA allocator failed",
             ),
-            expected_sentinel: "what():  CUDA allocator failed",
+            expected_sentinels: &["what():  CUDA allocator failed"],
         },
         PositiveFatalCase {
             case_id: "torch_dynamo_backend_compiler_failed",
@@ -234,7 +239,7 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
                 "torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:\n",
                 "  Lowering failure",
             ),
-            expected_sentinel: "BackendCompilerFailed",
+            expected_sentinels: &["BackendCompilerFailed"],
         },
         PositiveFatalCase {
             case_id: "llvm_asan_heap_buffer_overflow",
@@ -243,7 +248,7 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
                 "==12345==ERROR: AddressSanitizer: heap-buffer-overflow\n",
                 "    #0 0x7f12 in kernel csrc/op.cu:88",
             ),
-            expected_sentinel: "AddressSanitizer: heap-buffer-overflow",
+            expected_sentinels: &["AddressSanitizer: heap-buffer-overflow"],
         },
         PositiveFatalCase {
             case_id: "llvm_ubsan_deadlysignal",
@@ -252,187 +257,297 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
                 "src/math.cpp:42:12: runtime error: signed integer overflow\n",
                 "==23456==ERROR: UndefinedBehaviorSanitizer:DEADLYSIGNAL",
             ),
-            expected_sentinel: "UndefinedBehaviorSanitizer:DEADLYSIGNAL",
+            expected_sentinels: &["UndefinedBehaviorSanitizer:DEADLYSIGNAL"],
         },
         PositiveFatalCase {
             case_id: "curl_dns_error_6",
             stream: LogStream::Stderr,
             fatal_payload: "curl: (6) Could not resolve host: example.invalid",
-            expected_sentinel: "curl: (6) Could not resolve host: example.invalid",
+            expected_sentinels: &["curl: (6) Could not resolve host: example.invalid"],
         },
         PositiveFatalCase {
             case_id: "curl_http_error_22",
             stream: LogStream::Stderr,
             fatal_payload: "curl: (22) The requested URL returned error: 404",
-            expected_sentinel: "curl: (22) The requested URL returned error: 404",
+            expected_sentinels: &["curl: (22) The requested URL returned error: 404"],
         },
         PositiveFatalCase {
             case_id: "enospc_no_space_left",
             stream: LogStream::Stderr,
             fatal_payload: "No space left on device",
-            expected_sentinel: "No space left on device",
+            expected_sentinels: &["No space left on device"],
         },
         PositiveFatalCase {
             case_id: "edquot_disk_quota_exceeded",
             stream: LogStream::Stdout,
             fatal_payload: "Disk quota exceeded",
-            expected_sentinel: "Disk quota exceeded",
+            expected_sentinels: &["Disk quota exceeded"],
         },
         PositiveFatalCase {
             case_id: "ssh_permission_denied_publickey",
             stream: LogStream::Stderr,
             fatal_payload: "git@github.com: Permission denied (publickey).",
-            expected_sentinel: "Permission denied (publickey).",
+            expected_sentinels: &["Permission denied (publickey)."],
         },
         PositiveFatalCase {
             case_id: "fs_permission_denied_path",
             stream: LogStream::Stderr,
             fatal_payload: "/mnt/data/train.pt: Permission denied",
-            expected_sentinel: "/mnt/data/train.pt: Permission denied",
+            expected_sentinels: &["/mnt/data/train.pt: Permission denied"],
         },
         PositiveFatalCase {
             case_id: "bare_aborted",
             stream: LogStream::Stderr,
             fatal_payload: "Aborted",
-            expected_sentinel: "Aborted",
+            expected_sentinels: &["Aborted"],
         },
         PositiveFatalCase {
             case_id: "shell_line_pid_aborted",
             stream: LogStream::Stderr,
             fatal_payload: "run.sh: line 12: 4512 Aborted   python train.py",
-            expected_sentinel: "4512 Aborted",
+            expected_sentinels: &["4512 Aborted"],
         },
         PositiveFatalCase {
             case_id: "openmpi_rank_signal_9_killed",
             stream: LogStream::Stderr,
             fatal_payload: "mpirun noticed that process rank 3 with PID 0 on node gpu01 exited on signal 9 (Killed).",
-            expected_sentinel: "exited on signal 9 (Killed).",
+            expected_sentinels: &["exited on signal 9 (Killed)."],
         },
         PositiveFatalCase {
             case_id: "shell_line_pid_killed",
             stream: LogStream::Stderr,
             fatal_payload: "run_train.sh: line 42: 18492 Killed   python train.py",
-            expected_sentinel: "18492 Killed",
+            expected_sentinels: &["18492 Killed"],
         },
         PositiveFatalCase {
             case_id: "floating_point_exception",
             stream: LogStream::Stderr,
             fatal_payload: "Floating point exception (core dumped)",
-            expected_sentinel: "Floating point exception (core dumped)",
+            expected_sentinels: &["Floating point exception (core dumped)"],
         },
         PositiveFatalCase {
             case_id: "sigfpe_signal",
             stream: LogStream::Stdout,
             fatal_payload: "worker rank 0 terminated with SIGFPE during scaling",
-            expected_sentinel: "SIGFPE",
+            expected_sentinels: &["SIGFPE"],
         },
         PositiveFatalCase {
             case_id: "sigsegv_signal",
             stream: LogStream::Stderr,
             fatal_payload: "worker rank 0 crashed with SIGSEGV at 0x0",
-            expected_sentinel: "SIGSEGV",
+            expected_sentinels: &["SIGSEGV"],
         },
         PositiveFatalCase {
             case_id: "segmentation_fault_core_dumped",
             stream: LogStream::Stderr,
             fatal_payload: "Segmentation fault (core dumped)",
-            expected_sentinel: "Segmentation fault (core dumped)",
+            expected_sentinels: &["Segmentation fault (core dumped)"],
         },
         PositiveFatalCase {
             case_id: "bus_error_core_dumped",
             stream: LogStream::Stdout,
             fatal_payload: "Bus error (core dumped)",
-            expected_sentinel: "Bus error (core dumped)",
+            expected_sentinels: &["Bus error (core dumped)"],
         },
         PositiveFatalCase {
             case_id: "hydra_could_not_override",
             stream: LogStream::Stderr,
             fatal_payload: "Could not override 'model.lr'.",
-            expected_sentinel: "Could not override 'model.lr'.",
+            expected_sentinels: &["Could not override 'model.lr'."],
         },
         PositiveFatalCase {
             case_id: "omegaconf_key_not_in_struct",
             stream: LogStream::Stderr,
             fatal_payload: "Key 'foo' is not in struct",
-            expected_sentinel: "Key 'foo' is not in struct",
+            expected_sentinels: &["Key 'foo' is not in struct"],
         },
         PositiveFatalCase {
             case_id: "cmake_error_at",
             stream: LogStream::Stderr,
             fatal_payload: "CMake Error at CMakeLists.txt:12 (find_package):",
-            expected_sentinel: "CMake Error at CMakeLists.txt:12",
+            expected_sentinels: &["CMake Error at CMakeLists.txt:12"],
         },
         PositiveFatalCase {
             case_id: "linker_ld_returned_1",
             stream: LogStream::Stderr,
             fatal_payload: "collect2: error: ld returned 1 exit status",
-            expected_sentinel: "ld returned 1 exit status",
+            expected_sentinels: &["ld returned 1 exit status"],
         },
         PositiveFatalCase {
             case_id: "ninja_build_stopped",
             stream: LogStream::Stdout,
             fatal_payload: "ninja: build stopped: subcommand failed.",
-            expected_sentinel: "ninja: build stopped: subcommand failed.",
+            expected_sentinels: &["ninja: build stopped: subcommand failed."],
         },
         PositiveFatalCase {
             case_id: "gnu_make_error_2",
             stream: LogStream::Stderr,
             fatal_payload: "make: *** [Makefile:10: all] Error 2",
-            expected_sentinel: "make: *** [Makefile:10: all] Error 2",
+            expected_sentinels: &["make: *** [Makefile:10: all] Error 2"],
         },
         PositiveFatalCase {
             case_id: "rustc_error_code_e0308",
             stream: LogStream::Stderr,
             fatal_payload: "error[E0308]: mismatched types",
-            expected_sentinel: "error[E0308]: mismatched types",
+            expected_sentinels: &["error[E0308]: mismatched types"],
         },
         PositiveFatalCase {
             case_id: "einops_error",
             stream: LogStream::Stderr,
             fatal_payload: "einops.EinopsError: Error while processing rearrange-reduction pattern",
-            expected_sentinel: "einops.EinopsError:",
+            expected_sentinels: &["einops.EinopsError:"],
         },
         PositiveFatalCase {
             case_id: "pydantic_validation_error",
             stream: LogStream::Stderr,
             fatal_payload: "pydantic_core._pydantic_core.ValidationError: 1 validation error for Config",
-            expected_sentinel: "ValidationError: 1 validation error for Config",
+            expected_sentinels: &["ValidationError: 1 validation error for Config"],
         },
         PositiveFatalCase {
             case_id: "abseil_check_failed",
             stream: LogStream::Stderr,
             fatal_payload: "F0101 12:00:00.000000 1234 op.cc:42] Check failed: x > 0",
-            expected_sentinel: "Check failed: x > 0",
+            expected_sentinels: &["Check failed: x > 0"],
         },
         PositiveFatalCase {
             case_id: "xla_tf_failed_precondition",
             stream: LogStream::Stderr,
             fatal_payload: "FAILED_PRECONDITION: DNN library is not found.",
-            expected_sentinel: "FAILED_PRECONDITION: DNN library is not found.",
+            expected_sentinels: &["FAILED_PRECONDITION: DNN library is not found."],
         },
         PositiveFatalCase {
             case_id: "tar_error_not_recoverable",
             stream: LogStream::Stderr,
             fatal_payload: "tar: Error is not recoverable: exiting now",
-            expected_sentinel: "tar: Error is not recoverable: exiting now",
+            expected_sentinels: &["tar: Error is not recoverable: exiting now"],
         },
         PositiveFatalCase {
             case_id: "pytest_failed_line",
             stream: LogStream::Stdout,
             fatal_payload: "FAILED tests/test_x.py::test_y - AssertionError",
-            expected_sentinel: "FAILED tests/test_x.py::test_y - AssertionError",
+            expected_sentinels: &["FAILED tests/test_x.py::test_y - AssertionError"],
         },
         PositiveFatalCase {
             case_id: "pytest_assertion_diff",
             stream: LogStream::Stdout,
             fatal_payload: "E       assert 1 == 2",
-            expected_sentinel: "E       assert 1 == 2",
+            expected_sentinels: &["E       assert 1 == 2"],
         },
         PositiveFatalCase {
             case_id: "siftrun_execution_error",
             stream: LogStream::Stderr,
             fatal_payload: "[siftrun] execution_error: failed to spawn process",
-            expected_sentinel: "[siftrun] execution_error: failed to spawn process",
+            expected_sentinels: &["[siftrun] execution_error: failed to spawn process"],
+        },
+        PositiveFatalCase {
+            case_id: "c23_python_cant_open_file",
+            stream: LogStream::Stderr,
+            fatal_payload: "python3: can't open file '/workspace/train.py': [Errno 2] No such file or directory",
+            expected_sentinels: &[
+                "python3: can't open file '/workspace/train.py': [Errno 2] No such file or directory",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c23_env_crlf_shebang_enoent",
+            stream: LogStream::Stderr,
+            fatal_payload: "/usr/bin/env: 'python3\\r': No such file or directory",
+            expected_sentinels: &["/usr/bin/env: 'python3\\r': No such file or directory"],
+        },
+        PositiveFatalCase {
+            case_id: "c23_bash_script_enoent",
+            stream: LogStream::Stderr,
+            fatal_payload: "bash: ./scripts/train.sh: No such file or directory",
+            expected_sentinels: &["bash: ./scripts/train.sh: No such file or directory"],
+        },
+        PositiveFatalCase {
+            case_id: "c23_nvcc_fatal_multi_space",
+            stream: LogStream::Stderr,
+            fatal_payload: "nvcc fatal   : Unsupported gpu architecture 'compute_90'",
+            expected_sentinels: &["nvcc fatal   : Unsupported gpu architecture 'compute_90'"],
+        },
+        PositiveFatalCase {
+            case_id: "c23_apt_unable_to_locate_package",
+            stream: LogStream::Stderr,
+            fatal_payload: "E: Unable to locate package flash-attn-cuda",
+            expected_sentinels: &["E: Unable to locate package flash-attn-cuda"],
+        },
+        PositiveFatalCase {
+            case_id: "c23_pytest_error_collecting",
+            stream: LogStream::Stdout,
+            fatal_payload: "ERROR collecting tests/test_model.py",
+            expected_sentinels: &["ERROR collecting tests/test_model.py"],
+        },
+        PositiveFatalCase {
+            case_id: "c23_conda_resolve_package_not_found",
+            stream: LogStream::Stderr,
+            fatal_payload: "ResolvePackageNotFound:\n  - flash-attn==2.6.3",
+            expected_sentinels: &["ResolvePackageNotFound:", "  - flash-attn==2.6.3"],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_undefined_control_sequence",
+            stream: LogStream::Stderr,
+            fatal_payload: "! Undefined control sequence.\nl.42 \\badmacro{x}",
+            expected_sentinels: &["! Undefined control sequence.", "l.42 \\badmacro{x}"],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_emergency_stop",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Emergency stop.",
+            expected_sentinels: &["! Emergency stop."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_missing_dollar",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Missing $ inserted.",
+            expected_sentinels: &["! Missing $ inserted."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_extra_brace",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Extra }, or forgotten $.",
+            expected_sentinels: &["! Extra }, or forgotten $."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_misplaced_alignment_tab",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Misplaced alignment tab character &.",
+            expected_sentinels: &["! Misplaced alignment tab character &."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_runaway_argument",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Runaway argument?",
+            expected_sentinels: &["! Runaway argument?"],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_file_ended_scanning",
+            stream: LogStream::Stdout,
+            fatal_payload: "! File ended while scanning use of \\foo.",
+            expected_sentinels: &["! File ended while scanning use of \\foo."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_too_many_braces",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Too many }'s.",
+            expected_sentinels: &["! Too many }'s."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_error_file_not_found",
+            stream: LogStream::Stdout,
+            fatal_payload: "! LaTeX Error: File 'foo.sty' not found.",
+            expected_sentinels: &["! LaTeX Error: File 'foo.sty' not found."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_latex_package_error",
+            stream: LogStream::Stdout,
+            fatal_payload: "! Package hyperref Error: Wrong driver.",
+            expected_sentinels: &["! Package hyperref Error: Wrong driver."],
+        },
+        PositiveFatalCase {
+            case_id: "c24_oom_killed_process",
+            stream: LogStream::Stderr,
+            fatal_payload: "Out of memory: Killed process 18492 (python)",
+            expected_sentinels: &["Out of memory: Killed process 18492 (python)"],
         },
     ]
 }
@@ -503,6 +618,31 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             case_id: "info_downloaded_checkpoint",
             stream: LogStream::Stdout,
             payload: "INFO downloaded 100% of checkpoint weights cleanly",
+        },
+        NegativeBenignCase {
+            case_id: "c23_apt_metric_like_e_colon",
+            stream: LogStream::Stdout,
+            payload: "E: 0.42",
+        },
+        NegativeBenignCase {
+            case_id: "c23_non_fatal_colon",
+            stream: LogStream::Stdout,
+            payload: "non-fatal: ok",
+        },
+        NegativeBenignCase {
+            case_id: "c23_handled_enoent_prose",
+            stream: LogStream::Stderr,
+            payload: "handled no such file or directory gracefully",
+        },
+        NegativeBenignCase {
+            case_id: "c24_latex_bang_ready_to_train",
+            stream: LogStream::Stdout,
+            payload: "! ready to train",
+        },
+        NegativeBenignCase {
+            case_id: "c24_zero_killed_processes_and_aborted_jobs",
+            stream: LogStream::Stderr,
+            payload: "0 killed processes, 0 aborted jobs",
         },
     ]
 }
@@ -577,15 +717,17 @@ fn l1_diagnostic_and_summary_fatal_parity_across_all_families() -> Result<(), Bo
             "summary.compression.has_fatal_trace was false for case '{}'",
             case.case_id
         );
-        let preserved = summary
-            .log_lines
-            .iter()
-            .any(|line| line.text.contains(case.expected_sentinel));
-        assert!(
-            preserved,
-            "split-brain drift on case '{}': expected sentinel {:?} in summary.log_lines={:?}",
-            case.case_id, case.expected_sentinel, summary.log_lines
-        );
+        for &sentinel in case.expected_sentinels {
+            let preserved = summary
+                .log_lines
+                .iter()
+                .any(|line| line.text.contains(sentinel));
+            assert!(
+                preserved,
+                "split-brain drift on case '{}': expected sentinel {:?} in summary.log_lines={:?}",
+                case.case_id, sentinel, summary.log_lines
+            );
+        }
     }
 
     let negatives = negative_benign_corpus();
@@ -655,14 +797,6 @@ fn l1_diagnostic_and_summary_fatal_parity_across_all_families() -> Result<(), Bo
             summary.log_lines
         );
     }
-
-    let plural_pid0_raw = build_padded_negative_chunk("0 killed processes, 0 aborted jobs");
-    let plural_pid0_processed =
-        processor.process_chunk(LogStream::Stderr, plural_pid0_raw.as_bytes());
-    assert!(
-        !plural_pid0_processed.has_fatal_trace,
-        "DeterministicLogProcessor false-positived benign plural PID-0 phrase"
-    );
 
     Ok(())
 }
@@ -1295,6 +1429,431 @@ fn l2_runtime_chatter_compaction_and_optuna_regression_lock() -> Result<(), Box<
             processed.extracted_metrics
         );
     }
+
+    Ok(())
+}
+
+fn approx_eq(actual: f64, expected: f64, tol: f64) -> bool {
+    (actual - expected).abs() <= tol
+}
+
+fn run_async<F: Future>(future: F) -> Result<F::Output, Box<dyn Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(rt.block_on(future))
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, content)?;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_executable_script(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+fn create_fake_manusift_script(
+    dir: &Path,
+    name: &str,
+    response_fixture: &Path,
+) -> Result<PathBuf, Box<dyn Error>> {
+    #[cfg(windows)]
+    let path = dir.join(format!("{name}.cmd"));
+    #[cfg(not(windows))]
+    let path = dir.join(name);
+
+    #[cfg(windows)]
+    let content = format!(
+        "@echo off\r\nset \"RESP_FILE=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"%~1\"==\"--response\" (\r\n  set \"RESP_FILE=%~2\"\r\n)\r\nshift\r\ngoto loop\r\n:done\r\nif not \"%RESP_FILE%\"==\"\" copy /y \"{}\" \"%RESP_FILE%\" >nul\r\nexit /b 0\r\n",
+        response_fixture.to_string_lossy()
+    );
+    #[cfg(not(windows))]
+    let content = format!(
+        "#!/bin/sh\nresp=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--response\" ]; then\n    shift\n    resp=\"$1\"\n  fi\n  shift\ndone\nif [ -n \"$resp\" ]; then\n  cp \"{}\" \"$resp\"\nfi\nexit 0\n",
+        response_fixture.to_string_lossy()
+    );
+
+    write_executable_script(&path, &content)?;
+    Ok(path)
+}
+
+#[test]
+fn l2_cycle23_inductor_hf_pip_compaction_and_notice_antifp_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c23_inductor_hf_pip")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let mut raw = String::new();
+    for i in 0..15u32 {
+        let _ = writeln!(raw, "AUTOTUNE mm({}x768, 768x3072)", i + 1);
+        let _ = writeln!(raw, "  triton_mm_{i} 0.04{i:02} ms 100.0%");
+        let _ = writeln!(raw, "  cublas_mm_{i} 0.05{i:02} ms 79.2%");
+    }
+    let hf_pip_lines = [
+        "Some weights of LlamaForCausalLM were not initialized from the model checkpoint at meta-llama/Llama-3-8B and are newly initialized: ['lm_head.weight']",
+        "You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.",
+        "Special tokens have been added in the vocabulary, make sure the associated word embeddings are fine-tuned or trained.",
+        "All model checkpoint weights were used when initializing BertModel.",
+        "WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager.",
+        "[notice] A new release of pip is available: 24.0 -> 24.3.1",
+        "[notice] To update, run: pip install --upgrade pip",
+    ];
+    for _ in 0..3 {
+        for line in hf_pip_lines {
+            let _ = writeln!(raw, "{line}");
+        }
+    }
+    raw.push_str("val_loss=0.3412, val_acc=91.20%\n");
+    raw.push_str("RuntimeError: cycle23_inductor_hf_pip_sentinel\n");
+
+    let processed = processor.process_chunk(LogStream::Stdout, raw.as_bytes());
+    let stats = CompressionStats::from_totals(
+        processed.raw_bytes as u64,
+        processed.compacted_bytes as u64,
+        processed.has_fatal_trace,
+    );
+
+    assert!(processed.has_fatal_trace);
+    assert!(
+        processed.compacted_bytes * 5 <= processed.raw_bytes && stats.compression_ratio >= 0.80,
+        "expected >= 80% compaction for Inductor/HF/pip log, got ratio={:.4} ({} -> {})",
+        stats.compression_ratio,
+        processed.raw_bytes,
+        processed.compacted_bytes
+    );
+    assert!(
+        processed
+            .compacted_text
+            .contains("RuntimeError: cycle23_inductor_hf_pip_sentinel"),
+        "expected RuntimeError preserved in compacted_text: {}",
+        processed.compacted_text
+    );
+    assert!(
+        !processed
+            .extracted_metrics
+            .iter()
+            .any(|m| m.name == "available"),
+        "unexpected bogus 'available' metric from pip [notice] line: {:?}",
+        processed.extracted_metrics
+    );
+
+    let val_loss = processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val_loss")
+        .ok_or("missing val_loss metric")?;
+    assert!(approx_eq(
+        val_loss.value_f64.ok_or("missing val_loss value")?,
+        0.3412,
+        1e-6
+    ));
+    let val_acc = processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val_acc")
+        .ok_or("missing val_acc metric")?;
+    assert_eq!(val_acc.unit.as_deref(), Some("%"));
+    assert!(approx_eq(
+        val_acc.value_f64.ok_or("missing val_acc value")?,
+        91.20,
+        1e-6
+    ));
+
+    let exp_id = register_experiment(&store, "exp_c23_compact", "c23_inductor_hf_pip", 40_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 40_001, &processed)?;
+    store.record_metrics(&exp_id, 1, 40_001, &processed.extracted_metrics)?;
+
+    let bounded = worker.query_log_and_metrics_json(
+        RequestId::new("req_c23_compact_summary")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded.len() <= MAX_ENVELOPE_BYTES,
+        "summary response exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded.len()
+    );
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed.data.ok_or("missing Cycle 23 summary data")?;
+    assert!(data.compression.has_fatal_trace);
+    assert!(
+        data.log_lines.iter().any(|line| line
+            .text
+            .contains("RuntimeError: cycle23_inductor_hf_pip_sentinel")),
+        "RuntimeError missing from summary.log_lines: {:?}",
+        data.log_lines
+    );
+    assert!(
+        data.metrics.iter().any(
+            |m| m.name == "val_loss" && m.value_f64.is_some_and(|v| approx_eq(v, 0.3412, 1e-6))
+        )
+    );
+    assert!(data.metrics.iter().any(|m| {
+        m.name == "val_acc"
+            && m.unit.as_deref() == Some("%")
+            && m.value_f64.is_some_and(|v| approx_eq(v, 91.20, 1e-6))
+    }));
+    assert!(!data.metrics.iter().any(|m| m.name == "available"));
+
+    Ok(())
+}
+
+#[test]
+fn l2_cycle24_epoch_bracket_coords_notebook_rollup_and_ssh_traversal_lock()
+-> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c24_contracts")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let epoch_raw = concat!(
+        "Epoch 3 [100/500]: loss=0.4123 (0.4510) | acc1=78.40% (76.20%)\n",
+        "Epoch 4/10 [250/500]: val_loss=0.3105 | val_acc=84.10%\n",
+    );
+    let epoch_processed = processor.process_chunk(LogStream::Stdout, epoch_raw.as_bytes());
+    assert!(!epoch_processed.has_fatal_trace);
+
+    let loss = epoch_processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "loss" && m.epoch == Some(3) && m.step == Some(100))
+        .ok_or("missing Epoch 3 [100/500] loss")?;
+    assert!(approx_eq(
+        loss.value_f64.ok_or("missing loss")?,
+        0.4123,
+        1e-6
+    ));
+
+    let acc1 = epoch_processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "acc1" && m.epoch == Some(3) && m.step == Some(100))
+        .ok_or("missing Epoch 3 [100/500] acc1")?;
+    assert_eq!(acc1.unit.as_deref(), Some("%"));
+    assert!(approx_eq(
+        acc1.value_f64.ok_or("missing acc1")?,
+        78.40,
+        1e-6
+    ));
+
+    let val_loss = epoch_processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val_loss" && m.epoch == Some(4) && m.step == Some(250))
+        .ok_or("missing Epoch 4/10 [250/500] val_loss")?;
+    assert!(approx_eq(
+        val_loss.value_f64.ok_or("missing val_loss")?,
+        0.3105,
+        1e-6
+    ));
+
+    let val_acc = epoch_processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val_acc" && m.epoch == Some(4) && m.step == Some(250))
+        .ok_or("missing Epoch 4/10 [250/500] val_acc")?;
+    assert_eq!(val_acc.unit.as_deref(), Some("%"));
+    assert!(approx_eq(
+        val_acc.value_f64.ok_or("missing val_acc")?,
+        84.10,
+        1e-6
+    ));
+
+    let epoch_exp = register_experiment(&store, "exp_c24_epoch", "c24_epoch_bracket", 50_000)?;
+    store.record_metrics(&epoch_exp, 1, 50_001, &epoch_processed.extracted_metrics)?;
+    let metrics_env = worker.query_log_and_metrics(
+        RequestId::new("req_c24_epoch_metrics")?,
+        LogAndMetricsInput {
+            exp_id: epoch_exp,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
+    let metrics_data = metrics_env.data.ok_or("missing Cycle 24 metrics data")?;
+    assert!(
+        metrics_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "loss" && m.epoch == Some(3) && m.step == Some(100))
+    );
+    assert!(
+        metrics_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "val_loss" && m.epoch == Some(4) && m.step == Some(250))
+    );
+
+    run_async(async {
+        let audit_tmp = ws.path().join("audit_tmp");
+        std::fs::create_dir_all(&audit_tmp)?;
+
+        let mut notebooks_12 = Vec::new();
+        for idx in (0..12u32).rev() {
+            notebooks_12.push(format!(
+                r#"{{"file":"nb_{idx:02}.ipynb","has_hazards":true}}"#
+            ));
+        }
+        notebooks_12.push(r#"{"file":"nb_00.ipynb","has_hazards":true}"#.to_owned());
+        notebooks_12.push(r#"{"file":"clean.ipynb","has_hazards":false}"#.to_owned());
+
+        let crowded_json = format!(
+            r#"{{
+                "ok": true,
+                "result": {{
+                    "portability_hazards": [
+                        {{"kind": "hardcoded_path", "file": "train.py", "line": 2, "raw": "/home/alice/data"}}
+                    ],
+                    "undeclared_imports": ["einops"],
+                    "notebook_audit": [{}],
+                    "risk_flags": [
+                        "hardcoded_paths",
+                        "missing_dependency_manifest",
+                        "no_lockfile",
+                        "notebook_state_hazard",
+                        "undeclared_imports"
+                    ]
+                }}
+            }}"#,
+            notebooks_12.join(",")
+        );
+        let fixture = ws.path().join("c24_notebooks_12.json");
+        std::fs::write(&fixture, crowded_json)?;
+        let script = create_fake_manusift_script(ws.path(), "fake_manusift_c24", &fixture)?;
+
+        let adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&script, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let summary = adapter
+            .audit(&AuditRequest {
+                workspace_root: ws.path().to_path_buf(),
+                target_paths: vec![ws.path().to_path_buf()],
+                mode: AuditMode::DeterministicStatic,
+                timeout_ms: 5_000,
+            })
+            .await?;
+
+        assert_eq!(summary.verdict, AuditVerdict::Warn);
+        let nb_count = summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "notebook.state_hazard")
+            .count();
+        assert!(
+            (1..=4).contains(&nb_count),
+            "expected rolled-up notebook finding count in 1..=4, got {nb_count}: {:?}",
+            summary.findings
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id.starts_with("portability.")),
+            "portability finding evicted by notebook storm: {:?}",
+            summary.findings
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "dependency.undeclared_import"),
+            "dependency.undeclared_import evicted by notebook storm: {:?}",
+            summary.findings
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "risk_flag.missing_dependency_manifest"),
+            "risk_flag.missing_dependency_manifest evicted by notebook storm: {:?}",
+            summary.findings
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "risk_flag.no_lockfile"),
+            "risk_flag.no_lockfile evicted by notebook storm: {:?}",
+            summary.findings
+        );
+
+        let serialized_len = serde_json::to_string(&summary)?.len();
+        assert!(
+            serialized_len <= 950,
+            "12-notebook AuditSummary exceeded 950 B budget: {serialized_len} B"
+        );
+        assert_eq!(std::fs::read_dir(&audit_tmp)?.count(), 0);
+        Ok::<(), Box<dyn Error>>(())
+    })??;
+
+    let empty_env = BTreeMap::new();
+    let ok_cmd = build_remote_exec_command(
+        "/workspace/repo",
+        "exp_sub",
+        &empty_env,
+        &["./run.sh".to_owned()],
+    )?;
+    assert!(
+        ok_cmd.contains("cd -- '/workspace/repo/exp_sub'") && ok_cmd.contains("exec -- './run.sh'"),
+        "unexpected remote exec command for ./run.sh: {ok_cmd}"
+    );
+
+    let sibling_ok = build_remote_exec_command(
+        "/workspace/repo",
+        "exp_sub",
+        &empty_env,
+        &["../sibling/run.sh".to_owned()],
+    )?;
+    assert!(
+        sibling_ok.contains("exec -- '../sibling/run.sh'"),
+        "unexpected remote exec command for ../sibling/run.sh: {sibling_ok}"
+    );
+
+    let escape_err = build_remote_exec_command(
+        "/workspace/repo",
+        "exp_sub",
+        &empty_env,
+        &["../../outside/evil.sh".to_owned()],
+    );
+    assert!(
+        matches!(escape_err, Err(CoreError::PathTraversalDenied(_))),
+        "expected PathTraversalDenied for ../../outside/evil.sh from exp_sub, got: {escape_err:?}"
+    );
+
+    let root_escape_err = build_remote_exec_command(
+        "/workspace/repo",
+        ".",
+        &empty_env,
+        &["../outside/evil.sh".to_owned()],
+    );
+    assert!(
+        matches!(root_escape_err, Err(CoreError::PathTraversalDenied(_))),
+        "expected PathTraversalDenied for ../outside/evil.sh from '.', got: {root_escape_err:?}"
+    );
 
     Ok(())
 }
