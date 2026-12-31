@@ -149,6 +149,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     let mut last_uncoord_by_name: HashMap<String, MetricDedupKey> = HashMap::new();
     let mut active_table: Option<ActiveTableState> = None;
     let mut active_csv_headers: Option<Vec<TableHeaderCol>> = None;
+    let mut yolo_table = YoloEvalTableState::default();
     let mut banner_epoch: Option<i64> = None;
     let mut prev_fast_skip_line: Option<&str> = None;
     let mut in_wandb_summary = false;
@@ -159,6 +160,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         if trimmed.is_empty() {
             active_table = None;
             active_csv_headers = None;
+            yolo_table.reset();
             in_wandb_summary = false;
             prev_fast_skip_line = None;
             continue;
@@ -166,6 +168,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
 
         if active_table.is_none()
             && active_csv_headers.is_none()
+            && !yolo_table.is_active()
             && !in_wandb_summary
             && !in_sklearn_report
             && prev_fast_skip_line == Some(trimmed)
@@ -176,6 +179,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         if let Some(wandb_body) = strip_wandb_prefix(trimmed) {
             active_table = None;
             active_csv_headers = None;
+            yolo_table.reset();
             in_sklearn_report = false;
             if starts_with_ascii_ci(wandb_body.as_bytes(), b"run summary:") {
                 in_wandb_summary = true;
@@ -208,6 +212,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         if is_sklearn_report_header(trimmed) {
             active_table = None;
             active_csv_headers = None;
+            yolo_table.reset();
             in_sklearn_report = true;
             prev_fast_skip_line = None;
             continue;
@@ -237,6 +242,32 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
                     in_sklearn_report = false;
                 }
             }
+        }
+
+        if let Some(yolo_cols) = try_parse_yolo_eval_header(trimmed) {
+            active_table = None;
+            active_csv_headers = None;
+            yolo_table.set_cols(yolo_cols);
+            prev_fast_skip_line = None;
+            continue;
+        }
+
+        if let Some(yolo_cols) = yolo_table.cols() {
+            if let Some(yolo_metrics) = parse_yolo_eval_row(trimmed, yolo_cols, banner_epoch) {
+                active_table = None;
+                active_csv_headers = None;
+                for metric in yolo_metrics {
+                    push_deduped(
+                        metric,
+                        &mut results,
+                        &mut seen_coord_metrics,
+                        &mut last_uncoord_by_name,
+                    );
+                }
+                prev_fast_skip_line = None;
+                continue;
+            }
+            yolo_table.reset();
         }
 
         let feats = scan_line_features(trimmed.as_bytes());
@@ -410,6 +441,22 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
                     banner_epoch = Some(ep);
                 }
             }
+            prev_fast_skip_line = Some(trimmed);
+            continue;
+        }
+
+        if feats.has_lparen
+            && feats.pipe_count == 0
+            && !feats.has_lbrace
+            && !feats.has_rbrace
+            && let Some(labeled_metric) = try_extract_labeled_unit_colon_line(trimmed, banner_epoch)
+        {
+            push_deduped(
+                labeled_metric,
+                &mut results,
+                &mut seen_coord_metrics,
+                &mut last_uncoord_by_name,
+            );
             prev_fast_skip_line = Some(trimmed);
             continue;
         }
@@ -776,6 +823,363 @@ fn parse_sklearn_report_line(trimmed: &str, banner_epoch: Option<i64>) -> Sklear
     }
 
     SklearnReportLine::NotReport
+}
+
+#[derive(Default)]
+struct YoloEvalTableState {
+    cols: Option<Vec<String>>,
+}
+
+impl YoloEvalTableState {
+    fn is_active(&self) -> bool {
+        self.cols.is_some()
+    }
+
+    fn cols(&self) -> Option<&[String]> {
+        self.cols.as_deref()
+    }
+
+    fn set_cols(&mut self, cols: Vec<String>) {
+        self.cols = Some(cols);
+    }
+
+    fn reset(&mut self) {
+        self.cols = None;
+    }
+}
+
+fn try_parse_yolo_eval_header(trimmed: &str) -> Option<Vec<String>> {
+    if !matches!(trimmed.as_bytes().first(), Some(b'c' | b'C')) {
+        return None;
+    }
+    let header_part = trimmed.split(':').next().unwrap_or(trimmed).trim();
+    if header_part.contains(['|', '=', '{', '}', ',']) {
+        return None;
+    }
+    let tokens: Vec<&str> = header_part.split_ascii_whitespace().collect();
+    if tokens.len() < 4
+        || !tokens[0].eq_ignore_ascii_case("class")
+        || !tokens[1].eq_ignore_ascii_case("images")
+        || !tokens[2].eq_ignore_ascii_case("instances")
+    {
+        return None;
+    }
+
+    let mut current_group: Option<String> = None;
+    let mut groups_seen: Vec<String> = Vec::new();
+    let mut raw_cols: Vec<(Option<String>, String)> = Vec::new();
+    let mut has_map50 = false;
+
+    for &tok in &tokens[3..] {
+        if let Some((group_raw, after_open)) = tok.split_once('(') {
+            if current_group.is_some()
+                || group_raw.is_empty()
+                || group_raw.len() > 16
+                || !group_raw.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                return None;
+            }
+            let group_lower = group_raw.to_ascii_lowercase();
+            if !groups_seen.contains(&group_lower) {
+                groups_seen.push(group_lower.clone());
+            }
+            current_group = Some(group_lower);
+
+            let (inner, closed_here) = match after_open.strip_suffix(')') {
+                Some(stripped) => (stripped, true),
+                None => (after_open, false),
+            };
+            if inner.contains(['(', ')']) {
+                return None;
+            }
+            if !inner.is_empty() {
+                let col_norm = normalize_yolo_col_name(inner)?;
+                if col_norm == "map50" {
+                    has_map50 = true;
+                }
+                raw_cols.push((current_group.clone(), col_norm));
+            }
+            if closed_here {
+                current_group = None;
+            }
+        } else if let Some(inner) = tok.strip_suffix(')') {
+            if current_group.is_none() || inner.contains(['(', ')']) {
+                return None;
+            }
+            if !inner.is_empty() {
+                let col_norm = normalize_yolo_col_name(inner)?;
+                if col_norm == "map50" {
+                    has_map50 = true;
+                }
+                raw_cols.push((current_group.clone(), col_norm));
+            }
+            current_group = None;
+        } else {
+            if tok.contains(['(', ')']) {
+                return None;
+            }
+            let col_norm = normalize_yolo_col_name(tok)?;
+            if col_norm == "map50" {
+                has_map50 = true;
+            }
+            raw_cols.push((current_group.clone(), col_norm));
+        }
+    }
+
+    if !has_map50 || current_group.is_some() || !(1..=12).contains(&raw_cols.len()) {
+        return None;
+    }
+
+    let qualify_groups = groups_seen.len() >= 2;
+    let mut out = Vec::with_capacity(raw_cols.len());
+    for (group, col) in raw_cols {
+        let name = if qualify_groups {
+            match group {
+                Some(g) => format!("{g}_{col}"),
+                None => col,
+            }
+        } else {
+            col
+        };
+        if out.contains(&name) {
+            return None;
+        }
+        out.push(name);
+    }
+
+    Some(out)
+}
+
+fn normalize_yolo_col_name(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 24 || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase() as char);
+            prev_underscore = false;
+        } else if matches!(b, b'-' | b'_') {
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            return None;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() || !out.as_bytes()[out.len() - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_yolo_eval_row(
+    trimmed: &str,
+    cols: &[String],
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    if trimmed.contains(['|', '=', ':', '{', '}']) {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    let tail_len = 2 + cols.len();
+    if tokens.len() <= tail_len {
+        return None;
+    }
+    let class_len = tokens.len() - tail_len;
+    if !(1..=3).contains(&class_len) {
+        return None;
+    }
+
+    if !is_ascii_uint(tokens[class_len]) || !is_ascii_uint(tokens[class_len + 1]) {
+        return None;
+    }
+
+    let mut parsed_vals = Vec::with_capacity(cols.len());
+    for &tok in &tokens[class_len + 2..] {
+        let parsed = parse_metric_value(tok)?;
+        parsed_vals.push(parsed);
+    }
+
+    let class_lower = normalize_yolo_class_label(&tokens[..class_len])?;
+    let mut out = Vec::with_capacity(cols.len());
+    for (col, parsed) in cols.iter().zip(parsed_vals) {
+        let full_name = format!("{class_lower}/{col}");
+        if !is_ignored_key(&full_name) && is_valid_metric_key(&full_name) {
+            out.push(build_metric(full_name, None, banner_epoch, parsed));
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn normalize_yolo_class_label(tokens: &[&str]) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let first_bytes = tokens[0].as_bytes();
+    if first_bytes.is_empty() || !first_bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if idx > 0 && !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+        let bytes = tok.as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
+                prev_underscore = false;
+            } else if matches!(b, b'-' | b'_') {
+                if !prev_underscore && !out.is_empty() {
+                    out.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() || out.len() > 48 || !out.as_bytes()[out.len() - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(out)
+}
+
+fn try_extract_labeled_unit_colon_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+) -> Option<ExtractedMetric> {
+    if is_system_error_kv_skip_line(line)
+        || starts_with_error_class_prefix(line)
+        || line.contains("://")
+        || line.contains('=')
+        || line.contains('|')
+    {
+        return None;
+    }
+    let (raw_lhs, raw_rhs) = line.split_once(':')?;
+    if raw_rhs.contains(':') {
+        return None;
+    }
+    let rhs = raw_rhs.trim();
+    if rhs.is_empty() || rhs.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let parsed = parse_metric_value(rhs)?;
+
+    let lhs = raw_lhs.trim();
+    let without_close = lhs.strip_suffix(')')?;
+    let open_pos = without_close.rfind('(')?;
+    let label_raw = without_close[..open_pos].trim();
+    let unit_raw = without_close[open_pos + 1..].trim();
+    if label_raw.is_empty()
+        || unit_raw.is_empty()
+        || label_raw.contains(['(', ')'])
+        || unit_raw.contains(['(', ')'])
+    {
+        return None;
+    }
+    let unit = parse_unit_suffix(unit_raw)?;
+
+    let name = normalize_labeled_unit_metric_name(label_raw)?;
+    if is_step_key(&name)
+        || is_epoch_key(&name)
+        || is_ignored_key(&name)
+        || !is_valid_metric_key(&name)
+    {
+        return None;
+    }
+
+    let adjusted = match parsed {
+        ParsedValue::Finite { value, unit: None } => ParsedValue::Finite {
+            value,
+            unit: Some(unit),
+        },
+        other => other,
+    };
+    Some(build_metric(name, None, banner_epoch, adjusted))
+}
+
+fn normalize_labeled_unit_metric_name(label_raw: &str) -> Option<String> {
+    let words: Vec<&str> = label_raw.split_ascii_whitespace().collect();
+    if !(2..=5).contains(&words.len()) {
+        return None;
+    }
+    if !words[0].as_bytes()[0].is_ascii_alphabetic() || is_labeled_unit_forbidden_lead(words[0]) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(label_raw.len());
+    let mut prev_underscore = false;
+    for (idx, &word) in words.iter().enumerate() {
+        let bytes = word.as_bytes();
+        if bytes.is_empty()
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || word.contains("..")
+            || looks_like_error_key(word)
+        {
+            return None;
+        }
+        if idx > 0 && !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() || b == b'.' {
+                out.push(b.to_ascii_lowercase() as char);
+                prev_underscore = false;
+            } else if matches!(b, b'-' | b'_') {
+                if !prev_underscore && !out.is_empty() {
+                    out.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.len() < 2 || out.len() > 64 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_labeled_unit_forbidden_lead(first_word: &str) -> bool {
+    let lower = first_word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "warning"
+            | "warn"
+            | "error"
+            | "fatal"
+            | "critical"
+            | "exception"
+            | "traceback"
+            | "note"
+            | "notice"
+            | "debug"
+            | "info"
+    )
 }
 
 fn try_extract_pipe_kv_line(
@@ -3342,6 +3746,7 @@ fn parse_unit_suffix(suffix: &str) -> Option<&'static str> {
         "samples/s" => Some("samples/s"),
         "tok/s" => Some("tok/s"),
         "tokens/s" => Some("tokens/s"),
+        "req/s" | "requests/s" | "reqs/s" => Some("req/s"),
         "Hz" => Some("Hz"),
         "kHz" => Some("kHz"),
         "MHz" => Some("MHz"),
@@ -3908,6 +4313,111 @@ mod unit_tests {
             assert_eq!(m.step, None);
             assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_vllm_labeled_unit_colon_metrics_and_rejects_prose() -> Result<(), Box<dyn Error>> {
+        let lines: Vec<String> = vec![
+            "============ Serving Benchmark Result ============",
+            "Benchmark duration (s):                  48.21",
+            "Request throughput (req/s):              20.74",
+            "Output token throughput (tok/s):         1842.50",
+            "Total token throughput (tok/s):          2650.10",
+            "Mean TTFT (ms):                          42.15",
+            "Median TTFT (ms):                        38.90",
+            "P99 TTFT (ms):                           118.40",
+            "Mean TPOT (ms):                          12.30",
+            "P99 TPOT (ms):                           18.75",
+            "Request throughput (requests/s):         21.00",
+            "Note (s): 12 items left",
+            "Check latency (ms): 42 items remaining",
+            "Warning delay (ms): 15.0",
+            "2026-01-01 12:00:00 Mean TTFT (ms): 99.9",
+            "Download mirror (s): https://example.com/12",
+            "Unrecognized counter (widgets): 7",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let metrics = extract_metrics(&lines);
+        let expected = [
+            ("benchmark_duration", 48.21, "s"),
+            ("request_throughput", 20.74, "req/s"),
+            ("output_token_throughput", 1842.50, "tok/s"),
+            ("total_token_throughput", 2650.10, "tok/s"),
+            ("mean_ttft", 42.15, "ms"),
+            ("median_ttft", 38.90, "ms"),
+            ("p99_ttft", 118.40, "ms"),
+            ("mean_tpot", 12.30, "ms"),
+            ("p99_tpot", 18.75, "ms"),
+            ("request_throughput", 21.00, "req/s"),
+        ];
+
+        assert_eq!(metrics.len(), expected.len());
+        for (idx, (name, val, unit)) in expected.iter().enumerate() {
+            let m = &metrics[idx];
+            assert_eq!(m.name, *name);
+            assert_eq!(m.unit.as_deref(), Some(*unit));
+            assert!(approx_eq(m.value_f64.ok_or("finite")?, *val, 1e-6));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_ultralytics_yolo_eval_tables_for_detect_and_segment_and_resets_cleanly()
+    -> Result<(), Box<dyn Error>> {
+        let lines: Vec<String> = vec![
+            "Epoch 5/10",
+            "                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 4/4 12.3it/s 0.3s",
+            "                   all        128        929      0.842      0.791      0.856      0.623",
+            "                person        128        254      0.881      0.834      0.892      0.651",
+            "         traffic light         14         29      0.712      0.655      0.701      0.412",
+            "Results saved to runs/detect/val",
+            "                  fake         10         20      0.111      0.222      0.333      0.444",
+            "",
+            "                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95)      Mask(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 4/4 8.1it/s 0.5s",
+            "                   all        128        929      0.842      0.791      0.856      0.623      0.815      0.764      0.821      0.542",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let metrics = extract_metrics(&lines);
+        let expected = [
+            ("all/p", 0.842),
+            ("all/r", 0.791),
+            ("all/map50", 0.856),
+            ("all/map50_95", 0.623),
+            ("person/p", 0.881),
+            ("person/r", 0.834),
+            ("person/map50", 0.892),
+            ("person/map50_95", 0.651),
+            ("traffic_light/p", 0.712),
+            ("traffic_light/r", 0.655),
+            ("traffic_light/map50", 0.701),
+            ("traffic_light/map50_95", 0.412),
+            ("all/box_p", 0.842),
+            ("all/box_r", 0.791),
+            ("all/box_map50", 0.856),
+            ("all/box_map50_95", 0.623),
+            ("all/mask_p", 0.815),
+            ("all/mask_r", 0.764),
+            ("all/mask_map50", 0.821),
+            ("all/mask_map50_95", 0.542),
+        ];
+
+        assert_eq!(metrics.len(), expected.len());
+        for (name, val) in expected {
+            let m = metrics
+                .iter()
+                .find(|m| m.name == name)
+                .ok_or_else(|| format!("missing YOLO metric {name}"))?;
+            assert_eq!(m.epoch, Some(5));
+            assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
+        }
+        assert!(!metrics.iter().any(|m| m.name.starts_with("fake/")));
         Ok(())
     }
 }

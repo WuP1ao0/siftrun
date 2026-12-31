@@ -467,6 +467,16 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         {
             return Some("<UV_INSTALL>");
         }
+        b'#' if is_docker_buildkit_step_line(trimmed)
+            && !contains_docker_build_error_keyword(bytes) =>
+        {
+            return Some("<DOCKER_BUILD_STEP>");
+        }
+        b'0'..=b'9' | b'a'..=b'f'
+            if is_docker_layer_line(trimmed) && !contains_build_error_keyword(bytes) =>
+        {
+            return Some("<DOCKER_LAYER>");
+        }
         b'R' => {
             if trimmed.starts_with("Requirement already satisfied:") {
                 return Some("<PIP_SATISFIED>");
@@ -573,6 +583,10 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         _ => {}
     }
 
+    if is_conda_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+        return Some("<CONDA_PKG>");
+    }
+
     if is_pytest_passing_line(trimmed) && !contains_build_error_keyword(bytes) {
         return Some("<TEST_PASS>");
     }
@@ -627,6 +641,110 @@ fn contains_error_or_failed(bytes: &[u8]) -> bool {
 
 fn contains_build_error_keyword(bytes: &[u8]) -> bool {
     contains_error_or_failed(bytes) || contains_ascii_ci(bytes, b"fatal")
+}
+
+fn contains_docker_build_error_keyword(bytes: &[u8]) -> bool {
+    contains_build_error_keyword(bytes)
+        || contains_ascii_ci(bytes, b"traceback")
+        || contains_ascii_ci(bytes, b"exception:")
+}
+
+fn is_conda_progress_line(trimmed: &str) -> bool {
+    let line = trimmed.trim_end();
+    if !line.ends_with('%') || !line.contains(" | ") {
+        return false;
+    }
+    let mut seg_count = 0usize;
+    let mut has_bar_seg = false;
+    let mut last_seg = "";
+    for raw_seg in line.split('|') {
+        let seg = raw_seg.trim();
+        if seg_count > 0 && is_conda_progress_bar_segment(seg) {
+            has_bar_seg = true;
+        }
+        last_seg = seg;
+        seg_count += 1;
+    }
+    if seg_count < 3 || !has_bar_seg {
+        return false;
+    }
+    let pct_body = last_seg.strip_suffix('%').map(str::trim).unwrap_or("");
+    !pct_body.is_empty() && pct_body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_conda_progress_bar_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    let has_bar_run =
+        seg.contains("###") || seg.contains("━━━") || seg.contains("===") || seg.contains("███");
+    if !has_bar_run {
+        return false;
+    }
+    seg.chars().all(|ch| {
+        matches!(
+            ch,
+            ' ' | '#' | '=' | '-' | '>' | '_' | '.' | '[' | ']' | '\u{2500}'..='\u{259F}'
+        )
+    })
+}
+
+fn is_docker_layer_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+        i += 1;
+    }
+    if i < 8 || i + 2 > bytes.len() || &bytes[i..i + 2] != b": " {
+        return false;
+    }
+    let status = &trimmed[i + 2..];
+    const DOCKER_LAYER_STATUSES: &[&str] = &[
+        "Pulling fs layer",
+        "Waiting",
+        "Downloading",
+        "Verifying Checksum",
+        "Download complete",
+        "Extracting",
+        "Pull complete",
+        "Already exists",
+        "Pushing",
+        "Pushed",
+    ];
+    DOCKER_LAYER_STATUSES.iter().any(|&prefix| {
+        status
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace())
+    })
+}
+
+fn is_docker_buildkit_step_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 7 || bytes[0] != b'#' {
+        return false;
+    }
+    let mut i = 1;
+    let step_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == step_start || i >= bytes.len() || bytes[i] != b' ' {
+        return false;
+    }
+    i += 1;
+    let sec_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == sec_start || i >= bytes.len() || bytes[i] != b'.' {
+        return false;
+    }
+    i += 1;
+    let frac_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > frac_start && i < bytes.len() && bytes[i] == b' ' && !trimmed[i + 1..].trim().is_empty()
 }
 
 fn is_apt_get_line(bytes: &[u8]) -> bool {
@@ -1180,5 +1298,92 @@ mod tests {
             &mut tmpl,
         );
         assert_ne!(tmpl, "<TEST_PASS>");
+    }
+
+    #[test]
+    fn buckets_conda_docker_layer_and_buildkit_chatter_without_folding_errors() {
+        let mut tmpl = String::new();
+
+        line_template_into(
+            "pytorch-2.3.1        | 1.42 GB   | ############################# | 100%",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<CONDA_PKG>");
+
+        line_template_into(
+            "numpy-1.26.4         | 6.8 MB    | ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ | 100%",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<CONDA_PKG>");
+
+        line_template_into(
+            "scipy-1.14.0         | 38.2 MB   | ============================= |  85%",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<CONDA_PKG>");
+
+        line_template_into(
+            "pytorch-2.3.1        | 1.42 GB   | ###### | failed: checksum error 100%",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<CONDA_PKG>");
+
+        for layer_line in [
+            "a2abf6c4d29d: Pulling fs layer",
+            "c7a4e4382001: Waiting",
+            "4044b9ba67c9: Downloading [=====>          ]  5.12MB/52.4MB",
+            "4044b9ba67c9: Verifying Checksum",
+            "4044b9ba67c9: Download complete",
+            "a2abf6c4d29d: Extracting [========>        ]  12.4MB/52.4MB",
+            "a2abf6c4d29d: Pull complete",
+            "e9afc4f90ab0: Already exists",
+            "f1b5933fe4b5: Pushing [=============>      ]  18.2MB/42.1MB",
+            "f1b5933fe4b5: Pushed",
+        ] {
+            line_template_into(layer_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<DOCKER_LAYER>",
+                "expected layer fold for {layer_line}"
+            );
+        }
+
+        line_template_into("abc1234: Waiting", &mut tmpl);
+        assert_ne!(tmpl, "<DOCKER_LAYER>");
+
+        line_template_into("DEADBEEF01: Waiting", &mut tmpl);
+        assert_ne!(tmpl, "<DOCKER_LAYER>");
+
+        line_template_into(
+            "a2abf6c4d29d: Pulling fs layer failed with error: EOF",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<DOCKER_LAYER>");
+
+        line_template_into(
+            "#12 0.400 copying build/lib/flash_attn/ops.py -> build/lib/flash_attn",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<DOCKER_BUILD_STEP>");
+
+        line_template_into("#8 14.235 byte-compiling /usr/local/lib/mod.py", &mut tmpl);
+        assert_eq!(tmpl, "<DOCKER_BUILD_STEP>");
+
+        line_template_into(
+            "#12 4.120 csrc/flash_attn.cu:42:10: error: undefined identifier",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<DOCKER_BUILD_STEP>");
+
+        line_template_into("#12 4.120 Traceback (most recent call last):", &mut tmpl);
+        assert_ne!(tmpl, "<DOCKER_BUILD_STEP>");
+
+        line_template_into("#12 4.120 command failed with exit code 1", &mut tmpl);
+        assert_ne!(tmpl, "<DOCKER_BUILD_STEP>");
+
+        line_template_into(
+            "ERROR: failed to solve: process \"/bin/sh -c pip install flash-attn\" did not complete successfully: exit code: 1",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<DOCKER_BUILD_STEP>");
     }
 }
