@@ -16,7 +16,7 @@ use siftrun_core::{
 use siftrun_exec::local::format_signal_termination_line;
 use siftrun_exec::{
     LocalExecutor, build_remote_exec_command, describe_crash_exit_code, posix_shell_quote,
-    resolve_workspace_cwd,
+    resolve_workspace_cwd, strip_windows_verbatim_prefix,
 };
 use tokio::sync::Notify;
 
@@ -1533,5 +1533,288 @@ fn local_executor_maps_unix_sigkill_to_137_and_emits_stderr_diagnostic()
     assert!(stderr.contains("SIGKILL (likely OOM killer)"));
     let pid = outcome.os_pid.ok_or("expected spawned child pid")?;
     assert!(wait_until_pid_dead(pid, Duration::from_secs(3)));
+    Ok(())
+}
+
+fn write_local_env_probe_script(
+    dir: &Path,
+    stem: &str,
+) -> Result<(String, PathBuf), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let filename = format!("{stem}.cmd");
+        let path = dir.join(&filename);
+        let content = concat!(
+            "@echo off\r\n",
+            "echo REL_OK^|%GIT_TERMINAL_PROMPT%^|%PIP_NO_INPUT%^|%PYTHONUNBUFFERED%^|%PYTHONIOENCODING%\r\n",
+            "if exist local_marker.txt echo MARKER_PRESENT\r\n",
+        );
+        std::fs::write(&path, content)?;
+        Ok((format!("./{filename}"), path))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let filename = format!("{stem}.sh");
+        let path = dir.join(&filename);
+        let content = concat!(
+            "#!/bin/sh\n",
+            "printf 'REL_OK|%s|%s|%s|%s\\n' \"$GIT_TERMINAL_PROMPT\" \"$PIP_NO_INPUT\" \"$PYTHONUNBUFFERED\" \"$PYTHONIOENCODING\"\n",
+            "if [ -f local_marker.txt ]; then printf 'MARKER_PRESENT\\n'; fi\n",
+        );
+        std::fs::write(&path, content)?;
+        let mut perms = std::fs::metadata(&path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms)?;
+        Ok((format!("./{filename}"), path))
+    }
+}
+
+fn write_outside_escape_script(
+    dir: &Path,
+    stem: &str,
+    sentinel: &Path,
+) -> Result<String, Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let filename = format!("{stem}.cmd");
+        let path = dir.join(&filename);
+        let content = format!("@echo off\r\necho PWNED > \"{}\"\r\n", sentinel.display());
+        std::fs::write(&path, content)?;
+        Ok(format!("../../{filename}"))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let filename = format!("{stem}.sh");
+        let path = dir.join(&filename);
+        let content = format!("#!/bin/sh\nprintf 'PWNED\\n' > '{}'\n", sentinel.display());
+        std::fs::write(&path, content)?;
+        let mut perms = std::fs::metadata(&path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms)?;
+        Ok(format!("../../{filename}"))
+    }
+}
+
+#[test]
+fn local_executor_runs_relative_executable_in_cwd_rel_with_noninteractive_env_defaults()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("rel_exec_cwd")?;
+    let exp_sub = workspace.path().join("exp_sub");
+    std::fs::create_dir_all(&exp_sub)?;
+    std::fs::write(exp_sub.join("local_marker.txt"), b"ok")?;
+    let (rel_cmd, _script_path) = write_local_env_probe_script(&exp_sub, "run_local")?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_rel_exec_cwd")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: "exp_sub".to_owned(),
+        command: vec![rel_cmd],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let outcome = rt.block_on(executor.execute(&req, CancelToken::new(), sink.clone()))?;
+
+    assert_eq!(outcome.termination, ExecTermination::Completed);
+    assert_eq!(outcome.exit_code, Some(0));
+    let stdout = sink.stdout_string();
+    assert!(stdout.contains("REL_OK|0|1|1|utf-8"), "stdout={stdout:?}");
+    assert!(stdout.contains("MARKER_PRESENT"), "stdout={stdout:?}");
+    assert!(
+        sink.stderr_string().trim().is_empty(),
+        "unexpected stderr={:?}",
+        sink.stderr_string()
+    );
+    Ok(())
+}
+
+#[test]
+fn local_executor_overrides_noninteractive_env_defaults() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("noninteractive_env")?;
+    let executor = LocalExecutor::new();
+    let command = build_read_two_env_vars_command("GIT_TERMINAL_PROMPT", "PIP_NO_INPUT");
+
+    let default_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_ni_default")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let default_sink = Arc::new(RecordingSink::default());
+    let default_outcome =
+        rt.block_on(executor.execute(&default_req, CancelToken::new(), default_sink.clone()))?;
+    assert_eq!(default_outcome.termination, ExecTermination::Completed);
+    assert_eq!(default_outcome.exit_code, Some(0));
+    assert_eq!(default_sink.stdout_string(), "0|1");
+
+    let mut override_env = BTreeMap::new();
+    override_env.insert("GIT_TERMINAL_PROMPT".to_owned(), "1".to_owned());
+    override_env.insert("PIP_NO_INPUT".to_owned(), "0".to_owned());
+    let override_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_ni_override")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: override_env,
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let override_sink = Arc::new(RecordingSink::default());
+    let override_outcome =
+        rt.block_on(executor.execute(&override_req, CancelToken::new(), override_sink.clone()))?;
+    assert_eq!(override_outcome.termination, ExecTermination::Completed);
+    assert_eq!(override_outcome.exit_code, Some(0));
+    assert_eq!(override_sink.stdout_string(), "1|0");
+
+    #[cfg(windows)]
+    {
+        let mut lower_env = BTreeMap::new();
+        lower_env.insert("git_terminal_prompt".to_owned(), "1".to_owned());
+        lower_env.insert("pip_no_input".to_owned(), "0".to_owned());
+        let lower_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ni_win_case")?,
+            workspace_root: workspace.path().to_path_buf(),
+            cwd_rel: ".".to_owned(),
+            command,
+            env: lower_env,
+            target: ExecTargetSpec::Local,
+            timeout_secs: 30,
+        };
+        let lower_sink = Arc::new(RecordingSink::default());
+        let lower_outcome =
+            rt.block_on(executor.execute(&lower_req, CancelToken::new(), lower_sink.clone()))?;
+        assert_eq!(lower_outcome.termination, ExecTermination::Completed);
+        assert_eq!(lower_outcome.exit_code, Some(0));
+        assert_eq!(lower_sink.stdout_string(), "1|0");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn local_executor_rejects_relative_executable_traversal_without_spawning()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let parent = TempDirGuard::new("rel_exec_escape")?;
+    let workspace = parent.path().join("workspace");
+    let exp_sub = workspace.join("exp_sub");
+    std::fs::create_dir_all(&exp_sub)?;
+
+    let sentinel = parent.path().join("pwned.txt");
+    let escape_cmd = write_outside_escape_script(parent.path(), "outside_escape", &sentinel)?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_rel_exec_escape")?,
+        workspace_root: workspace,
+        cwd_rel: "exp_sub".to_owned(),
+        command: vec![escape_cmd],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 15,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+    let err = rt
+        .block_on(executor.execute(&req, CancelToken::new(), sink))
+        .err()
+        .ok_or("expected path traversal denial for relative executable")?;
+    assert_eq!(err.code(), ErrorCode::PathTraversalDenied);
+    assert!(!sentinel.exists());
+    Ok(())
+}
+
+#[test]
+fn local_executor_runs_bare_and_absolute_commands_in_cwd_rel() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("bare_and_abs")?;
+    let exp_sub = workspace.path().join("exp_sub");
+    std::fs::create_dir_all(&exp_sub)?;
+    std::fs::write(exp_sub.join("local_marker.txt"), b"ok")?;
+    let (_rel_cmd, script_path) = write_local_env_probe_script(&exp_sub, "abs_probe")?;
+    let abs_script = strip_windows_verbatim_prefix(&std::fs::canonicalize(&script_path)?);
+
+    let executor = LocalExecutor::new();
+
+    let bare_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_bare_cmd")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: "exp_sub".to_owned(),
+        command: build_read_two_env_vars_command("GIT_TERMINAL_PROMPT", "PIP_NO_INPUT"),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let bare_sink = Arc::new(RecordingSink::default());
+    let bare_outcome =
+        rt.block_on(executor.execute(&bare_req, CancelToken::new(), bare_sink.clone()))?;
+    assert_eq!(bare_outcome.termination, ExecTermination::Completed);
+    assert_eq!(bare_outcome.exit_code, Some(0));
+    assert_eq!(bare_sink.stdout_string(), "0|1");
+
+    let abs_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_abs_cmd")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: "exp_sub".to_owned(),
+        command: vec![abs_script.to_string_lossy().into_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let abs_sink = Arc::new(RecordingSink::default());
+    let abs_outcome =
+        rt.block_on(executor.execute(&abs_req, CancelToken::new(), abs_sink.clone()))?;
+    assert_eq!(abs_outcome.termination, ExecTermination::Completed);
+    assert_eq!(abs_outcome.exit_code, Some(0));
+    let stdout = abs_sink.stdout_string();
+    assert!(stdout.contains("REL_OK|0|1|1|utf-8"), "stdout={stdout:?}");
+    assert!(stdout.contains("MARKER_PRESENT"), "stdout={stdout:?}");
+    Ok(())
+}
+
+#[test]
+fn local_executor_relative_missing_parent_returns_execution_failure_with_original_program_name()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("missing_parent")?;
+    let exp_sub = workspace.path().join("exp_sub");
+    std::fs::create_dir_all(&exp_sub)?;
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_missing_parent")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: "exp_sub".to_owned(),
+        command: vec!["./missing_dir/no_such_tool".to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 15,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink: Arc<dyn LogStreamSink> = Arc::new(RecordingSink::default());
+    let err = rt
+        .block_on(executor.execute(&req, CancelToken::new(), sink))
+        .err()
+        .ok_or("expected spawn failure for missing relative executable")?;
+    assert_eq!(err.code(), ErrorCode::ExecutionFailure);
+    assert!(
+        err.to_string()
+            .contains("failed to spawn command './missing_dir/no_such_tool'"),
+        "err={err}"
+    );
     Ok(())
 }

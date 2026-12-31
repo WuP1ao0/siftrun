@@ -925,10 +925,9 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .state()
             .last_command()
             .ok_or("expected server to record default env command")?;
-        assert!(
-            default_cmd
-                .contains("&& export PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --")
-        );
+        assert!(default_cmd.contains(
+            "&& export GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
+        ));
 
         let mut override_env = BTreeMap::new();
         override_env.insert("PYTHONUNBUFFERED".to_owned(), "0".to_owned());
@@ -956,7 +955,7 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .last_command()
             .ok_or("expected server to record override env command")?;
         assert!(override_cmd.contains(
-            "&& export CUSTOM_FLAG='enabled' PYTHONIOENCODING='ascii' PYTHONUNBUFFERED='0' && exec --"
+            "&& export CUSTOM_FLAG='enabled' GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='ascii' PYTHONUNBUFFERED='0' && exec --"
         ));
         assert!(!override_cmd.contains("PYTHONUNBUFFERED='1'"));
         assert!(!override_cmd.contains("PYTHONIOENCODING='utf-8'"));
@@ -984,10 +983,46 @@ fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(
             .state()
             .last_command()
             .ok_or("expected server to record partial override env command")?;
-        assert!(
-            partial_cmd
-                .contains("&& export PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='0' && exec --")
+        assert!(partial_cmd.contains(
+            "&& export GIT_TERMINAL_PROMPT='0' PIP_NO_INPUT='1' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='0' && exec --"
+        ));
+
+        let mut noninteractive_override_env = BTreeMap::new();
+        noninteractive_override_env.insert("GIT_TERMINAL_PROMPT".to_owned(), "1".to_owned());
+        noninteractive_override_env.insert("PIP_NO_INPUT".to_owned(), "0".to_owned());
+        let noninteractive_override_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_env_noninteractive_override")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "runs".to_owned(),
+            command: vec!["runner".to_owned(), "SIFTRUN_TEST_STREAM_OK".to_owned()],
+            env: noninteractive_override_env,
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let noninteractive_override_sink = Arc::new(RecordingSink::default());
+        let noninteractive_override_outcome = executor
+            .execute(
+                &noninteractive_override_req,
+                CancelToken::new(),
+                noninteractive_override_sink,
+            )
+            .await?;
+        assert_eq!(
+            noninteractive_override_outcome.termination,
+            ExecTermination::Completed
         );
+        assert_eq!(noninteractive_override_outcome.exit_code, Some(0));
+        let noninteractive_override_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record noninteractive override env command")?;
+        assert!(noninteractive_override_cmd.contains(
+            "&& export GIT_TERMINAL_PROMPT='1' PIP_NO_INPUT='0' PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --"
+        ));
+        assert!(!noninteractive_override_cmd.contains("GIT_TERMINAL_PROMPT='0'"));
+        assert!(!noninteractive_override_cmd.contains("PIP_NO_INPUT='1'"));
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())

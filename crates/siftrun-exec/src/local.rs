@@ -16,11 +16,17 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::path_guard::resolve_workspace_cwd;
+use crate::path_guard::{
+    resolve_local_program, resolve_workspace_cwd, strip_windows_verbatim_prefix,
+};
 
 pub const STREAM_READ_BUFFER_BYTES: usize = 65_536;
-pub(crate) const DEFAULT_STREAM_ENV: [(&str, &str); 2] =
-    [("PYTHONUNBUFFERED", "1"), ("PYTHONIOENCODING", "utf-8")];
+pub(crate) const DEFAULT_STREAM_ENV: [(&str, &str); 4] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("PIP_NO_INPUT", "1"),
+    ("PYTHONIOENCODING", "utf-8"),
+    ("PYTHONUNBUFFERED", "1"),
+];
 const COMPLETED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ABORTED_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -419,6 +425,8 @@ async fn execute_local(
 ) -> Result<ExecOutcome, CoreError> {
     validate_local_request(request)?;
     let cwd = resolve_workspace_cwd(&request.workspace_root, &request.cwd_rel)?;
+    let resolved_program =
+        resolve_local_program(&request.workspace_root, &cwd, &request.command[0])?;
 
     if cancel.is_cancelled() {
         return Ok(ExecOutcome {
@@ -429,9 +437,10 @@ async fn execute_local(
         });
     }
 
-    let mut cmd = Command::new(&request.command[0]);
+    let spawn_cwd = strip_windows_verbatim_prefix(&cwd);
+    let mut cmd = Command::new(&resolved_program);
     cmd.args(&request.command[1..]);
-    cmd.current_dir(&cwd);
+    cmd.current_dir(&spawn_cwd);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
