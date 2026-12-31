@@ -12025,3 +12025,194 @@ fn summary_prioritizes_cycle28_infra_fatals_and_rejects_anti_fp() -> Result<(), 
 
     Ok(())
 }
+
+#[test]
+fn summary_prioritizes_cycle29_os_fatals_and_lander_npm_preempt_parity()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 13] = [
+        (
+            "lander_slurmstepd_preempted",
+            "slurmstepd: job 42 preempted by higher priority partition",
+            "job 42 preempted by higher priority partition",
+        ),
+        (
+            "lander_slurmstepd_due_to_preemption",
+            "slurmstepd: *** JOB 98123 ON gpu04 CANCELLED DUE TO PREEMPTION ***",
+            "DUE TO PREEMPTION",
+        ),
+        (
+            "lander_npm_err_lower",
+            "npm err! missing script: build",
+            "npm err! missing script: build",
+        ),
+        (
+            "os_eaddrinuse_py",
+            "OSError: [Errno 98] Address already in use",
+            "Address already in use",
+        ),
+        (
+            "os_eaddrinuse_bare",
+            "ddp bind 0.0.0.0:29500 failed: address already in use",
+            "address already in use",
+        ),
+        (
+            "os_emfile_py",
+            "OSError: [Errno 24] Too many open files",
+            "Too many open files",
+        ),
+        (
+            "os_emfile_bare",
+            "ulimit fd exhausted: Too many open files",
+            "Too many open files",
+        ),
+        (
+            "os_enomem_py",
+            "OSError: [Errno 12] Cannot allocate memory",
+            "Cannot allocate memory",
+        ),
+        (
+            "os_enomem_bare",
+            "mmap allocator: cannot allocate memory for 4096 MiB",
+            "cannot allocate memory",
+        ),
+        (
+            "os_sigill_core",
+            "Illegal instruction (core dumped)",
+            "Illegal instruction (core dumped)",
+        ),
+        (
+            "os_sigill_bare",
+            "worker process hit Illegal instruction",
+            "Illegal instruction",
+        ),
+        (
+            "os_econnreset_py",
+            "ConnectionResetError: [Errno 104] Connection reset by peer",
+            "Connection reset by peer",
+        ),
+        (
+            "os_econnreset_bare",
+            "[rank2]: recv from master: Connection reset by peer",
+            "Connection reset by peer",
+        ),
+    ];
+
+    assert!(is_fatal_diagnostic_line(
+        "[rank0]: npm err! missing script: build"
+    ));
+    assert!(is_fatal_diagnostic_line("NPM ERR! code ECONNRESET"));
+    assert!(is_fatal_diagnostic_line("npm error missing script: build"));
+    assert!(is_fatal_diagnostic_line("ADDRESS ALREADY IN USE"));
+    assert!(is_fatal_diagnostic_line("TOO MANY OPEN FILES"));
+    assert!(is_fatal_diagnostic_line("CANNOT ALLOCATE MEMORY"));
+    assert!(is_fatal_diagnostic_line("ILLEGAL INSTRUCTION"));
+    assert!(is_fatal_diagnostic_line("CONNECTION RESET BY PEER"));
+
+    for (idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "Cycle 29 fatal case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            for has_fatal_flag in [false, true] {
+                let exp_id = ExperimentId::new(format!(
+                    "exp_c29_{name}_{}_{}",
+                    if stream == LogStream::Stderr {
+                        "err"
+                    } else {
+                        "out"
+                    },
+                    usize::from(has_fatal_flag)
+                ))?;
+                let mut lines: Vec<String> = (0..10u32)
+                    .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                    .collect();
+                lines.push((*fatal_line).to_owned());
+                lines.extend(distinct_teardown_35_lines("INFO teardown"));
+                let chunk = make_chunk_record(
+                    &exp_id,
+                    i64::try_from(idx + 1).unwrap_or(1),
+                    1,
+                    stream,
+                    has_fatal_flag,
+                    format!("{}\n", lines.join("\n")),
+                );
+                let (selected, envelope_bytes) =
+                    assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+                assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+                let joined = selected.join("\n");
+                assert!(
+                    joined.contains(expected_needle),
+                    "Cycle 29 case {name} ({stream:?}, has_fatal={has_fatal_flag}) missing '{expected_needle}' in summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    let anti_fp_lines = [
+        "0 open files",
+        "instruction count: 42",
+        "peer connected",
+        "allocated memory: 12 GB",
+        "slurmstepd: info: job step started",
+        "npm error_count=0",
+        "address already assigned to rank 0",
+        "too many epochs configured",
+        "connection established with peer",
+        "INFO npm err! telemetry check passed",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "Cycle 29 anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c29_v27b_antifp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "Cycle 29 anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    let adversarial_benign_slurm = format!("{}info step started", "slurmstepd ".repeat(8192));
+    assert!(!is_fatal_diagnostic_line(&adversarial_benign_slurm));
+
+    let adversarial_fatal_slurm = format!("{}preempted", "slurmstepd ".repeat(8192));
+    assert!(is_fatal_diagnostic_line(&adversarial_fatal_slurm));
+
+    let adversarial_partial_os = format!(
+        "{}{}{}{}{}",
+        "address already ".repeat(2048),
+        "too many open ".repeat(2048),
+        "cannot allocate ".repeat(2048),
+        "illegal ".repeat(2048),
+        "connection reset by ".repeat(2048)
+    );
+    let started = std::time::Instant::now();
+    assert!(!is_fatal_diagnostic_line(&adversarial_partial_os));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let adversarial_utf8_fatal = format!("{}Too many open files", "\u{4e2d}\u{6587} ".repeat(8192));
+    assert!(is_fatal_diagnostic_line(&adversarial_utf8_fatal));
+
+    let adversarial_utf8_benign = format!("{}0 open files", "\u{4e2d}\u{6587} ".repeat(8192));
+    assert!(!is_fatal_diagnostic_line(&adversarial_utf8_benign));
+
+    Ok(())
+}

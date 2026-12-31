@@ -2286,17 +2286,8 @@ fn has_slurmstepd_fatal(lower: &str) -> bool {
         return false;
     }
     const INDICATORS: [&str; 11] = [
-        "error",
-        "killed",
-        "oom",
-        "cancel",
-        "limit",
-        "signal",
-        "exceeded",
-        "fail",
-        "abort",
-        "terminat",
-        "preemption",
+        "error", "killed", "oom", "cancel", "limit", "signal", "exceeded", "fail", "abort",
+        "terminat", "preempt",
     ];
     INDICATORS.iter().any(|needle| lower.contains(needle))
 }
@@ -2391,6 +2382,11 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "[e:onnxruntime:",
         "temporary failure in name resolution",
         "read-only file system",
+        "address already in use",
+        "too many open files",
+        "cannot allocate memory",
+        "illegal instruction",
+        "connection reset by peer",
         "cancelled at",
         "killed by signal",
         "exited on signal",
