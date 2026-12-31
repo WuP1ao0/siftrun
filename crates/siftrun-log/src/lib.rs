@@ -33,9 +33,10 @@ impl DeterministicLogProcessor {
 impl LogProcessor for DeterministicLogProcessor {
     fn process_chunk(&self, stream: LogStream, raw: &[u8]) -> ProcessedLogChunk {
         let raw_bytes = raw.len();
-        let normalized_lines = ansi::decode_and_normalize_lines(raw);
+        let decoded = String::from_utf8_lossy(raw);
+        let normalized_lines = ansi::split_and_normalize_lines(&decoded);
         let raw_line_count = normalized_lines.len();
-        let extracted_metrics = metrics::extract_metrics(&normalized_lines);
+        let extracted_metrics = metrics::extract_metrics_from_slices(&normalized_lines);
         let compacted = compact::compact_lines(&normalized_lines, &self.config);
         let compacted_bytes = compacted.text.len();
 
@@ -414,7 +415,33 @@ mod tests {
         assert!(chunk.compacted_text.contains("Epoch 3/3 completed"));
         assert!(chunk.compacted_text.contains("[repeated "));
         assert!(!chunk.has_fatal_trace);
-        assert_eq!(chunk.extracted_metrics.len(), 300);
+        assert_eq!(chunk.extracted_metrics.len(), 900);
+        let loss_count = chunk
+            .extracted_metrics
+            .iter()
+            .filter(|m| m.name == "loss" && m.unit.is_none())
+            .count();
+        let forward_count = chunk
+            .extracted_metrics
+            .iter()
+            .filter(|m| {
+                m.name == "forward"
+                    && m.unit.as_deref() == Some("ms")
+                    && m.value_f64.is_some_and(|v| approx_eq(v, 12.4, 1e-6))
+            })
+            .count();
+        let backward_count = chunk
+            .extracted_metrics
+            .iter()
+            .filter(|m| {
+                m.name == "backward"
+                    && m.unit.as_deref() == Some("ms")
+                    && m.value_f64.is_some_and(|v| approx_eq(v, 24.1, 1e-6))
+            })
+            .count();
+        assert_eq!(loss_count, 300);
+        assert_eq!(forward_count, 300);
+        assert_eq!(backward_count, 300);
         Ok(())
     }
 

@@ -3,11 +3,16 @@ use std::collections::HashSet;
 use serde_json::Value;
 use siftrun_core::{ExtractedMetric, MetricSpecialValue};
 
+use crate::diagnostic::{contains_ascii_ci, find_ascii_ci};
+
 const LOSS_EXPLOSION_THRESHOLD: f64 = 1e6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ParsedValue {
-    Finite { value: f64, is_percent: bool },
+    Finite {
+        value: f64,
+        unit: Option<&'static str>,
+    },
     Special(MetricSpecialValue),
 }
 
@@ -22,22 +27,65 @@ struct MetricDedupKey {
     is_anomaly: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LineFeatures {
+    pipe_count: u8,
+    has_lbrace: bool,
+    has_eq_or_colon: bool,
+    has_percent: bool,
+}
+
+fn scan_line_features(bytes: &[u8]) -> LineFeatures {
+    let mut pipe_count = 0u8;
+    let mut has_lbrace = false;
+    let mut has_eq_or_colon = false;
+    let mut has_percent = false;
+
+    for &b in bytes {
+        match b {
+            b'|' => {
+                if pipe_count < 2 {
+                    pipe_count += 1;
+                }
+            }
+            b'{' => has_lbrace = true,
+            b'=' | b':' => has_eq_or_colon = true,
+            b'%' => has_percent = true,
+            _ => {}
+        }
+    }
+
+    LineFeatures {
+        pipe_count,
+        has_lbrace,
+        has_eq_or_colon,
+        has_percent,
+    }
+}
+
 pub fn extract_metrics(lines: &[String]) -> Vec<ExtractedMetric> {
+    extract_metrics_from_slices(lines)
+}
+
+pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<ExtractedMetric> {
     let mut results = Vec::new();
     let mut seen_coord_metrics: HashSet<MetricDedupKey> = HashSet::new();
     let mut last_uncoord_key: Option<MetricDedupKey> = None;
     let mut active_table_headers: Option<Vec<String>> = None;
     let mut banner_epoch: Option<i64> = None;
 
-    for (line_idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+    for (line_idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.as_ref().trim();
         if trimmed.is_empty() {
             active_table_headers = None;
             continue;
         }
 
-        if let Some(table_metrics) =
-            try_parse_table_line(trimmed, &mut active_table_headers, banner_epoch)
+        let feats = scan_line_features(trimmed.as_bytes());
+
+        if feats.pipe_count >= 2
+            && let Some(table_metrics) =
+                try_parse_table_line(trimmed, &mut active_table_headers, banner_epoch)
         {
             for metric in table_metrics {
                 push_deduped(
@@ -52,7 +100,8 @@ pub fn extract_metrics(lines: &[String]) -> Vec<ExtractedMetric> {
 
         active_table_headers = None;
 
-        if let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
+        if feats.has_lbrace
+            && let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
             && (!json_metrics.is_empty() || trimmed.starts_with('{'))
         {
             for metric in json_metrics {
@@ -66,9 +115,19 @@ pub fn extract_metrics(lines: &[String]) -> Vec<ExtractedMetric> {
             continue;
         }
 
+        if !feats.has_eq_or_colon {
+            if let Some(ep) = extract_bare_coord(trimmed, b"epoch")
+                && !is_system_error_kv_skip_line(trimmed)
+                && !(feats.has_percent && is_incomplete_progress_bar_line(trimmed))
+            {
+                banner_epoch = Some(ep);
+            }
+            continue;
+        }
+
         let is_chunk_head_line = line_idx == 0 && lines.len() > 1;
         let (kv_metrics, line_epoch, had_metrics) =
-            extract_kv_line(trimmed, banner_epoch, is_chunk_head_line);
+            extract_kv_line(trimmed, banner_epoch, is_chunk_head_line, feats.has_percent);
         if !had_metrics && let Some(ep) = line_epoch {
             banner_epoch = Some(ep);
         }
@@ -118,14 +177,16 @@ fn build_metric(
     parsed: ParsedValue,
 ) -> ExtractedMetric {
     match parsed {
-        ParsedValue::Finite { value, is_percent } => {
-            let unit = if is_percent {
-                Some("%".to_owned())
-            } else {
-                None
-            };
+        ParsedValue::Finite { value, unit } => {
             let is_anomaly = is_exploding_metric(&name, value);
-            ExtractedMetric::from_f64(name, step, epoch, value, unit, is_anomaly)
+            ExtractedMetric::from_f64(
+                name,
+                step,
+                epoch,
+                value,
+                unit.map(str::to_owned),
+                is_anomaly,
+            )
         }
         ParsedValue::Special(special) => ExtractedMetric {
             name,
@@ -151,10 +212,6 @@ fn try_parse_table_line(
     active_headers: &mut Option<Vec<String>>,
     banner_epoch: Option<i64>,
 ) -> Option<Vec<ExtractedMetric>> {
-    if line.as_bytes().iter().filter(|&&b| b == b'|').count() < 2 {
-        return None;
-    }
-
     let cells = split_pipe_cells(line);
     if cells.len() < 2 {
         return None;
@@ -184,20 +241,12 @@ fn try_parse_table_line(
 
             for (header, parsed) in headers.iter().zip(parsed_cells.iter()) {
                 if is_step_key(header) {
-                    if let Some(ParsedValue::Finite {
-                        value,
-                        is_percent: false,
-                    }) = parsed
-                    {
+                    if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
                         row_step = float_to_coord(*value);
                     }
                 } else if is_epoch_key(header) {
                     has_epoch_col = true;
-                    if let Some(ParsedValue::Finite {
-                        value,
-                        is_percent: false,
-                    }) = parsed
-                    {
+                    if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
                         row_epoch = float_to_coord(*value);
                     }
                 }
@@ -221,10 +270,7 @@ fn try_parse_table_line(
     }
 
     if is_valid_table_header_row(&cells) {
-        let headers = cells
-            .into_iter()
-            .map(|c| normalize_table_header(&c))
-            .collect();
+        let headers = cells.into_iter().map(normalize_table_header).collect();
         *active_headers = Some(headers);
         return Some(Vec::new());
     }
@@ -232,7 +278,7 @@ fn try_parse_table_line(
     None
 }
 
-fn split_pipe_cells(line: &str) -> Vec<String> {
+fn split_pipe_cells(line: &str) -> Vec<&str> {
     let mut slice = line.trim();
     if let Some(stripped) = slice.strip_prefix('|') {
         slice = stripped;
@@ -240,10 +286,7 @@ fn split_pipe_cells(line: &str) -> Vec<String> {
     if let Some(stripped) = slice.strip_suffix('|') {
         slice = stripped;
     }
-    slice
-        .split('|')
-        .map(|cell| cell.trim().to_owned())
-        .collect()
+    slice.split('|').map(str::trim).collect()
 }
 
 fn is_separator_cell(cell: &str) -> bool {
@@ -251,21 +294,21 @@ fn is_separator_cell(cell: &str) -> bool {
         return false;
     }
     let mut has_dash = false;
-    for ch in cell.chars() {
-        match ch {
-            '-' | '=' => has_dash = true,
-            ':' | '+' | ' ' => {}
+    for &b in cell.as_bytes() {
+        match b {
+            b'-' | b'=' => has_dash = true,
+            b':' | b'+' | b' ' => {}
             _ => return false,
         }
     }
     has_dash
 }
 
-fn is_valid_table_header_row(cells: &[String]) -> bool {
+fn is_valid_table_header_row(cells: &[&str]) -> bool {
     if cells.len() < 2 {
         return false;
     }
-    for cell in cells {
+    for &cell in cells {
         if cell.is_empty() || cell.len() > 48 {
             return false;
         }
@@ -275,13 +318,12 @@ fn is_valid_table_header_row(cells: &[String]) -> bool {
         if parse_metric_value(cell).is_some() {
             return false;
         }
-        if !cell.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        if !cell.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
             return false;
         }
-        if !cell
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | ' '))
-        {
+        if !cell.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@' | b' ')
+        }) {
             return false;
         }
         let normalized = normalize_table_header(cell);
@@ -577,7 +619,7 @@ fn collect_json_metrics(
                         epoch,
                         ParsedValue::Finite {
                             value: f,
-                            is_percent: false,
+                            unit: None,
                         },
                     ));
                 }
@@ -602,9 +644,14 @@ fn collect_json_metrics(
                         epoch,
                         ParsedValue::Finite {
                             value: val_f64,
-                            is_percent: true,
+                            unit: Some("%"),
                         },
                     ));
+                } else if let Some(parsed @ ParsedValue::Finite { unit: Some(_), .. }) =
+                    parse_metric_value(trimmed)
+                {
+                    let metric_name = qualify_json_key(prefix, &key_lower);
+                    out.push(build_metric(metric_name, step, epoch, parsed));
                 }
             }
             Value::Object(nested) => {
@@ -661,21 +708,20 @@ fn extract_kv_line(
     line: &str,
     banner_epoch: Option<i64>,
     is_chunk_head_line: bool,
+    has_percent: bool,
 ) -> (Vec<ExtractedMetric>, Option<i64>, bool) {
-    if is_system_error_kv_skip_line(line) || is_incomplete_progress_bar_line(line) {
-        return (Vec::new(), None, false);
-    }
-
-    let mut line_step = extract_bare_coord(line, "step");
-    let mut line_epoch = extract_bare_coord(line, "epoch");
+    let mut line_step: Option<i64> = None;
+    let mut line_epoch: Option<i64> = None;
     let mut raw_pairs: Vec<(String, ParsedValue, bool)> = Vec::new();
+    let mut key_buf = [0u8; 64];
 
     let bytes = line.as_bytes();
     let n = bytes.len();
     let mut i = 0;
 
     while i < n {
-        if bytes[i..].starts_with(b"://") {
+        let b = bytes[i];
+        if b == b':' && bytes[i..].starts_with(b"://") {
             i += 3;
             while i < n && !bytes[i].is_ascii_whitespace() {
                 i += 1;
@@ -683,12 +729,13 @@ fn extract_kv_line(
             continue;
         }
 
-        if bytes[i].is_ascii_alphabetic() && is_key_boundary(bytes, i) {
+        if b.is_ascii_alphabetic() && is_key_boundary(bytes, i) {
             let key_start = i;
             let mut k_end = i;
             while k_end < n && is_key_char(bytes[k_end]) {
                 k_end += 1;
             }
+            let key_len = k_end - key_start;
             let key_raw = &line[key_start..k_end];
 
             let mut sep = k_end;
@@ -716,32 +763,33 @@ fn extract_kv_line(
                 while v_start < n && matches!(bytes[v_start], b' ' | b'\t') {
                     v_start += 1;
                 }
-                if v_start < n {
+                if v_start < n && (2..=64).contains(&key_len) {
                     let v_end = scan_value_token_end(bytes, v_start);
                     let val_raw = trim_value_punctuation(&line[v_start..v_end]);
-                    let key_lower = key_raw.to_ascii_lowercase();
 
-                    if is_step_key(&key_lower) {
+                    let key_lower = lowercase_ascii_into(key_raw.as_bytes(), &mut key_buf);
+
+                    if is_step_key(key_lower) {
                         if let Some(coord) = parse_coord_token(val_raw) {
                             line_step = Some(coord);
                         }
                         i = v_end;
                         continue;
                     }
-                    if is_epoch_key(&key_lower) {
+                    if is_epoch_key(key_lower) {
                         if let Some(coord) = parse_coord_token(val_raw) {
                             line_epoch = Some(coord);
                         }
                         i = v_end;
                         continue;
                     }
-                    if is_valid_metric_key(&key_lower)
-                        && !is_ignored_key(&key_lower)
-                        && !looks_like_user_at_host_port(&key_lower, delim, sep, v_start)
+                    if !is_ignored_key(key_lower)
+                        && is_valid_metric_key(key_lower)
+                        && !looks_like_user_at_host_port(key_lower, delim, sep, v_start)
                         && let Some(parsed) = parse_metric_value(val_raw)
                     {
                         let at_chunk_start = is_chunk_head_line && key_start == 0;
-                        raw_pairs.push((key_lower, parsed, at_chunk_start));
+                        raw_pairs.push((key_lower.to_owned(), parsed, at_chunk_start));
                         i = v_end;
                         continue;
                     }
@@ -751,6 +799,23 @@ fn extract_kv_line(
             continue;
         }
         i += 1;
+    }
+
+    if line_epoch.is_none() {
+        line_epoch = extract_bare_coord(line, b"epoch");
+    }
+
+    if raw_pairs.is_empty() && line_epoch.is_none() {
+        return (Vec::new(), None, false);
+    }
+
+    if is_system_error_kv_skip_line(line) || (has_percent && is_incomplete_progress_bar_line(line))
+    {
+        return (Vec::new(), None, false);
+    }
+
+    if !raw_pairs.is_empty() && line_step.is_none() {
+        line_step = extract_bare_coord(line, b"step");
     }
 
     let effective_epoch = line_epoch.or(banner_epoch);
@@ -773,13 +838,22 @@ fn extract_kv_line(
     (metrics, line_epoch, had_metrics)
 }
 
-fn extract_bare_coord(line: &str, keyword: &str) -> Option<i64> {
-    let lower = line.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let klen = keyword.len();
+fn lowercase_ascii_into<'a>(src: &[u8], buf: &'a mut [u8; 64]) -> &'a str {
+    let len = src.len().min(64);
+    let mut i = 0;
+    while i < len {
+        buf[i] = src[i].to_ascii_lowercase();
+        i += 1;
+    }
+    std::str::from_utf8(&buf[..len]).unwrap_or_default()
+}
+
+fn extract_bare_coord(line: &str, keyword_lower: &[u8]) -> Option<i64> {
+    let bytes = line.as_bytes();
+    let klen = keyword_lower.len();
     let mut pos = 0;
 
-    while let Some(rel) = lower[pos..].find(keyword) {
+    while let Some(rel) = find_ascii_ci(&bytes[pos..], keyword_lower) {
         let idx = pos + rel;
         let left_ok = idx == 0 || !is_key_char(bytes[idx - 1]);
         let after = idx + klen;
@@ -812,6 +886,7 @@ fn parse_coord_token(token: &str) -> Option<i64> {
     parse_strict_finite_f64(head).and_then(float_to_coord)
 }
 
+#[inline]
 fn is_key_boundary(bytes: &[u8], idx: usize) -> bool {
     if idx == 0 {
         return true;
@@ -823,6 +898,7 @@ fn is_key_boundary(bytes: &[u8], idx: usize) -> bool {
     )
 }
 
+#[inline]
 fn is_key_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@')
 }
@@ -906,36 +982,39 @@ fn looks_like_user_at_host_port(key_lower: &str, delim: u8, sep: usize, v_start:
 }
 
 fn is_system_error_kv_skip_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let skip_substrings = [
-        "processgroupnccl",
-        "worknccl(",
-        "watchdog caught",
-        "collective operation timeout",
-        "nccl communicator",
-        "nccl error",
-        "nccl unhandled",
-        "nccl internal error",
-        "nccl system error",
-        "nccl remote error",
-        "slurmstepd:",
-        "srun: error",
-        "due to time limit",
-        "cancelled at",
-        "oom_kill",
-        "oom killed",
-        "oom-killer",
-        "out of memory",
-        "outofmemoryerror",
-        "torch.distributed.elastic",
-        "childfailederror",
-        "traceback (most recent call last):",
-        "runtimeerror:",
-        "segmentation fault",
-        "bus error",
-        "panicked at",
+    let bytes = line.as_bytes();
+    let skip_substrings: [&[u8]; 26] = [
+        b"processgroupnccl",
+        b"worknccl(",
+        b"watchdog caught",
+        b"collective operation timeout",
+        b"nccl communicator",
+        b"nccl error",
+        b"nccl unhandled",
+        b"nccl internal error",
+        b"nccl system error",
+        b"nccl remote error",
+        b"slurmstepd:",
+        b"srun: error",
+        b"due to time limit",
+        b"cancelled at",
+        b"oom_kill",
+        b"oom killed",
+        b"oom-killer",
+        b"out of memory",
+        b"outofmemoryerror",
+        b"torch.distributed.elastic",
+        b"childfailederror",
+        b"traceback (most recent call last):",
+        b"runtimeerror:",
+        b"segmentation fault",
+        b"bus error",
+        b"panicked at",
     ];
-    if skip_substrings.iter().any(|needle| lower.contains(needle)) {
+    if skip_substrings
+        .iter()
+        .any(|needle| contains_ascii_ci(bytes, needle))
+    {
         return true;
     }
     has_cpp_bracket_error_tag(line)
@@ -949,14 +1028,13 @@ fn has_cpp_bracket_error_tag(line: &str) -> bool {
             if (next == b' ' || next.is_ascii_digit())
                 && let Some(close_rel) = line[idx..].find(']')
             {
-                let inner = &line[idx + 1..idx + close_rel];
-                let lower_inner = inner.to_ascii_lowercase();
-                if lower_inner.contains(".cpp:")
-                    || lower_inner.contains(".cc:")
-                    || lower_inner.contains(".cu:")
-                    || lower_inner.contains(".h:")
-                    || lower_inner.contains(".hpp:")
-                    || lower_inner.contains(".c:")
+                let inner = &bytes[idx + 1..idx + close_rel];
+                if contains_ascii_ci(inner, b".cpp:")
+                    || contains_ascii_ci(inner, b".cc:")
+                    || contains_ascii_ci(inner, b".cu:")
+                    || contains_ascii_ci(inner, b".h:")
+                    || contains_ascii_ci(inner, b".hpp:")
+                    || contains_ascii_ci(inner, b".c:")
                 {
                     return true;
                 }
@@ -984,97 +1062,158 @@ fn trim_value_punctuation(token: &str) -> &str {
 }
 
 fn looks_like_filename_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    let exts = [
-        ".py",
-        ".rs",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".h",
-        ".hh",
-        ".hpp",
-        ".hxx",
-        ".cu",
-        ".cuh",
-        ".sh",
-        ".json",
-        ".toml",
-        ".yaml",
-        ".yml",
-        ".log",
-        ".txt",
-        ".md",
-        ".so",
-        ".dll",
-        ".dylib",
-        ".go",
-        ".java",
-        ".js",
-        ".ts",
-        ".pt",
-        ".pth",
-        ".ckpt",
-        ".safetensors",
-        ".bin",
-        ".onnx",
-        ".parquet",
-        ".csv",
-        ".tsv",
-        ".cfg",
-        ".ini",
-        ".conf",
-        ".out",
-        ".err",
+    let Some(dot_pos) = key.rfind('.') else {
+        return false;
+    };
+    let ext = &key.as_bytes()[dot_pos..];
+    let exts: [&[u8]; 41] = [
+        b".py",
+        b".rs",
+        b".c",
+        b".cc",
+        b".cpp",
+        b".cxx",
+        b".h",
+        b".hh",
+        b".hpp",
+        b".hxx",
+        b".cu",
+        b".cuh",
+        b".sh",
+        b".json",
+        b".toml",
+        b".yaml",
+        b".yml",
+        b".log",
+        b".txt",
+        b".md",
+        b".so",
+        b".dll",
+        b".dylib",
+        b".go",
+        b".java",
+        b".js",
+        b".ts",
+        b".pt",
+        b".pth",
+        b".ckpt",
+        b".safetensors",
+        b".bin",
+        b".onnx",
+        b".parquet",
+        b".csv",
+        b".tsv",
+        b".cfg",
+        b".ini",
+        b".conf",
+        b".out",
+        b".err",
     ];
-    exts.iter().any(|ext| lower.ends_with(ext))
+    exts.iter().any(|cand| ext.eq_ignore_ascii_case(cand))
 }
 
 fn looks_like_error_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower.ends_with("error") || lower.ends_with("exception")
+    let bytes = key.as_bytes();
+    (bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"error"))
+        || (bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"exception"))
+}
+
+fn parse_unit_suffix(suffix: &str) -> Option<&'static str> {
+    match suffix {
+        "%" => Some("%"),
+        "dB" => Some("dB"),
+        "ms" => Some("ms"),
+        "us" => Some("us"),
+        "ns" => Some("ns"),
+        "s" => Some("s"),
+        "KB" => Some("KB"),
+        "MB" => Some("MB"),
+        "GB" => Some("GB"),
+        "KiB" => Some("KiB"),
+        "MiB" => Some("MiB"),
+        "GiB" => Some("GiB"),
+        "fps" | "FPS" => Some("fps"),
+        "it/s" => Some("it/s"),
+        "samples/s" => Some("samples/s"),
+        "tok/s" => Some("tok/s"),
+        "tokens/s" => Some("tokens/s"),
+        "Hz" => Some("Hz"),
+        "kHz" => Some("kHz"),
+        "MHz" => Some("MHz"),
+        "GHz" => Some("GHz"),
+        "W" => Some("W"),
+        _ => None,
+    }
 }
 
 fn parse_metric_value(raw: &str) -> Option<ParsedValue> {
     let token = raw.trim();
-    if token.is_empty() {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() {
         return None;
     }
     if let Some(special) = parse_special_float(token) {
         return Some(ParsedValue::Special(special));
     }
-    if let Some(without_pct) = token.strip_suffix('%') {
-        let val = parse_strict_finite_f64(without_pct)?;
-        return Some(ParsedValue::Finite {
-            value: val,
-            is_percent: true,
-        });
+
+    let num_end = scan_finite_f64_prefix(bytes)?;
+    let num_str = &token[..num_end];
+    let suffix = &token[num_end..];
+    let unit = if suffix.is_empty() {
+        None
+    } else {
+        Some(parse_unit_suffix(suffix)?)
+    };
+
+    let value = num_str.parse::<f64>().ok()?;
+    if value.is_finite() {
+        Some(ParsedValue::Finite { value, unit })
+    } else {
+        None
     }
-    let val = parse_strict_finite_f64(token)?;
-    Some(ParsedValue::Finite {
-        value: val,
-        is_percent: false,
-    })
 }
 
 fn parse_special_float(token: &str) -> Option<MetricSpecialValue> {
-    match token.to_ascii_lowercase().as_str() {
-        "nan" | "+nan" | "-nan" => Some(MetricSpecialValue::Nan),
-        "inf" | "+inf" | "infinity" | "+infinity" => Some(MetricSpecialValue::PosInf),
-        "-inf" | "-infinity" => Some(MetricSpecialValue::NegInf),
-        _ => None,
+    let bytes = token.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 9 {
+        return None;
     }
+    let first = bytes[0];
+    if !matches!(first, b'n' | b'N' | b'i' | b'I' | b'+' | b'-') {
+        return None;
+    }
+    if bytes.eq_ignore_ascii_case(b"nan")
+        || bytes.eq_ignore_ascii_case(b"+nan")
+        || bytes.eq_ignore_ascii_case(b"-nan")
+    {
+        return Some(MetricSpecialValue::Nan);
+    }
+    if bytes.eq_ignore_ascii_case(b"inf")
+        || bytes.eq_ignore_ascii_case(b"+inf")
+        || bytes.eq_ignore_ascii_case(b"infinity")
+        || bytes.eq_ignore_ascii_case(b"+infinity")
+    {
+        return Some(MetricSpecialValue::PosInf);
+    }
+    if bytes.eq_ignore_ascii_case(b"-inf") || bytes.eq_ignore_ascii_case(b"-infinity") {
+        return Some(MetricSpecialValue::NegInf);
+    }
+    None
 }
 
-fn parse_strict_finite_f64(token: &str) -> Option<f64> {
-    let bytes = token.as_bytes();
+fn scan_finite_f64_prefix(bytes: &[u8]) -> Option<usize> {
     if bytes.is_empty() {
         return None;
     }
     let mut i = 0;
     if matches!(bytes[i], b'+' | b'-') {
         i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+    }
+    if !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
+        return None;
     }
     let mut digits_before = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -1093,20 +1232,26 @@ fn parse_strict_finite_f64(token: &str) -> Option<f64> {
         return None;
     }
     if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-            i += 1;
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && matches!(bytes[exp_i], b'+' | b'-') {
+            exp_i += 1;
         }
         let mut exp_digits = 0usize;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
             exp_digits += 1;
-            i += 1;
+            exp_i += 1;
         }
-        if exp_digits == 0 {
-            return None;
+        if exp_digits > 0 {
+            i = exp_i;
         }
     }
-    if i != bytes.len() {
+    Some(i)
+}
+
+fn parse_strict_finite_f64(token: &str) -> Option<f64> {
+    let bytes = token.as_bytes();
+    let end = scan_finite_f64_prefix(bytes)?;
+    if end != bytes.len() {
         return None;
     }
     let parsed = token.parse::<f64>().ok()?;
@@ -1176,129 +1321,130 @@ fn is_indexed_system_key(key: &str) -> bool {
 }
 
 const IGNORED_KEYS: &[&str] = &[
-    "pid",
-    "ppid",
-    "tid",
-    "uid",
-    "gid",
-    "pgid",
-    "sid",
-    "fd",
-    "rank",
-    "local_rank",
-    "global_rank",
-    "node_rank",
-    "group_rank",
-    "world_size",
-    "local_world_size",
-    "gpu",
-    "gpu_id",
-    "gpuid",
-    "num_gpus",
-    "ngpus",
-    "cuda",
-    "cpu",
-    "node",
-    "node_id",
-    "nodeid",
-    "nnodes",
-    "ntasks",
-    "job",
-    "jobid",
-    "job_id",
-    "task",
-    "taskid",
-    "task_id",
-    "procid",
-    "proc_id",
-    "stepid",
-    "step_id",
-    "seqnum",
-    "seq_num",
-    "seqid",
-    "seq_id",
-    "queue",
-    "queue_len",
-    "queue_size",
-    "qsize",
-    "device",
-    "device_id",
-    "worker",
-    "worker_id",
-    "num_workers",
-    "thread",
-    "thread_id",
-    "seed",
-    "port",
-    "master_port",
-    "master_addr",
-    "rdzv_id",
-    "host",
     "addr",
-    "ip",
-    "sock",
-    "socket",
-    "http",
-    "https",
-    "file",
-    "line",
-    "col",
-    "column",
-    "exit_code",
-    "exitcode",
-    "returncode",
-    "return_code",
-    "code",
-    "errno",
-    "signal",
-    "status",
-    "schema_version",
-    "config_version",
-    "envelope_version",
-    "timestamp",
-    "ts",
-    "time",
-    "time_ms",
-    "created_at",
-    "updated_at",
-    "total_steps",
-    "max_steps",
-    "total_epochs",
-    "num_epochs",
     "batch",
     "batch_idx",
     "batch_size",
-    "micro_batch_size",
-    "seq",
     "chunk_id",
-    "exp_id",
-    "workspace_id",
-    "request_id",
-    "id",
+    "code",
+    "col",
+    "column",
     "comm_id",
     "commid",
-    "optype",
-    "op_type",
-    "split",
-    "stage",
-    "phase",
-    "level",
-    "msg",
-    "message",
+    "config_version",
+    "cpu",
+    "created_at",
+    "critical",
+    "cuda",
+    "debug",
+    "device",
+    "device_id",
+    "envelope_version",
+    "errno",
+    "error",
     "event",
     "event_type",
+    "exit_code",
+    "exitcode",
+    "exp_id",
+    "fatal",
+    "fd",
+    "file",
+    "gid",
+    "global_rank",
+    "gpu",
+    "gpu_id",
+    "gpuid",
+    "group_rank",
+    "host",
+    "http",
+    "https",
+    "id",
     "info",
-    "debug",
+    "ip",
+    "job",
+    "job_id",
+    "jobid",
+    "level",
+    "line",
+    "local_rank",
+    "local_world_size",
+    "master_addr",
+    "master_port",
+    "max_steps",
+    "message",
+    "micro_batch_size",
+    "msg",
+    "ngpus",
+    "nnodes",
+    "node",
+    "node_id",
+    "node_rank",
+    "nodeid",
+    "note",
+    "notice",
+    "ntasks",
+    "num_epochs",
+    "num_gpus",
+    "num_workers",
+    "op_type",
+    "optype",
+    "pgid",
+    "phase",
+    "pid",
+    "port",
+    "ppid",
+    "proc_id",
+    "procid",
+    "qsize",
+    "queue",
+    "queue_len",
+    "queue_size",
+    "rank",
+    "rdzv_id",
+    "request_id",
+    "return_code",
+    "returncode",
+    "schema_version",
+    "seed",
+    "seq",
+    "seq_id",
+    "seq_num",
+    "seqid",
+    "seqnum",
+    "sid",
+    "signal",
+    "sock",
+    "socket",
+    "split",
+    "stage",
+    "status",
+    "stderr",
+    "stdout",
+    "step_id",
+    "stepid",
+    "task",
+    "task_id",
+    "taskid",
+    "thread",
+    "thread_id",
+    "tick",
+    "tid",
+    "time",
+    "time_ms",
+    "timestamp",
+    "total_epochs",
+    "total_steps",
+    "trace",
+    "ts",
+    "uid",
+    "updated_at",
     "warn",
     "warning",
-    "error",
-    "fatal",
-    "critical",
-    "trace",
-    "notice",
-    "note",
-    "stdout",
-    "stderr",
+    "worker",
+    "worker_id",
+    "workspace_id",
+    "world_size",
 ];
 
 fn is_truncated_ignored_key_suffix(key: &str) -> bool {
@@ -1316,5 +1462,22 @@ fn is_ignored_key(key: &str) -> bool {
     {
         return true;
     }
-    IGNORED_KEYS.contains(&key)
+    IGNORED_KEYS.binary_search(&key).is_ok()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::IGNORED_KEYS;
+
+    #[test]
+    fn ignored_keys_table_is_strictly_sorted() {
+        for pair in IGNORED_KEYS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "IGNORED_KEYS out of order: {} >= {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 }

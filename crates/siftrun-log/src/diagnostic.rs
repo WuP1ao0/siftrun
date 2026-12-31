@@ -3,8 +3,15 @@ pub(crate) struct DiagnosticAnalysis {
     pub(crate) protected_lines: Vec<bool>,
 }
 
-pub(crate) fn analyze_diagnostics(
-    lines: &[String],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineDiagnosticKind {
+    Normal,
+    Preserve,
+    Fatal,
+}
+
+pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
+    lines: &[S],
     context_before: usize,
     context_after: usize,
 ) -> DiagnosticAnalysis {
@@ -14,11 +21,9 @@ pub(crate) fn analyze_diagnostics(
     let mut has_fatal_trace = false;
     let mut in_traceback = false;
 
-    for (idx, line) in lines.iter().enumerate() {
-        let starts_tb = is_traceback_header(line);
-        let fatal = is_fatal_line(line);
-
-        if starts_tb {
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.as_ref();
+        if is_traceback_header(line) {
             in_traceback = true;
             has_fatal_trace = true;
             fatal_lines[idx] = true;
@@ -32,7 +37,8 @@ pub(crate) fn analyze_diagnostics(
                 protected_lines[idx] = true;
                 continue;
             }
-            if fatal {
+            let kind = classify_non_traceback_line(line);
+            if kind == LineDiagnosticKind::Fatal {
                 has_fatal_trace = true;
                 fatal_lines[idx] = true;
                 protected_lines[idx] = true;
@@ -40,14 +46,22 @@ pub(crate) fn analyze_diagnostics(
                 continue;
             }
             in_traceback = false;
+            if kind == LineDiagnosticKind::Preserve {
+                protected_lines[idx] = true;
+            }
+            continue;
         }
 
-        if fatal {
-            has_fatal_trace = true;
-            fatal_lines[idx] = true;
-            protected_lines[idx] = true;
-        } else if is_diagnostic_preserve_line(line) {
-            protected_lines[idx] = true;
+        match classify_non_traceback_line(line) {
+            LineDiagnosticKind::Fatal => {
+                has_fatal_trace = true;
+                fatal_lines[idx] = true;
+                protected_lines[idx] = true;
+            }
+            LineDiagnosticKind::Preserve => {
+                protected_lines[idx] = true;
+            }
+            LineDiagnosticKind::Normal => {}
         }
     }
 
@@ -62,18 +76,18 @@ pub(crate) fn analyze_diagnostics(
     }
 
     for idx in 1..n {
-        if protected_lines[idx] && looks_like_pipe_row(&lines[idx]) {
+        if protected_lines[idx] && looks_like_pipe_row(lines[idx].as_ref()) {
             let mut back = idx;
             while back > 0 {
                 let prev = back - 1;
-                if looks_like_table_separator(&lines[prev]) {
+                if looks_like_table_separator(lines[prev].as_ref()) {
                     protected_lines[prev] = true;
-                    if prev > 0 && looks_like_pipe_row(&lines[prev - 1]) {
+                    if prev > 0 && looks_like_pipe_row(lines[prev - 1].as_ref()) {
                         protected_lines[prev - 1] = true;
                     }
                     break;
                 }
-                if !looks_like_pipe_row(&lines[prev]) {
+                if !looks_like_pipe_row(lines[prev].as_ref()) {
                     break;
                 }
                 back = prev;
@@ -89,11 +103,19 @@ pub(crate) fn analyze_diagnostics(
 
 pub(crate) fn is_traceback_header(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with("Traceback (most recent call last):")
-        || trimmed.starts_with("Traceback (")
-        || trimmed.starts_with("stack backtrace:")
-        || trimmed.starts_with("During handling of the above exception")
-        || trimmed.starts_with("The above exception was the direct cause")
+    let first = match trimmed.as_bytes().first() {
+        Some(&b) => b,
+        None => return false,
+    };
+    match first {
+        b'T' => {
+            trimmed.starts_with("Traceback (")
+                || trimmed.starts_with("The above exception was the direct cause")
+        }
+        b's' => trimmed.starts_with("stack backtrace:"),
+        b'D' => trimmed.starts_with("During handling of the above exception"),
+        _ => false,
+    }
 }
 
 pub(crate) fn is_stack_frame_or_continuation(line: &str) -> bool {
@@ -112,7 +134,7 @@ pub(crate) fn is_stack_frame_or_continuation(line: &str) -> bool {
     if (line.starts_with("    ") || line.starts_with('\t')) && !trimmed.is_empty() {
         return true;
     }
-    if trimmed.chars().all(|c| c == '~' || c == '^' || c == ' ') {
+    if trimmed.bytes().all(|b| matches!(b, b'~' | b'^' | b' ')) {
         return true;
     }
     let bytes = trimmed.as_bytes();
@@ -123,144 +145,349 @@ pub(crate) fn is_stack_frame_or_continuation(line: &str) -> bool {
     digits > 0 && digits < bytes.len() && bytes[digits] == b':'
 }
 
-pub(crate) fn is_fatal_line(line: &str) -> bool {
+fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
+    let bytes = trimmed.as_bytes();
+    let n = bytes.len();
+    if n < 3 {
+        return LineDiagnosticKind::Normal;
     }
-    if is_traceback_header(trimmed) {
+
+    let mut preserve = false;
+    let mut i = 0;
+    let limit = n - 1;
+
+    while i < limit {
+        let b0 = bytes[i];
+        if b0 < b'A' {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i..];
+        let b1 = bytes[i + 1];
+
+        if b0 == b'[' {
+            let b1_lo = b1 | 0x20;
+            if (b1_lo == b'f' && starts_with_ascii_ci(rest, b"[fatal]"))
+                || (b1_lo == b'c' && starts_with_ascii_ci(rest, b"[critical]"))
+                || (b1_lo == b'p' && starts_with_ascii_ci(rest, b"[panic]"))
+                || (b1_lo == b'e'
+                    && starts_with_ascii_ci(rest, b"[error]")
+                    && (i == 0 || (bytes[i - 1] == b' ' && i + 7 < n && bytes[i + 7] == b' ')))
+            {
+                return LineDiagnosticKind::Fatal;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b0 == b'E' {
+            if b1 == b'r' && matches_error_class_at(bytes, i, b"Error") {
+                return LineDiagnosticKind::Fatal;
+            }
+            if b1 == b'x' && matches_error_class_at(bytes, i, b"Exception") {
+                return LineDiagnosticKind::Fatal;
+            }
+        }
+
+        match (b0 | 0x20, b1 | 0x20) {
+            (b'b', b'u') => {
+                if starts_with_ascii_ci(rest, b"bus error") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'c', b'u') => {
+                if starts_with_ascii_ci(rest, b"cuda out of memory")
+                    || starts_with_ascii_ci(rest, b"cuda error:")
+                    || starts_with_ascii_ci(rest, b"cublas_status_")
+                    || starts_with_ascii_ci(rest, b"cudnn_status_")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'c', b'o') => {
+                if starts_with_ascii_ci(rest, b"collective operation timeout")
+                    || starts_with_ascii_ci(rest, b"core dumped")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'c', b'a') => {
+                if starts_with_ascii_ci(rest, b"cancelled at")
+                    || starts_with_ascii_ci(rest, b"caused by:")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'c', b'h') => {
+                if starts_with_ascii_ci(rest, b"childfailederror") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'c', b'r') => {
+                if starts_with_ascii_ci(rest, b"critical:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'd', b'u') => {
+                if starts_with_ascii_ci(rest, b"due to time limit") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'd', b'i') => {
+                if !preserve
+                    && (starts_with_ascii_ci(rest, b"diverged")
+                        || starts_with_ascii_ci(rest, b"divergence detected"))
+                {
+                    preserve = true;
+                }
+            }
+            (b'e', b'x') => {
+                if starts_with_ascii_ci(rest, b"exceeded job memory limit")
+                    || starts_with_ascii_ci(rest, b"exceeded step memory limit")
+                    || starts_with_ascii_ci(rest, b"exited with signal")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+                if !preserve && starts_with_ascii_ci(rest, b"exploding gradient") {
+                    preserve = true;
+                }
+            }
+            (b'e', b'r') => {
+                if starts_with_ascii_ci(rest, b"error:")
+                    && (i == 0 || (bytes[i - 1] == b' ' && i + 6 < n && bytes[i + 6] == b' '))
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'f', b'a') => {
+                if starts_with_ascii_ci(rest, b"fatal error")
+                    || starts_with_ascii_ci(rest, b"fatal:")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'g', b'r') => {
+                if !preserve && starts_with_ascii_ci(rest, b"gradient overflow") {
+                    preserve = true;
+                }
+            }
+            (b'i', b'n') => {
+                if !preserve
+                    && (starts_with_ascii_ci(rest, b"inf detected")
+                        || matches_standalone_word_at(bytes, i, b"inf")
+                        || matches_standalone_word_at(bytes, i, b"infinity"))
+                {
+                    preserve = true;
+                }
+            }
+            (b'k', b'i') => {
+                if starts_with_ascii_ci(rest, b"killed")
+                    && (starts_with_ascii_ci(rest, b"killed by signal")
+                        || starts_with_ascii_ci(rest, b"killed process")
+                        || matches_shell_killed_at(bytes, i))
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'l', b'o') => {
+                if !preserve
+                    && (starts_with_ascii_ci(rest, b"loss is nan")
+                        || starts_with_ascii_ci(rest, b"loss is inf"))
+                {
+                    preserve = true;
+                }
+            }
+            (b'n', b'c') => {
+                if starts_with_ascii_ci(rest, b"nccl ")
+                    && matches_nccl_fatal_after_prefix(&rest[5..])
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'n', b'a') => {
+                if !preserve
+                    && (starts_with_ascii_ci(rest, b"nan detected")
+                        || matches_standalone_word_at(bytes, i, b"nan"))
+                {
+                    preserve = true;
+                }
+            }
+            (b'o', b'u') => {
+                if starts_with_ascii_ci(rest, b"outofmemoryerror")
+                    || starts_with_ascii_ci(rest, b"out of memory")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'o', b'o') => {
+                if starts_with_ascii_ci(rest, b"oom_kill")
+                    || starts_with_ascii_ci(rest, b"oom killed")
+                    || starts_with_ascii_ci(rest, b"oom-kill")
+                    || starts_with_ascii_ci(rest, b"oom killer")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'p', b'r') => {
+                if starts_with_ascii_ci(rest, b"processgroupnccl") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'p', b'a') => {
+                if starts_with_ascii_ci(rest, b"panicked at")
+                    || starts_with_ascii_ci(rest, b"panic:")
+                    || matches_standalone_word_at(bytes, i, b"panic")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b's', b'l') => {
+                if starts_with_ascii_ci(rest, b"slurmstepd") && has_slurmstepd_indicator(bytes) {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b's', b'r') => {
+                if starts_with_ascii_ci(rest, b"srun: error") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b's', b'e') => {
+                if starts_with_ascii_ci(rest, b"segmentation fault") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b's', b'i') => {
+                if starts_with_ascii_ci(rest, b"sigsegv")
+                    || starts_with_ascii_ci(rest, b"sigabrt")
+                    || starts_with_ascii_ci(rest, b"sigkill")
+                    || starts_with_ascii_ci(rest, b"sigbus")
+                    || matches_fatal_signal_number_at(bytes, i)
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b's', b't') => {
+                if starts_with_ascii_ci(rest, b"stack overflow") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b't', b'e') => {
+                if starts_with_ascii_ci(rest, b"terminated with signal") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b't', b'o') => {
+                if starts_with_ascii_ci(rest, b"torch.distributed.elastic")
+                    && (starts_with_ascii_ci(
+                        rest,
+                        b"torch.distributed.elastic.multiprocessing.errors",
+                    ) || has_torch_elastic_indicator(bytes))
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'u', b'n') => {
+                if starts_with_ascii_ci(rest, b"uncaught exception")
+                    || starts_with_ascii_ci(rest, b"unhandled exception")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'w', b'a') if starts_with_ascii_ci(rest, b"watchdog caught") => {
+                return LineDiagnosticKind::Fatal;
+            }
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    if preserve {
+        LineDiagnosticKind::Preserve
+    } else {
+        LineDiagnosticKind::Normal
+    }
+}
+
+fn matches_nccl_fatal_after_prefix(after_space: &[u8]) -> bool {
+    starts_with_ascii_ci(after_space, b"error")
+        || starts_with_ascii_ci(after_space, b"communicator")
+        || starts_with_ascii_ci(after_space, b"unhandled")
+        || starts_with_ascii_ci(after_space, b"internal error")
+        || starts_with_ascii_ci(after_space, b"system error")
+        || starts_with_ascii_ci(after_space, b"remote error")
+        || starts_with_ascii_ci(after_space, b"invalid usage")
+        || starts_with_ascii_ci(after_space, b"timeout")
+        || starts_with_ascii_ci(after_space, b"watchdog")
+        || starts_with_ascii_ci(after_space, b"aborted")
+        || starts_with_ascii_ci(after_space, b"failure")
+}
+
+fn has_slurmstepd_indicator(bytes: &[u8]) -> bool {
+    let indicators: [&[u8]; 10] = [
+        b"error",
+        b"killed",
+        b"oom",
+        b"cancel",
+        b"limit",
+        b"signal",
+        b"exceeded",
+        b"fail",
+        b"abort",
+        b"terminat",
+    ];
+    indicators
+        .iter()
+        .any(|needle| contains_ascii_ci(bytes, needle))
+}
+
+fn has_torch_elastic_indicator(bytes: &[u8]) -> bool {
+    let indicators: [&[u8]; 10] = [
+        b"error",
+        b"failed",
+        b"failure",
+        b"exitcode",
+        b"killed",
+        b"signal",
+        b"abort",
+        b"timeout",
+        b"terminat",
+        b"exception",
+    ];
+    indicators
+        .iter()
+        .any(|needle| contains_ascii_ci(bytes, needle))
+}
+
+fn matches_shell_killed_at(bytes: &[u8], idx: usize) -> bool {
+    let n = bytes.len();
+    let after_idx = idx + 6;
+    if idx == 0 && (after_idx == n || matches!(bytes[after_idx], b' ' | b'\t')) {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let fatal_substrings = [
-        "cuda out of memory",
-        "outofmemoryerror",
-        "out of memory",
-        "oom_kill",
-        "oom killed",
-        "oom-kill",
-        "oom-killer",
-        "oom killer",
-        "cuda error:",
-        "cublas_status_",
-        "cudnn_status_",
-        "nccl error",
-        "nccl communicator",
-        "nccl unhandled",
-        "nccl internal error",
-        "nccl system error",
-        "nccl remote error",
-        "nccl invalid usage",
-        "nccl timeout",
-        "nccl watchdog",
-        "nccl aborted",
-        "nccl failure",
-        "processgroupnccl",
-        "watchdog caught",
-        "collective operation timeout",
-        "slurmstepd: error",
-        "srun: error",
-        "due to time limit",
-        "cancelled at",
-        "exceeded job memory limit",
-        "exceeded step memory limit",
-        "killed by signal",
-        "killed process",
-        "terminated with signal",
-        "exited with signal",
-        "childfailederror",
-        "torch.distributed.elastic.multiprocessing.errors",
-        "panicked at",
-        "segmentation fault",
-        "bus error",
-        "core dumped",
-        "sigsegv",
-        "sigabrt",
-        "sigkill",
-        "sigbus",
-        "stack overflow",
-        "fatal error",
-        "fatal:",
-        "[fatal]",
-        "critical:",
-        "[critical]",
-        "panic:",
-        "[panic]",
-        "uncaught exception",
-        "unhandled exception",
-        "caused by:",
-    ];
-    for needle in fatal_substrings {
-        if lower.contains(needle) {
-            return true;
-        }
-    }
-    if has_standalone_word(&lower, "panic")
-        || is_slurmstepd_fatal(&lower)
-        || is_torch_elastic_fatal(&lower)
-        || has_shell_killed_message(&lower)
-        || has_fatal_signal_number(&lower)
+    if after_idx == n && idx >= 2 && bytes[idx - 1] == b' ' && matches!(bytes[idx - 2], b':' | b')')
     {
         return true;
     }
-    if has_error_or_exception_class(trimmed) {
-        return true;
-    }
-    has_log_level_error_prefix(&lower)
-}
-
-fn is_slurmstepd_fatal(lower: &str) -> bool {
-    if !lower.contains("slurmstepd") {
-        return false;
-    }
-    let indicators = [
-        "error", "killed", "oom", "cancel", "limit", "signal", "exceeded", "fail", "abort",
-        "terminat",
-    ];
-    indicators.iter().any(|needle| lower.contains(needle))
-}
-
-fn is_torch_elastic_fatal(lower: &str) -> bool {
-    if !lower.contains("torch.distributed.elastic") {
-        return false;
-    }
-    let indicators = [
-        "error",
-        "failed",
-        "failure",
-        "exitcode",
-        "killed",
-        "signal",
-        "abort",
-        "timeout",
-        "terminat",
-        "exception",
-    ];
-    indicators.iter().any(|needle| lower.contains(needle))
-}
-
-fn has_shell_killed_message(lower: &str) -> bool {
-    if lower == "killed" || lower.starts_with("killed ") || lower.starts_with("killed\t") {
-        return true;
-    }
-    if lower.ends_with(": killed") || lower.ends_with(") killed") {
-        return true;
-    }
-    if let Some(pos) = lower.find(" killed") {
-        let after_idx = pos + " killed".len();
-        let after_ok = after_idx == lower.len()
+    if idx > 0 && bytes[idx - 1] == b' ' {
+        let after_ok = after_idx == n
             || matches!(
-                lower.as_bytes()[after_idx],
+                bytes[after_idx],
                 b' ' | b'\t' | b'.' | b',' | b':' | b';' | b'(' | b')'
             );
         if after_ok {
-            let prefix = lower[..pos].trim_end();
-            if prefix.ends_with(|c: char| c.is_ascii_digit())
-                && (prefix.contains("line ")
-                    || prefix.contains("bash:")
-                    || prefix.contains("sh:")
-                    || prefix.contains("pid")
-                    || prefix.contains("task"))
+            let mut prefix_end = idx - 1;
+            while prefix_end > 0 && bytes[prefix_end - 1].is_ascii_whitespace() {
+                prefix_end -= 1;
+            }
+            let prefix = &bytes[..prefix_end];
+            if prefix.last().is_some_and(u8::is_ascii_digit)
+                && (contains_ascii_ci(prefix, b"line ")
+                    || contains_ascii_ci(prefix, b"bash:")
+                    || contains_ascii_ci(prefix, b"sh:")
+                    || contains_ascii_ci(prefix, b"pid")
+                    || contains_ascii_ci(prefix, b"task"))
             {
                 return true;
             }
@@ -269,116 +496,134 @@ fn has_shell_killed_message(lower: &str) -> bool {
     false
 }
 
-fn has_fatal_signal_number(lower: &str) -> bool {
-    for sig in ["signal 6", "signal 7", "signal 9", "signal 11"] {
-        if let Some(pos) = lower.find(sig) {
-            let left_ok = pos == 0 || !is_word_byte(lower.as_bytes()[pos - 1]);
-            let right_idx = pos + sig.len();
-            let right_ok = right_idx == lower.len() || !is_word_byte(lower.as_bytes()[right_idx]);
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn is_diagnostic_preserve_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
+fn matches_fatal_signal_number_at(bytes: &[u8], idx: usize) -> bool {
+    if !starts_with_ascii_ci(&bytes[idx..], b"signal ") {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let diagnostic_substrings = [
-        "nan detected",
-        "inf detected",
-        "loss is nan",
-        "loss is inf",
-        "gradient overflow",
-        "exploding gradient",
-        "diverged",
-        "divergence detected",
-        "out of memory",
-    ];
-    for needle in diagnostic_substrings {
-        if lower.contains(needle) {
-            return true;
+    if idx > 0 && is_word_byte(bytes[idx - 1]) {
+        return false;
+    }
+    let after_prefix = idx + 7;
+    if after_prefix >= bytes.len() {
+        return false;
+    }
+    let sig_len = match bytes[after_prefix] {
+        b'6' | b'7' | b'9' => 1,
+        b'1' if after_prefix + 1 < bytes.len() && bytes[after_prefix + 1] == b'1' => 2,
+        _ => return false,
+    };
+    let right_idx = after_prefix + sig_len;
+    right_idx == bytes.len() || !is_word_byte(bytes[right_idx])
+}
+
+fn matches_error_class_at(bytes: &[u8], idx: usize, suffix: &[u8]) -> bool {
+    let end = idx + suffix.len();
+    if end > bytes.len() || &bytes[idx..end] != suffix {
+        return false;
+    }
+    if end < bytes.len() && !matches!(bytes[end], b':' | b'(') {
+        return false;
+    }
+    let mut token_start = idx;
+    let mut last_dot: Option<usize> = None;
+    while token_start > 0 {
+        let prev = bytes[token_start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            token_start -= 1;
+        } else if prev == b'.' {
+            if last_dot.is_none() {
+                last_dot = Some(token_start - 1);
+            }
+            token_start -= 1;
+        } else {
+            break;
         }
     }
-    has_standalone_special_float_token(&lower)
+    if !bytes[token_start].is_ascii_alphabetic() && bytes[token_start] != b'_' {
+        return false;
+    }
+    let seg_start = match last_dot {
+        Some(dot_idx) => dot_idx + 1,
+        None => token_start,
+    };
+    end - seg_start > 5
 }
 
-fn has_log_level_error_prefix(lower: &str) -> bool {
-    lower.starts_with("error:")
-        || lower.starts_with("[error]")
-        || lower.contains(" [error] ")
-        || lower.contains(" error: ")
+fn matches_standalone_word_at(bytes: &[u8], idx: usize, word_lower: &[u8]) -> bool {
+    let end = idx + word_lower.len();
+    if end > bytes.len() {
+        return false;
+    }
+    if idx > 0 && is_word_byte(bytes[idx - 1]) {
+        return false;
+    }
+    if end < bytes.len() && is_word_byte(bytes[end]) {
+        return false;
+    }
+    bytes[idx..end].eq_ignore_ascii_case(word_lower)
 }
 
-fn has_error_or_exception_class(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let n = bytes.len();
+#[inline]
+pub(crate) fn starts_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.len() >= needle_lower.len()
+        && haystack[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+}
+
+pub(crate) fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &needle_lower[1..];
+    let last_start = haystack.len() - nlen;
     let mut i = 0;
-    while i < n {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < n
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+
+    if first_is_alpha {
+        while i <= last_start {
+            if (haystack[i] | 0x20) == first && haystack[i + 1..i + nlen].eq_ignore_ascii_case(tail)
             {
-                i += 1;
+                return Some(i);
             }
-            let token = &line[start..i];
-            let last_seg = token.rsplit('.').next().unwrap_or(token);
-            let is_err_type = (last_seg.ends_with("Error") || last_seg.ends_with("Exception"))
-                && last_seg.len() > 5;
-            if is_err_type {
-                let rest = &line[i..];
-                if rest.is_empty() || rest.starts_with(':') || rest.starts_with('(') {
-                    return true;
-                }
+            i += 1;
+        }
+    } else {
+        while i <= last_start {
+            if haystack[i] == first && haystack[i + 1..i + nlen].eq_ignore_ascii_case(tail) {
+                return Some(i);
             }
-        } else {
             i += 1;
         }
     }
-    false
+
+    None
 }
 
-fn has_standalone_word(lower: &str, word: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let wlen = word.len();
-    if bytes.len() < wlen {
-        return false;
-    }
-    let mut pos = 0;
-    while let Some(rel) = lower[pos..].find(word) {
-        let idx = pos + rel;
-        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
-        let right_idx = idx + wlen;
-        let right_ok = right_idx == bytes.len() || !is_word_byte(bytes[right_idx]);
-        if left_ok && right_ok {
-            return true;
-        }
-        pos = idx + 1;
-    }
-    false
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    find_ascii_ci(haystack, needle_lower).is_some()
 }
 
-fn has_standalone_special_float_token(lower: &str) -> bool {
-    for token in ["nan", "inf", "infinity"] {
-        if has_standalone_word(lower, token) {
-            return true;
-        }
-    }
-    false
-}
-
+#[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn looks_like_pipe_row(line: &str) -> bool {
-    line.as_bytes().iter().filter(|&&b| b == b'|').count() >= 2
+    let mut count = 0u8;
+    for &b in line.as_bytes() {
+        if b == b'|' {
+            count += 1;
+            if count >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn looks_like_table_separator(line: &str) -> bool {
@@ -387,10 +632,10 @@ fn looks_like_table_separator(line: &str) -> bool {
     }
     let trimmed = line.trim();
     let mut has_dash = false;
-    for ch in trimmed.chars() {
-        match ch {
-            '-' | '=' => has_dash = true,
-            '|' | ':' | '+' | ' ' | '\t' => {}
+    for &b in trimmed.as_bytes() {
+        match b {
+            b'-' | b'=' => has_dash = true,
+            b'|' | b':' | b'+' | b' ' | b'\t' => {}
             _ => return false,
         }
     }
