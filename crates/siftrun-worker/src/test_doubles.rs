@@ -218,6 +218,87 @@ impl PaperAuditor for SlowTimeoutAuditorStub {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum SwitchableAuditMode {
+    Pass,
+    Fail(String),
+    Unavailable(String),
+}
+
+pub(crate) struct SwitchableAuditorStub {
+    mode: Mutex<SwitchableAuditMode>,
+    calls: AtomicU64,
+}
+
+impl SwitchableAuditorStub {
+    pub(crate) fn new(initial: SwitchableAuditMode) -> Self {
+        Self {
+            mode: Mutex::new(initial),
+            calls: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn set_mode(&self, next: SwitchableAuditMode) {
+        let mut guard = lock_guard(&self.mode);
+        *guard = next;
+    }
+
+    pub(crate) fn call_count(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl PaperAuditor for SwitchableAuditorStub {
+    fn auditor_id(&self) -> &'static str {
+        "switchable_stub"
+    }
+
+    fn is_available(&self) -> bool {
+        !matches!(*lock_guard(&self.mode), SwitchableAuditMode::Unavailable(_))
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _request: &'a AuditRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<AuditSummary, CoreError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let current = lock_guard(&self.mode).clone();
+        Box::pin(async move {
+            let summary = match current {
+                SwitchableAuditMode::Pass => AuditSummary {
+                    schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+                    auditor_id: "switchable_stub".to_owned(),
+                    auditor_version: Some("1.0.0".to_owned()),
+                    verdict: AuditVerdict::Pass,
+                    findings_total: 0,
+                    findings: Vec::new(),
+                    degraded_reason: None,
+                    duration_ms: 3,
+                },
+                SwitchableAuditMode::Fail(summary_text) => AuditSummary {
+                    schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+                    auditor_id: "switchable_stub".to_owned(),
+                    auditor_version: Some("1.0.0".to_owned()),
+                    verdict: AuditVerdict::Fail,
+                    findings_total: 1,
+                    findings: vec![AuditFinding {
+                        rule_id: "CRIT_001".to_owned(),
+                        severity: AuditSeverity::Critical,
+                        location: Some("train.py:1".to_owned()),
+                        summary: summary_text,
+                    }],
+                    degraded_reason: None,
+                    duration_ms: 5,
+                },
+                SwitchableAuditMode::Unavailable(reason) => {
+                    AuditSummary::unavailable("switchable_stub", reason, 2)
+                }
+            };
+            Ok(summary)
+        })
+    }
+}
+
 #[derive(Default)]
 struct StoreState {
     workspaces: HashMap<WorkspaceId, WorkspaceRecord>,
@@ -753,6 +834,13 @@ pub(crate) enum FakeExecBehavior {
         post_cancel_chunks: Vec<(LogStream, Vec<u8>)>,
         os_pid: u32,
     },
+    EmitThenWaitForRelease {
+        chunks: Vec<(LogStream, Vec<u8>)>,
+        emitted: Arc<Notify>,
+        release: Arc<Notify>,
+        exit_code: Option<i32>,
+        os_pid: u32,
+    },
     RoutedByEnv {
         env_key: String,
         routes: HashMap<String, FakeRouteOutcome>,
@@ -823,6 +911,26 @@ impl FakeExecutor {
                 burst_chunks,
                 burst_sent,
                 post_cancel_chunks,
+                os_pid,
+            },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn emit_then_wait_for_release(
+        chunks: Vec<(LogStream, Vec<u8>)>,
+        emitted: Arc<Notify>,
+        release: Arc<Notify>,
+        exit_code: Option<i32>,
+        os_pid: u32,
+    ) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::EmitThenWaitForRelease {
+                chunks,
+                emitted,
+                release,
+                exit_code,
                 os_pid,
             },
             invocations: AtomicU64::new(0),
@@ -944,6 +1052,26 @@ impl CommandExecutor for FakeExecutor {
                         os_pid: Some(os_pid),
                         termination: ExecTermination::Cancelled,
                         duration_ms: 25,
+                    })
+                }
+                FakeExecBehavior::EmitThenWaitForRelease {
+                    chunks,
+                    emitted,
+                    release,
+                    exit_code,
+                    os_pid,
+                } => {
+                    sink.on_pid(os_pid);
+                    for (stream, bytes) in chunks {
+                        sink.on_chunk(stream, &bytes);
+                    }
+                    emitted.notify_waiters();
+                    release.notified().await;
+                    Ok(ExecOutcome {
+                        exit_code,
+                        os_pid: Some(os_pid),
+                        termination: ExecTermination::Completed,
+                        duration_ms: 50,
                     })
                 }
                 FakeExecBehavior::RoutedByEnv { env_key, routes } => {

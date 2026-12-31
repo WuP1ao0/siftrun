@@ -77,6 +77,36 @@ impl StreamCoalescer {
         frames
     }
 
+    pub(crate) fn flush_if_due(&mut self, now_ms: i64) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let since = self.pending_since_ms.unwrap_or(now_ms);
+        if now_ms < since {
+            self.pending_since_ms = Some(now_ms);
+            return None;
+        }
+        let elapsed_ms = u64::try_from(now_ms.saturating_sub(since)).unwrap_or(u64::MAX);
+        if elapsed_ms < self.flush_interval_ms {
+            return None;
+        }
+        let split_at = if let Some(nl_idx) = self.pending.iter().rposition(|&b| b == b'\n') {
+            nl_idx + 1
+        } else {
+            utf8_safe_prefix_len(&self.pending)
+        };
+        if split_at == 0 {
+            return None;
+        }
+        let frame: Vec<u8> = self.pending.drain(..split_at).collect();
+        self.pending_since_ms = if self.pending.is_empty() {
+            None
+        } else {
+            Some(now_ms)
+        };
+        Some(frame)
+    }
+
     pub(crate) fn finish(&mut self) -> Option<Vec<u8>> {
         self.pending_since_ms = None;
         if self.pending.is_empty() {

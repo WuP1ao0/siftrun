@@ -11,7 +11,8 @@ use siftrun_core::{
     ExperimentStatus, ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput,
     LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MetricQuery,
     MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope,
-    StatusTransition, WorkspaceConfig, WorkspaceId, WorkspaceStatusData, WorkspaceStatusInput,
+    StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId, WorkspaceStatusData,
+    WorkspaceStatusInput,
 };
 use tokio::sync::Notify;
 
@@ -23,7 +24,8 @@ use crate::runtime::{WorkerRuntime, executors_from_iter};
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
     JsonCompactingLogProcessor, ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub,
-    UnavailableAuditorStub, UncoordMetricLogProcessor, WarningAuditorStub,
+    SwitchableAuditMode, SwitchableAuditorStub, UnavailableAuditorStub, UncoordMetricLogProcessor,
+    WarningAuditorStub,
 };
 
 struct TempWorkspace {
@@ -3085,4 +3087,410 @@ fn in_memory_store_query_metrics_returns_latest_limit_in_ascending_order()
     assert_eq!(data.metrics.first().and_then(|m| m.step), Some(481));
     assert_eq!(data.metrics.last().and_then(|m| m.step), Some(500));
     Ok(())
+}
+
+#[test]
+fn stream_coalescer_flush_if_due_handles_deadline_newlines_utf8_and_clock_rollback()
+-> Result<(), Box<dyn Error>> {
+    let mut coalescer = StreamCoalescer::new(65_536, 200);
+    assert!(coalescer.flush_if_due(1_000).is_none());
+
+    assert!(coalescer.push(b"line1\nline2\npartial", 1_000).is_empty());
+    assert!(coalescer.flush_if_due(1_199).is_none());
+
+    let nl_frame = coalescer
+        .flush_if_due(1_200)
+        .ok_or("expected newline-aligned flush at deadline")?;
+    assert_eq!(nl_frame, b"line1\nline2\n");
+
+    assert!(coalescer.flush_if_due(1_350).is_none());
+    let partial_frame = coalescer
+        .flush_if_due(1_400)
+        .ok_or("expected partial tail flush on second deadline")?;
+    assert_eq!(partial_frame, b"partial");
+    assert!(coalescer.flush_if_due(1_800).is_none());
+
+    let mut utf8_split = Vec::from("进度".as_bytes());
+    let full_char = "完".as_bytes();
+    utf8_split.extend_from_slice(&full_char[..2]);
+    assert!(coalescer.push(&utf8_split, 2_000).is_empty());
+    let utf8_prefix = coalescer
+        .flush_if_due(2_250)
+        .ok_or("expected utf8-safe prefix flush")?;
+    assert_eq!(std::str::from_utf8(&utf8_prefix)?, "进度");
+
+    assert!(coalescer.flush_if_due(2_600).is_none());
+    assert!(coalescer.push(&full_char[2..], 2_600).is_empty());
+    let utf8_rest = coalescer
+        .flush_if_due(2_800)
+        .ok_or("expected completed utf8 char flush")?;
+    assert_eq!(std::str::from_utf8(&utf8_rest)?, "完");
+
+    assert!(coalescer.push(b"rollback_line\n", 5_000).is_empty());
+    assert!(coalescer.flush_if_due(4_500).is_none());
+    assert!(coalescer.flush_if_due(4_650).is_none());
+    let after_rollback = coalescer
+        .flush_if_due(4_700)
+        .ok_or("expected flush after clock rollback interval")?;
+    assert_eq!(after_rollback, b"rollback_line\n");
+    assert!(coalescer.finish().is_none());
+    Ok(())
+}
+
+#[test]
+fn live_idle_flush_exposes_running_logs_and_metrics_without_duplicates_on_finish()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("live_idle_flush")?;
+        let store = Arc::new(InMemoryStore::new());
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let live_line = b"Epoch 1 | step=1 loss=2.345 marker=LIVE_STEP_ONE\n".to_vec();
+        let executor = Arc::new(FakeExecutor::emit_then_wait_for_release(
+            vec![(LogStream::Stdout, live_line.clone())],
+            Arc::clone(&emitted),
+            Arc::clone(&release),
+            Some(0),
+            9601,
+        ));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_live_flush_submit")?,
+                sample_submit_input("live_flush_run", None),
+            )
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+
+        tokio::time::timeout(Duration::from_secs(2), emitted.notified()).await?;
+        let running = store
+            .get_experiment(&exp_id)?
+            .ok_or("missing running experiment")?;
+        assert_eq!(running.status, ExperimentStatus::Running);
+
+        let wait_start = std::time::Instant::now();
+        let mut saw_live_log = false;
+        let mut saw_live_metric = false;
+        while wait_start.elapsed() <= Duration::from_millis(350) {
+            let tail_env = runtime.query_log_and_metrics(
+                RequestId::new("req_live_tail")?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Tail,
+                    query: None,
+                    stream: None,
+                    metric_names: None,
+                    cursor: None,
+                    limit: Some(10),
+                },
+            );
+            let metrics_env = runtime.query_log_and_metrics(
+                RequestId::new("req_live_metrics")?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Metrics,
+                    query: None,
+                    stream: None,
+                    metric_names: Some(vec!["loss".to_owned()]),
+                    cursor: None,
+                    limit: Some(10),
+                },
+            );
+            if let Some(tail_data) = tail_env.data
+                && tail_data
+                    .log_lines
+                    .iter()
+                    .any(|line| line.text.contains("LIVE_STEP_ONE"))
+            {
+                saw_live_log = true;
+            }
+            if let Some(metrics_data) = metrics_env.data
+                && metrics_data
+                    .metrics
+                    .iter()
+                    .any(|m| m.name == "loss" && m.step == Some(1) && m.value_f64 == Some(2.345))
+            {
+                saw_live_metric = true;
+            }
+            if saw_live_log && saw_live_metric {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(saw_live_log);
+        assert!(saw_live_metric);
+        let still_running = store
+            .get_experiment(&exp_id)?
+            .ok_or("missing running experiment after live flush")?;
+        assert_eq!(still_running.status, ExperimentStatus::Running);
+
+        let raw_path = temp
+            .path
+            .join(".siftrun/artifacts")
+            .join(format!("{}.raw.log", exp_id.as_str()));
+        assert_eq!(std::fs::read(&raw_path)?, live_line);
+
+        release.notify_one();
+        let finished = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+
+        let final_chunks = store.list_log_chunks(&exp_id, None, None, 20, false)?;
+        assert_eq!(final_chunks.len(), 1);
+        assert_eq!(final_chunks[0].raw_bytes, live_line.len());
+
+        let final_metrics = store.query_metrics(&MetricQuery {
+            exp_id,
+            names: Some(vec!["loss".to_owned()]),
+            limit: 20,
+        })?;
+        assert_eq!(final_metrics.len(), 1);
+        assert_eq!(final_metrics[0].value_f64, Some(2.345));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn retry_enforces_require_audit_gate_across_fail_unavailable_and_pass_transitions()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("retry_require_audit")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"step=1 loss=0.42\n".to_vec())],
+            Some(0),
+            Some(9701),
+        ));
+        let auditor = Arc::new(SwitchableAuditorStub::new(SwitchableAuditMode::Fail(
+            "missing_repro_seed".to_owned(),
+        )));
+        let clock = Arc::new(FakeClock::new(1_700_000_160_000));
+        let config = make_config(temp.path.clone(), true, 1_000)?;
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_ra_submit_1")?,
+                sample_submit_input("gated_run", None),
+            )
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Degraded);
+        let submit_data = submit_env.data.ok_or("missing submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Failed);
+        assert_eq!(
+            submit_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Fail)
+        );
+        assert_eq!(executor.invocation_count(), 0);
+        assert_eq!(auditor.call_count(), 1);
+
+        clock.advance(100);
+        let retry_fail_env = runtime
+            .control_experiment(
+                RequestId::new("req_ra_retry_fail")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(submit_data.exp_id.clone()),
+                    reason: Some("retry_while_still_failing".to_owned()),
+                },
+            )
+            .await;
+        assert_eq!(retry_fail_env.status, EnvelopeStatus::Degraded);
+        let retry_fail_data = retry_fail_env
+            .data
+            .as_ref()
+            .ok_or("missing retry fail data")?;
+        assert_eq!(
+            retry_fail_data.previous_status,
+            Some(ExperimentStatus::Failed)
+        );
+        assert_eq!(
+            retry_fail_data.current_status,
+            Some(ExperimentStatus::Failed)
+        );
+        assert_eq!(
+            retry_fail_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Fail)
+        );
+        let retry_fail_id = retry_fail_data
+            .new_exp_id
+            .clone()
+            .ok_or("missing retry fail new_exp_id")?;
+        assert_ne!(retry_fail_id, submit_data.exp_id);
+        assert_eq!(executor.invocation_count(), 0);
+        assert_eq!(auditor.call_count(), 2);
+        assert!(retry_fail_env.into_bounded_json().len() <= MAX_ENVELOPE_BYTES);
+
+        let stored_retry_fail = store
+            .get_experiment(&retry_fail_id)?
+            .ok_or("missing retry fail stored experiment")?;
+        assert_eq!(stored_retry_fail.status, ExperimentStatus::Failed);
+        assert_eq!(stored_retry_fail.attempt_number, 2);
+        assert_eq!(
+            stored_retry_fail.parent_exp_id,
+            Some(submit_data.exp_id.clone())
+        );
+        let fail_events = store.list_experiment_events(&retry_fail_id)?;
+        assert_eq!(
+            fail_events.last().map(|e| e.reason.as_str()),
+            Some("audit_failed")
+        );
+
+        auditor.set_mode(SwitchableAuditMode::Unavailable(
+            "binary_not_found".to_owned(),
+        ));
+        clock.advance(100);
+        let retry_unavail_env = runtime
+            .control_experiment(
+                RequestId::new("req_ra_retry_unavail")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(retry_fail_id.clone()),
+                    reason: Some("retry_while_unavailable".to_owned()),
+                },
+            )
+            .await;
+        assert_eq!(retry_unavail_env.status, EnvelopeStatus::Error);
+        assert!(retry_unavail_env.data.is_none());
+        assert_eq!(
+            retry_unavail_env.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::AuditorUnavailable)
+        );
+        assert_eq!(executor.invocation_count(), 0);
+        assert_eq!(auditor.call_count(), 3);
+        assert_eq!(
+            store
+                .list_experiments(&WorkspaceId::new("lab_ws")?, 10)?
+                .len(),
+            2
+        );
+        assert!(retry_unavail_env.into_bounded_json().len() <= MAX_ENVELOPE_BYTES);
+
+        auditor.set_mode(SwitchableAuditMode::Pass);
+        clock.advance(100);
+        let retry_pass_env = runtime
+            .control_experiment(
+                RequestId::new("req_ra_retry_pass")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(retry_fail_id.clone()),
+                    reason: Some("retry_after_fix".to_owned()),
+                },
+            )
+            .await;
+        assert_eq!(retry_pass_env.status, EnvelopeStatus::Ok);
+        let retry_pass_data = retry_pass_env
+            .data
+            .as_ref()
+            .ok_or("missing retry pass data")?;
+        assert_eq!(
+            retry_pass_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        let retry_pass_id = retry_pass_data
+            .new_exp_id
+            .clone()
+            .ok_or("missing retry pass new_exp_id")?;
+        assert!(retry_pass_env.into_bounded_json().len() <= MAX_ENVELOPE_BYTES);
+
+        let finished = runtime.wait_for_experiment(&retry_pass_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+        assert_eq!(finished.attempt_number, 3);
+        assert_eq!(finished.parent_exp_id, Some(retry_fail_id));
+        assert_eq!(executor.invocation_count(), 1);
+        assert_eq!(auditor.call_count(), 4);
+
+        let persisted_audit = store
+            .get_latest_audit(&retry_pass_id)?
+            .ok_or("missing persisted pass audit on retried experiment")?;
+        assert_eq!(persisted_audit.verdict, AuditVerdict::Pass);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn retry_reaudits_prior_failed_audit_even_when_require_audit_is_false() -> Result<(), Box<dyn Error>>
+{
+    run_async(async {
+        let temp = TempWorkspace::new("retry_reaudit_optional")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"step=1 loss=0.5\n".to_vec())],
+            Some(1),
+            Some(9702),
+        ));
+        let auditor = Arc::new(SwitchableAuditorStub::new(SwitchableAuditMode::Fail(
+            "non_fatal_when_optional".to_owned(),
+        )));
+        let clock = Arc::new(FakeClock::new(1_700_000_170_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_opt_submit")?,
+                sample_submit_input("opt_run", None),
+            )
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Degraded);
+        let first_id = submit_env.data.ok_or("missing first submit data")?.exp_id;
+        let first_done = runtime.wait_for_experiment(&first_id).await?;
+        assert_eq!(first_done.status, ExperimentStatus::Failed);
+        assert_eq!(auditor.call_count(), 1);
+        assert_eq!(executor.invocation_count(), 1);
+
+        auditor.set_mode(SwitchableAuditMode::Pass);
+        clock.advance(100);
+        let retry_env = runtime
+            .control_experiment(
+                RequestId::new("req_opt_retry")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(first_id),
+                    reason: None,
+                },
+            )
+            .await;
+        assert_eq!(retry_env.status, EnvelopeStatus::Ok);
+        let retry_data = retry_env.data.ok_or("missing retry data")?;
+        assert_eq!(
+            retry_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        let second_id = retry_data.new_exp_id.ok_or("missing second exp id")?;
+        let _ = runtime.wait_for_experiment(&second_id).await?;
+        assert_eq!(auditor.call_count(), 2);
+        assert_eq!(executor.invocation_count(), 2);
+        let persisted = store
+            .get_latest_audit(&second_id)?
+            .ok_or("missing persisted audit on optional retry")?;
+        assert_eq!(persisted.verdict, AuditVerdict::Pass);
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }

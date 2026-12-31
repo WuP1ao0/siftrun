@@ -40,6 +40,8 @@ const CANCEL_WAIT_TIMEOUT_MS: u64 = 1_500;
 const MAX_LINE_VIEW_BYTES: usize = 1_024;
 const MAX_ID_ALLOCATION_ATTEMPTS: u64 = 10_000;
 const RAW_ARTIFACT_BUF_BYTES: usize = 65_536;
+const MIN_FLUSH_TICKER_INTERVAL_MS: u64 = 25;
+const MAX_FLUSH_TICKER_INTERVAL_MS: u64 = 250;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -70,6 +72,51 @@ impl Drop for ActiveTaskCleanup {
         self.finished.store(true, Ordering::Release);
         self.done.notify_waiters();
     }
+}
+
+struct FlushTickerGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl FlushTickerGuard {
+    fn spawn(sink: Arc<StreamingLogSink>, flush_interval_ms: u64) -> Self {
+        let poll_ms = (flush_interval_ms / 4)
+            .clamp(MIN_FLUSH_TICKER_INTERVAL_MS, MAX_FLUSH_TICKER_INTERVAL_MS);
+        let period = Duration::from_millis(poll_ms);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                sink.flush_due();
+            }
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for FlushTickerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct PreExecAuditOutcome {
+    summary: AuditSummary,
+    degraded: bool,
+    blocked_by_audit_fail: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +228,24 @@ impl StreamingLogSink {
         match stream {
             LogStream::Stdout => &self.stdout_coalescer,
             LogStream::Stderr => &self.stderr_coalescer,
+        }
+    }
+
+    fn flush_due(&self) {
+        let now_ms = self.clock.now_epoch_ms();
+        let mut emitted_any = false;
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            let mut guard = lock_unpoisoned(self.coalescer_for(stream));
+            if let Some(frame) = guard.flush_if_due(now_ms) {
+                self.emit_frame(stream, &frame, now_ms);
+                emitted_any = true;
+            }
+        }
+        if emitted_any {
+            let mut raw_guard = lock_unpoisoned(&self.raw_file);
+            if let Some(writer) = raw_guard.as_mut() {
+                let _ = writer.flush();
+            }
         }
     }
 
@@ -448,32 +513,15 @@ impl WorkerRuntime {
         }
 
         let run_audit = input.run_audit.unwrap_or(true);
-        let mut degraded = false;
-        let mut blocked_by_audit_fail = false;
-        let audit_summary = if run_audit {
-            let summary = self.run_pre_submit_audit(&cwd_rel).await;
-            match summary.verdict {
-                AuditVerdict::Unavailable => {
-                    if self.config.workspace.require_audit {
-                        let reason = summary
-                            .degraded_reason
-                            .clone()
-                            .unwrap_or_else(|| "auditor_unavailable".to_owned());
-                        return Err(CoreError::AuditorUnavailable(reason));
-                    }
-                    degraded = true;
-                }
-                AuditVerdict::Fail => {
-                    degraded = true;
-                    if self.config.workspace.require_audit {
-                        blocked_by_audit_fail = true;
-                    }
-                }
-                AuditVerdict::Pass | AuditVerdict::Warn => {}
-            }
-            Some(summary)
+        let (audit_summary, degraded, blocked_by_audit_fail) = if run_audit {
+            let outcome = self.evaluate_pre_exec_audit(&cwd_rel).await?;
+            (
+                Some(outcome.summary),
+                outcome.degraded,
+                outcome.blocked_by_audit_fail,
+            )
         } else {
-            None
+            (None, false, false)
         };
 
         let exp_id = self.allocate_experiment_id()?;
@@ -558,6 +606,39 @@ impl WorkerRuntime {
         ))
     }
 
+    async fn evaluate_pre_exec_audit(
+        &self,
+        cwd_rel: &str,
+    ) -> Result<PreExecAuditOutcome, CoreError> {
+        let summary = self.run_pre_submit_audit(cwd_rel).await;
+        let mut degraded = false;
+        let mut blocked_by_audit_fail = false;
+        match summary.verdict {
+            AuditVerdict::Unavailable => {
+                if self.config.workspace.require_audit {
+                    let reason = summary
+                        .degraded_reason
+                        .clone()
+                        .unwrap_or_else(|| "auditor_unavailable".to_owned());
+                    return Err(CoreError::AuditorUnavailable(reason));
+                }
+                degraded = true;
+            }
+            AuditVerdict::Fail => {
+                degraded = true;
+                if self.config.workspace.require_audit {
+                    blocked_by_audit_fail = true;
+                }
+            }
+            AuditVerdict::Pass | AuditVerdict::Warn => {}
+        }
+        Ok(PreExecAuditOutcome {
+            summary,
+            degraded,
+            blocked_by_audit_fail,
+        })
+    }
+
     async fn run_pre_submit_audit(&self, cwd_rel: &str) -> AuditSummary {
         let target_path = if cwd_rel == "." {
             self.config.workspace_root.clone()
@@ -598,7 +679,13 @@ impl WorkerRuntime {
         input: ExpControlInput,
     ) -> ResponseEnvelope<ExpControlData> {
         match self.control_experiment_inner(input).await {
-            Ok(data) => ResponseEnvelope::ok(TOOL_EXP_CONTROL, request_id, data),
+            Ok((data, degraded)) => {
+                if degraded {
+                    ResponseEnvelope::degraded(TOOL_EXP_CONTROL, request_id, data)
+                } else {
+                    ResponseEnvelope::ok(TOOL_EXP_CONTROL, request_id, data)
+                }
+            }
             Err(err) => ResponseEnvelope::err(TOOL_EXP_CONTROL, request_id, err.to_structured()),
         }
     }
@@ -616,7 +703,7 @@ impl WorkerRuntime {
     async fn control_experiment_inner(
         &self,
         input: ExpControlInput,
-    ) -> Result<ExpControlData, CoreError> {
+    ) -> Result<(ExpControlData, bool), CoreError> {
         let reason = validate_optional_reason(input.reason)?;
         match input.action {
             ControlAction::Status => {
@@ -625,25 +712,29 @@ impl WorkerRuntime {
                     CoreError::NotFound(format!("experiment not found: {exp_id}"))
                 })?;
                 let audit_summary = self.store.get_latest_audit(&exp_id)?;
-                Ok(ExpControlData {
-                    action: ControlAction::Status,
-                    exp_id: Some(record.exp_id),
-                    previous_status: Some(record.status),
-                    current_status: Some(record.status),
-                    new_exp_id: None,
-                    exit_code: record.exit_code,
-                    recovered_exp_ids: Vec::new(),
-                    audit_summary,
-                })
+                Ok((
+                    ExpControlData {
+                        action: ControlAction::Status,
+                        exp_id: Some(record.exp_id),
+                        previous_status: Some(record.status),
+                        current_status: Some(record.status),
+                        new_exp_id: None,
+                        exit_code: record.exit_code,
+                        recovered_exp_ids: Vec::new(),
+                        audit_summary,
+                    },
+                    false,
+                ))
             }
             ControlAction::Cancel => {
                 let exp_id = require_exp_id(input.exp_id, "cancel")?;
                 let cancel_reason = reason.unwrap_or_else(|| "cancelled_by_user".to_owned());
-                self.cancel_experiment_inner(exp_id, cancel_reason).await
+                let data = self.cancel_experiment_inner(exp_id, cancel_reason).await?;
+                Ok((data, false))
             }
             ControlAction::Retry => {
                 let exp_id = require_exp_id(input.exp_id, "retry")?;
-                self.retry_experiment_inner(exp_id)
+                self.retry_experiment_inner(exp_id).await
             }
             ControlAction::RecoverOrphans => {
                 let recover_reason =
@@ -675,16 +766,19 @@ impl WorkerRuntime {
                     ),
                     _ => (None, None),
                 };
-                Ok(ExpControlData {
-                    action: ControlAction::RecoverOrphans,
-                    exp_id: input.exp_id,
-                    previous_status,
-                    current_status,
-                    new_exp_id: None,
-                    exit_code: None,
-                    recovered_exp_ids: recovered,
-                    audit_summary: None,
-                })
+                Ok((
+                    ExpControlData {
+                        action: ControlAction::RecoverOrphans,
+                        exp_id: input.exp_id,
+                        previous_status,
+                        current_status,
+                        new_exp_id: None,
+                        exit_code: None,
+                        recovered_exp_ids: recovered,
+                        audit_summary: None,
+                    },
+                    false,
+                ))
             }
         }
     }
@@ -759,7 +853,10 @@ impl WorkerRuntime {
         })
     }
 
-    fn retry_experiment_inner(&self, exp_id: ExperimentId) -> Result<ExpControlData, CoreError> {
+    async fn retry_experiment_inner(
+        &self,
+        exp_id: ExperimentId,
+    ) -> Result<(ExpControlData, bool), CoreError> {
         let original = self
             .store
             .get_experiment(&exp_id)?
@@ -773,6 +870,25 @@ impl WorkerRuntime {
             });
         }
         let executor = self.executor_for_target(&original.target)?;
+        let existing_audit = self.store.get_latest_audit(&original.exp_id)?;
+        let should_reaudit = self.config.workspace.require_audit
+            || existing_audit.as_ref().is_some_and(|summary| {
+                matches!(
+                    summary.verdict,
+                    AuditVerdict::Fail | AuditVerdict::Unavailable
+                )
+            });
+        let (audit_summary, degraded, blocked_by_audit_fail) = if should_reaudit {
+            let outcome = self.evaluate_pre_exec_audit(&original.cwd_rel).await?;
+            (
+                Some(outcome.summary),
+                outcome.degraded,
+                outcome.blocked_by_audit_fail,
+            )
+        } else {
+            (existing_audit, false, false)
+        };
+
         let new_exp_id = self.allocate_experiment_id()?;
         let new_exp = NewExperiment {
             exp_id: new_exp_id,
@@ -789,23 +905,51 @@ impl WorkerRuntime {
             created_at_ms: self.clock.now_epoch_ms(),
         };
         let created = self.store.create_experiment(&new_exp)?;
-        let audit_summary = self.store.get_latest_audit(&original.exp_id)?;
         if let Some(ref summary) = audit_summary {
             self.store
                 .record_audit(&created.exp_id, summary, self.clock.now_epoch_ms())?;
         }
+
+        if blocked_by_audit_fail {
+            let failed_record = self.store.transition_status(&StatusTransition {
+                exp_id: created.exp_id.clone(),
+                expected_from: ExperimentStatus::Queued,
+                to_status: ExperimentStatus::Failed,
+                reason: "audit_failed".to_owned(),
+                exit_code: None,
+                os_pid: None,
+                now_ms: self.clock.now_epoch_ms(),
+            })?;
+            return Ok((
+                ExpControlData {
+                    action: ControlAction::Retry,
+                    exp_id: Some(original.exp_id),
+                    previous_status: Some(original.status),
+                    current_status: Some(failed_record.status),
+                    new_exp_id: Some(failed_record.exp_id),
+                    exit_code: None,
+                    recovered_exp_ids: Vec::new(),
+                    audit_summary,
+                },
+                true,
+            ));
+        }
+
         self.spawn_experiment_task(created.clone(), executor);
 
-        Ok(ExpControlData {
-            action: ControlAction::Retry,
-            exp_id: Some(original.exp_id),
-            previous_status: Some(original.status),
-            current_status: Some(created.status),
-            new_exp_id: Some(created.exp_id),
-            exit_code: None,
-            recovered_exp_ids: Vec::new(),
-            audit_summary,
-        })
+        Ok((
+            ExpControlData {
+                action: ControlAction::Retry,
+                exp_id: Some(original.exp_id),
+                previous_status: Some(original.status),
+                current_status: Some(created.status),
+                new_exp_id: Some(created.exp_id),
+                exit_code: None,
+                recovered_exp_ids: Vec::new(),
+                audit_summary,
+            },
+            degraded,
+        ))
     }
 
     pub fn query_log_and_metrics(
@@ -1120,10 +1264,16 @@ impl WorkerRuntime {
                 timeout_secs: record.timeout_secs,
             };
 
+            let flush_ticker = FlushTickerGuard::spawn(
+                Arc::clone(&streaming_sink),
+                config.stream_flush_interval_ms,
+            );
+
             let outcome = executor
                 .execute(&exec_request, cancel_token.clone(), sink)
                 .await;
 
+            flush_ticker.stop().await;
             streaming_sink.finish();
 
             let (to_status, reason, exit_code, os_pid) = match outcome {
