@@ -8006,3 +8006,698 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
     assert!(nonfatal_len <= nonfatal_cap);
     Ok(())
 }
+
+#[test]
+fn summary_recovers_early_fatal_chunk_past_100_chunks_for_summary_and_inline_status()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("c16_t3_early_fatal_recovery")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(9160)));
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_000_700_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+
+        let exp_id = ExperimentId::new("exp_c16_early_fatal_120")?;
+        seed_experiment_for_summary_test(&store, &exp_id, "c16_early_fatal_120")?;
+        store.transition_status(&StatusTransition {
+            exp_id: exp_id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "started".to_owned(),
+            exit_code: None,
+            os_pid: Some(9160),
+            now_ms: 1_700_000_700_001,
+        })?;
+        store.transition_status(&StatusTransition {
+            exp_id: exp_id.clone(),
+            expected_from: ExperimentStatus::Running,
+            to_status: ExperimentStatus::Failed,
+            reason: "non_zero_exit:1".to_owned(),
+            exit_code: Some(1),
+            os_pid: Some(9160),
+            now_ms: 1_700_000_700_500,
+        })?;
+
+        let fatal_text = "FAILED tests/test_early_attention.py::test_causal_mask - AssertionError: EARLY_FATAL_CHUNK_SENTINEL\n";
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq: 1,
+            raw_bytes: fatal_text.len(),
+            compacted_bytes: fatal_text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: true,
+            content_text: fatal_text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1_700_000_700_010,
+        })?;
+        for seq in 2..=121u64 {
+            let text = format!(
+                "=== chunk_marker_{seq:03} ===\nstep progress heartbeat batch processing normal status ok\n"
+            );
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp_id.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 2,
+                compacted_line_count: 2,
+                has_fatal_trace: false,
+                content_text: text,
+                artifact_ref: None,
+                created_at_ms: 1_700_000_700_010 + i64::try_from(seq).unwrap_or(0),
+            })?;
+        }
+
+        let summary_json = runtime.query_log_and_metrics_json(
+            RequestId::new("req_c16_early_summary")?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(summary_json.len() <= MAX_ENVELOPE_BYTES);
+        let summary_env: ResponseEnvelope<LogAndMetricsData> =
+            serde_json::from_str(summary_json.as_str())?;
+        assert_eq!(summary_env.status, EnvelopeStatus::Ok);
+        let summary_data = summary_env.data.ok_or("missing early fatal summary data")?;
+        assert!(summary_data.compression.has_fatal_trace);
+        let joined: String = summary_data
+            .log_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("EARLY_FATAL_CHUNK_SENTINEL"));
+
+        let inline_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_c16_inline_status")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(1),
+                },
+            )
+            .await;
+        assert!(inline_json.len() <= MAX_ENVELOPE_BYTES);
+        let inline_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(inline_json.as_str())?;
+        let inline_summary = inline_env
+            .data
+            .and_then(|d| d.summary)
+            .ok_or("missing inline summary for terminal status")?;
+        assert!(
+            inline_summary
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("EARLY_FATAL_CHUNK_SENTINEL"))
+        );
+
+        let exp_stderr_first = ExperimentId::new("exp_c16_stderr_seq1_fatal_seq2")?;
+        seed_experiment_for_summary_test(&store, &exp_stderr_first, "c16_stderr_seq1")?;
+        let warn_text = "UserWarning: benign startup deprecation notice\n";
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_stderr_first.clone(),
+            stream: LogStream::Stderr,
+            seq: 1,
+            raw_bytes: warn_text.len(),
+            compacted_bytes: warn_text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: warn_text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1_700_000_701_000,
+        })?;
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_stderr_first.clone(),
+            stream: LogStream::Stdout,
+            seq: 2,
+            raw_bytes: fatal_text.len(),
+            compacted_bytes: fatal_text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: true,
+            content_text: fatal_text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1_700_000_701_001,
+        })?;
+        for seq in 3..=122u64 {
+            let text = format!("heartbeat_ok_{seq:03}\n");
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp_stderr_first.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: false,
+                content_text: text,
+                artifact_ref: None,
+                created_at_ms: 1_700_000_701_001 + i64::try_from(seq).unwrap_or(0),
+            })?;
+        }
+        let stderr_first_env = runtime.query_log_and_metrics(
+            RequestId::new("req_c16_stderr_seq1")?,
+            LogAndMetricsInput {
+                exp_id: exp_stderr_first,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        let stderr_first_data = stderr_first_env
+            .data
+            .ok_or("missing stderr_first summary data")?;
+        assert!(
+            stderr_first_data
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("EARLY_FATAL_CHUNK_SENTINEL"))
+        );
+
+        let exp_normal = ExperimentId::new("exp_c16_no_extra_recovery_query")?;
+        seed_experiment_for_summary_test(&store, &exp_normal, "c16_normal_tail")?;
+        for seq in 1..=120u64 {
+            let is_fatal = seq == 120;
+            let text = if is_fatal {
+                "RuntimeError: tail_fatal_already_loaded\n".to_owned()
+            } else {
+                format!("normal_tail_line_{seq:03}\n")
+            };
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp_normal.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: is_fatal,
+                content_text: text,
+                artifact_ref: Some(ArtifactRef::new(
+                    ".siftrun/artifacts/exp_c16_normal.raw.log",
+                )?),
+                created_at_ms: 1_700_000_702_000 + i64::try_from(seq).unwrap_or(0),
+            })?;
+        }
+        store.reset_list_log_chunks_call_count();
+        let normal_env = runtime.query_log_and_metrics(
+            RequestId::new("req_c16_normal_zero_overhead")?,
+            LogAndMetricsInput {
+                exp_id: exp_normal,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert_eq!(normal_env.status, EnvelopeStatus::Ok);
+        assert_eq!(store.list_log_chunks_call_count(), 2);
+
+        let exp_many_fatals = ExperimentId::new("exp_c16_many_early_fatals")?;
+        seed_experiment_for_summary_test(&store, &exp_many_fatals, "c16_many_early_fatals")?;
+        for seq in 1..=20u64 {
+            let text = format!(
+                "FAILED tests/test_batch.py::test_{seq:02} - AssertionError: FATAL_{seq:02}\n"
+            );
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp_many_fatals.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: true,
+                content_text: text,
+                artifact_ref: None,
+                created_at_ms: 1_700_000_703_000 + i64::try_from(seq).unwrap_or(0),
+            })?;
+        }
+        for seq in 21..=140u64 {
+            let text = format!("later_normal_chunk_{seq:03}\n");
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp_many_fatals.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: false,
+                content_text: text,
+                artifact_ref: None,
+                created_at_ms: 1_700_000_703_000 + i64::try_from(seq).unwrap_or(0),
+            })?;
+        }
+        let many_env = runtime.query_log_and_metrics(
+            RequestId::new("req_c16_many_fatals")?,
+            LogAndMetricsInput {
+                exp_id: exp_many_fatals,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        let many_data = many_env.data.ok_or("missing many_fatals summary data")?;
+        let many_joined: String = many_data
+            .log_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(many_joined.contains("FATAL_20"));
+        assert!(!many_joined.contains("FATAL_01"));
+
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn summary_preserves_multiline_einops_validation_error_rustc_span_and_abseil_xla_above_teardown()
+-> Result<(), Box<dyn Error>> {
+    let exp_exc = ExperimentId::new("exp_c16_multiline_exc")?;
+    let mut exc_lines = vec![
+        "einops.EinopsError: Error while processing rearrange pattern b n (h d) -> b h n d."
+            .to_owned(),
+        "  Input tensor shape: (4, 128, 768). Additional info: h=16 d=64.".to_owned(),
+        "  Shape mismatch, can't divide axis of length 768 in chunks of 1024".to_owned(),
+        "pydantic_core._pydantic_core.ValidationError: 2 validation errors for ModelConfig"
+            .to_owned(),
+        "hidden_size".to_owned(),
+        "  Input should be a valid integer [type=int_parsing, input_value='auto']".to_owned(),
+        "num_heads".to_owned(),
+        "  Field required [type=missing, input_value={}]".to_owned(),
+    ];
+    exc_lines.extend(distinct_teardown_lines("wrapper teardown released"));
+    let exc_chunk = make_chunk_record(
+        &exp_exc,
+        1,
+        1,
+        LogStream::Stdout,
+        true,
+        format!("{}\n", exc_lines.join("\n")),
+    );
+    let (exc_selected, exc_bytes) = assemble_summary_bounded_envelope(&exp_exc, &[exc_chunk], 12)?;
+    assert!(exc_bytes <= MAX_ENVELOPE_BYTES);
+    let exc_joined = exc_selected.join("\n");
+    assert!(exc_joined.contains("einops.EinopsError:"));
+    assert!(exc_joined.contains("Input tensor shape: (4, 128, 768)"));
+    assert!(exc_joined.contains("can't divide axis of length 768 in chunks of 1024"));
+    assert!(exc_joined.contains("ValidationError: 2 validation errors for ModelConfig"));
+    assert!(exc_joined.contains("hidden_size"));
+    assert!(exc_joined.contains("num_heads"));
+    assert!(exc_joined.contains("Field required [type=missing"));
+
+    let exp_rustc = ExperimentId::new("exp_c16_rustc_abseil")?;
+    let mut rustc_lines = vec![
+        "error[E0308]: mismatched types".to_owned(),
+        "  --> crates/kernel/src/attn.rs:88:17".to_owned(),
+        "   |".to_owned(),
+        "88 |     let scale: f32 = head_dim;".to_owned(),
+        "   |                ---   ^^^^^^^^ expected f32, found usize".to_owned(),
+        "   = note: required by bound in attention_kernel".to_owned(),
+        "   = help: cast head_dim as f32".to_owned(),
+        "F1230 23:00:01.123456 12345 pjrt_client.cc:412] Check failed: device_count > 0 (0 vs. 0) No CUDA GPUs".to_owned(),
+        "E1230 23:00:01.124000 12345 xla_compiler.cc:901] FAILED_PRECONDITION: DNN library initialization failed".to_owned(),
+        "E1230 23:00:01.125000 12345 bfc_allocator.cc:77] RESOURCE_EXHAUSTED: OOM allocating tensor".to_owned(),
+        "E1230 23:00:01.126000 12345 checkpoint_io.cc:44] DATA_LOSS: corrupted shard header".to_owned(),
+    ];
+    rustc_lines.extend(distinct_teardown_lines("postrun cleanup flushed"));
+    let rustc_chunk = make_chunk_record(
+        &exp_rustc,
+        2,
+        1,
+        LogStream::Stderr,
+        true,
+        format!("{}\n", rustc_lines.join("\n")),
+    );
+    let (rustc_selected, rustc_bytes) =
+        assemble_summary_bounded_envelope(&exp_rustc, &[rustc_chunk], 12)?;
+    assert!(rustc_bytes <= MAX_ENVELOPE_BYTES);
+    let rustc_joined = rustc_selected.join("\n");
+    assert!(rustc_joined.contains("error[E0308]: mismatched types"));
+    assert!(rustc_joined.contains("--> crates/kernel/src/attn.rs:88:17"));
+    assert!(rustc_joined.contains("88 |     let scale: f32 = head_dim;"));
+    assert!(rustc_joined.contains("expected f32, found usize"));
+    assert!(rustc_joined.contains("= note: required by bound"));
+    assert!(rustc_joined.contains("= help: cast head_dim as f32"));
+    assert!(rustc_joined.contains("Check failed: device_count > 0"));
+    assert!(rustc_joined.contains("FAILED_PRECONDITION: DNN library initialization failed"));
+    assert!(rustc_joined.contains("RESOURCE_EXHAUSTED: OOM allocating tensor"));
+    assert!(rustc_joined.contains("DATA_LOSS: corrupted shard header"));
+
+    let exp_tb_val = ExperimentId::new("exp_c16_tb_validation")?;
+    let mut tb_lines = vec!["Traceback (most recent call last):".to_owned()];
+    for idx in 0..16u32 {
+        tb_lines.push(format!(
+            "  File \"/opt/conda/lib/python3.11/site-packages/pydantic/lib_{idx}.py\", line {}, in validate",
+            10 + idx
+        ));
+        tb_lines.push("    return validator.validate_python(data)".to_owned());
+    }
+    tb_lines.push("  File \"/workspace/config/model_cfg.py\", line 42, in load_config".to_owned());
+    tb_lines.push("    return ModelConfig(**raw)".to_owned());
+    tb_lines.push(
+        "pydantic_core._pydantic_core.ValidationError: 2 validation errors for ModelConfig"
+            .to_owned(),
+    );
+    tb_lines.push("model.layers.0".to_owned());
+    tb_lines.push(
+        "  Input should be a valid integer [type=int_parsing, input_value='auto']".to_owned(),
+    );
+    tb_lines.push("num_heads".to_owned());
+    tb_lines.push("  Field required [type=missing, input_value={}]".to_owned());
+    tb_lines.extend(distinct_teardown_lines("post_tb teardown released"));
+    let tb_chunk = make_chunk_record(
+        &exp_tb_val,
+        3,
+        1,
+        LogStream::Stderr,
+        true,
+        format!("{}\n", tb_lines.join("\n")),
+    );
+    let (tb_selected, tb_bytes) = assemble_summary_bounded_envelope(&exp_tb_val, &[tb_chunk], 12)?;
+    assert!(tb_bytes <= MAX_ENVELOPE_BYTES);
+    let tb_joined = tb_selected.join("\n");
+    assert!(tb_joined.contains("model_cfg.py"));
+    assert!(tb_joined.contains("ValidationError: 2 validation errors for ModelConfig"));
+    assert!(tb_joined.contains("model.layers.0"));
+    assert!(tb_joined.contains("num_heads"));
+    assert!(tb_joined.contains("Field required [type=missing"));
+
+    let exp_cap = ExperimentId::new("exp_c16_continuation_cap")?;
+    let mut cap_lines = vec!["einops.EinopsError: capped detail test".to_owned()];
+    for idx in 1..=15u32 {
+        cap_lines.push(format!("  indented_detail_line_{idx:02}"));
+    }
+    let cap_chunk = make_chunk_record(
+        &exp_cap,
+        4,
+        1,
+        LogStream::Stderr,
+        true,
+        format!("{}\n", cap_lines.join("\n")),
+    );
+    let (cap_selected, cap_bytes) = assemble_summary_bounded_envelope(&exp_cap, &[cap_chunk], 12)?;
+    assert!(cap_bytes <= MAX_ENVELOPE_BYTES);
+    let cap_joined = cap_selected.join("\n");
+    assert!(cap_joined.contains("indented_detail_line_12"));
+    assert!(!cap_joined.contains("indented_detail_line_13"));
+    assert!(!cap_joined.contains("indented_detail_line_15"));
+
+    Ok(())
+}
+
+#[test]
+fn summary_early_fatal_recovery_handles_shared_seq_cutoff_page_boundary_and_saturated_stderr()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("c16_t3_per_stream_recovery")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(9161)));
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_000_710_000)),
+        make_config(temp.path.clone(), false, 1_000)?,
+    )?;
+
+    let exp_cutoff = ExperimentId::new("exp_c16_shared_seq_cutoff")?;
+    seed_experiment_for_summary_test(&store, &exp_cutoff, "c16_shared_seq_cutoff")?;
+    let cutoff_fatal =
+        "FAILED tests/test_cutoff.py::test_shared - AssertionError: SHARED_CUTOFF_FATAL\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_cutoff.clone(),
+        stream: LogStream::Stdout,
+        seq: 21,
+        raw_bytes: cutoff_fatal.len(),
+        compacted_bytes: cutoff_fatal.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: cutoff_fatal.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_710_001,
+    })?;
+    let benign_stderr_21 = "UserWarning: benign stderr sharing seq 21\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_cutoff.clone(),
+        stream: LogStream::Stderr,
+        seq: 21,
+        raw_bytes: benign_stderr_21.len(),
+        compacted_bytes: benign_stderr_21.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: benign_stderr_21.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_710_002,
+    })?;
+    for seq in 22..=120u64 {
+        let text = format!("benign_stdout_after_cutoff_{seq:03}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_cutoff.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_710_002 + i64::try_from(seq).unwrap_or(0),
+        })?;
+    }
+    let cutoff_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_c16_shared_cutoff")?,
+        LogAndMetricsInput {
+            exp_id: exp_cutoff,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(cutoff_json.len() <= MAX_ENVELOPE_BYTES);
+    let cutoff_env: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(cutoff_json.as_str())?;
+    let cutoff_data = cutoff_env
+        .data
+        .ok_or("missing shared cutoff summary data")?;
+    assert!(cutoff_data.compression.has_fatal_trace);
+    assert!(
+        cutoff_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("SHARED_CUTOFF_FATAL"))
+    );
+
+    let exp_page = ExperimentId::new("exp_c16_page_boundary_shared_seq")?;
+    seed_experiment_for_summary_test(&store, &exp_page, "c16_page_boundary_shared_seq")?;
+    for seq in 1..=199u64 {
+        let text = format!("benign_stdout_pre_page_{seq:03}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_page.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_711_000 + i64::try_from(seq).unwrap_or(0),
+        })?;
+    }
+    let benign_stderr_200 = "UserWarning: benign stderr occupying row 200\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_page.clone(),
+        stream: LogStream::Stderr,
+        seq: 200,
+        raw_bytes: benign_stderr_200.len(),
+        compacted_bytes: benign_stderr_200.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: benign_stderr_200.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_711_200,
+    })?;
+    let page_fatal = "FAILED tests/test_page.py::test_boundary - AssertionError: PAGE_BOUNDARY_SHARED_SEQ_FATAL\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_page.clone(),
+        stream: LogStream::Stdout,
+        seq: 200,
+        raw_bytes: page_fatal.len(),
+        compacted_bytes: page_fatal.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: page_fatal.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_711_201,
+    })?;
+    for seq in 201..=309u64 {
+        let text = format!("benign_stdout_post_page_{seq:03}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_page.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_711_201 + i64::try_from(seq).unwrap_or(0),
+        })?;
+    }
+    let page_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_c16_page_boundary")?,
+        LogAndMetricsInput {
+            exp_id: exp_page,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(page_json.len() <= MAX_ENVELOPE_BYTES);
+    let page_env: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(page_json.as_str())?;
+    let page_data = page_env.data.ok_or("missing page boundary summary data")?;
+    assert!(page_data.compression.has_fatal_trace);
+    assert!(
+        page_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("PAGE_BOUNDARY_SHARED_SEQ_FATAL"))
+    );
+
+    let exp_stderr_sat = ExperimentId::new("exp_c16_saturated_stderr_early_fatal")?;
+    seed_experiment_for_summary_test(&store, &exp_stderr_sat, "c16_saturated_stderr")?;
+    let stderr_fatal = "RuntimeError: SATURATED_STDERR_EARLY_FATAL\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_stderr_sat.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: stderr_fatal.len(),
+        compacted_bytes: stderr_fatal.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: stderr_fatal.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_712_001,
+    })?;
+    for seq in 2..=121u64 {
+        let text = format!("INFO: benign stderr progress chunk {seq:03}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_stderr_sat.clone(),
+            stream: LogStream::Stderr,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_712_001 + i64::try_from(seq).unwrap_or(0),
+        })?;
+    }
+    for seq in 1..=20u64 {
+        let text = format!("benign_stdout_companion_{seq:03}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_stderr_sat.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_712_200 + i64::try_from(seq).unwrap_or(0),
+        })?;
+    }
+    let sat_all_env = runtime.query_log_and_metrics(
+        RequestId::new("req_c16_sat_stderr_all")?,
+        LogAndMetricsInput {
+            exp_id: exp_stderr_sat.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    let sat_all_data = sat_all_env
+        .data
+        .ok_or("missing saturated stderr all-stream summary")?;
+    assert!(
+        sat_all_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("SATURATED_STDERR_EARLY_FATAL"))
+    );
+
+    let sat_only_env = runtime.query_log_and_metrics(
+        RequestId::new("req_c16_sat_stderr_only")?,
+        LogAndMetricsInput {
+            exp_id: exp_stderr_sat,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: Some(LogStream::Stderr),
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    let sat_only_data = sat_only_env
+        .data
+        .ok_or("missing saturated stderr single-stream summary")?;
+    assert!(
+        sat_only_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("SATURATED_STDERR_EARLY_FATAL"))
+    );
+
+    Ok(())
+}

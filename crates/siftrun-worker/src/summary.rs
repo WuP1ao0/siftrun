@@ -19,6 +19,19 @@ const SUMMARY_CONTEXT_LINE_MAX_BYTES: usize = 256;
 const SUMMARY_MAX_BENIGN_WARNING_LINES: usize = 2;
 const SUMMARY_STDOUT_FATAL_CONTEXT_RADIUS: usize = 2;
 const BARE_SYNTAX_ERROR_LOOKAHEAD_LINES: usize = 6;
+const MAX_FATAL_CONTINUATION_LINES: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FatalContinuationMode {
+    None,
+    RustcSpan {
+        remaining: usize,
+    },
+    ExceptionDetail {
+        remaining: usize,
+        is_validation_error: bool,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryLineTier {
@@ -479,6 +492,8 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
 
     let mut in_traceback_stdout = false;
     let mut in_traceback_stderr = false;
+    let mut fatal_cont_stdout = FatalContinuationMode::None;
+    let mut fatal_cont_stderr = FatalContinuationMode::None;
 
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
         if chunk.content_text.is_empty() {
@@ -486,20 +501,22 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
         }
         let raw_lines: Vec<&str> = chunk.content_text.lines().collect();
         let mut parsed_lines: Vec<ParsedChunkLine<'_>> = Vec::new();
-        let in_traceback = match chunk.stream {
-            LogStream::Stdout => &mut in_traceback_stdout,
-            LogStream::Stderr => &mut in_traceback_stderr,
+        let (in_traceback, fatal_cont) = match chunk.stream {
+            LogStream::Stdout => (&mut in_traceback_stdout, &mut fatal_cont_stdout),
+            LogStream::Stderr => (&mut in_traceback_stderr, &mut fatal_cont_stderr),
         };
         let mut prev_was_benign_stderr_warning = false;
         let mut prev_was_benign_stderr_chatter = false;
         for (raw_idx, &raw_line) in raw_lines.iter().enumerate() {
             let (body, _) = strip_rank_prefix(raw_line);
-            if body.trim().is_empty() {
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
                 if *in_traceback
                     && !bare_syntax_error_follows(chunks, chunk_idx, &raw_lines, raw_idx)
                 {
                     *in_traceback = false;
                 }
+                *fatal_cont = FatalContinuationMode::None;
                 prev_was_benign_stderr_warning = false;
                 prev_was_benign_stderr_chatter = false;
                 continue;
@@ -512,6 +529,7 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
             let direct_fatal = is_fatal_diagnostic_line(raw_line);
             let is_fatal = if starts_tb || starts_bare_syntax {
                 *in_traceback = true;
+                *fatal_cont = FatalContinuationMode::None;
                 true
             } else if *in_traceback {
                 if is_stack_frame_or_continuation(raw_line)
@@ -527,13 +545,18 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                     true
                 } else if direct_fatal {
                     *in_traceback = false;
+                    *fatal_cont = fatal_continuation_mode_for_header(trimmed);
                     true
                 } else {
                     *in_traceback = false;
+                    *fatal_cont = FatalContinuationMode::None;
                     false
                 }
             } else {
-                direct_fatal
+                let next_line = next_line_in_stream(chunks, chunk_idx, &raw_lines, raw_idx);
+                let is_cont =
+                    advance_fatal_continuation(fatal_cont, body, trimmed, direct_fatal, next_line);
+                is_cont || direct_fatal
             };
 
             let is_anomaly = is_anomaly_diagnostic_line(raw_line);
@@ -1432,11 +1455,13 @@ fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
     let mut i = 0usize;
     let mut pending_frames: Vec<FrameGroup> = Vec::new();
     let mut out: Vec<DistilledLine> = Vec::new();
+    let mut fatal_cont = FatalContinuationMode::None;
 
     while i < deduped.len() {
         match &deduped[i] {
             DedupStreamItem::CollapseMarker(view) => {
                 flush_pending_frames(&mut pending_frames, &mut out);
+                fatal_cont = FatalContinuationMode::None;
                 out.push(DistilledLine {
                     view: view.clone(),
                     priority: DistilledPriority::CollapseMarker as u8,
@@ -1445,6 +1470,7 @@ fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
             }
             DedupStreamItem::Line(view) => {
                 if is_python_frame_file_line(&view.text) {
+                    fatal_cont = FatalContinuationMode::None;
                     let is_library = is_library_frame_line(&view.text);
                     let mut group_lines = vec![view.clone()];
                     i += 1;
@@ -1474,7 +1500,25 @@ fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
                     i += 1;
                 } else {
                     flush_pending_frames(&mut pending_frames, &mut out);
-                    let priority = classify_non_frame_priority(&view.text);
+                    let (body, _) = strip_rank_prefix(&view.text);
+                    let trimmed = body.trim();
+                    let direct_fatal = is_fatal_diagnostic_line(&view.text);
+                    let next_line = match deduped.get(i + 1) {
+                        Some(DedupStreamItem::Line(next)) => Some(next.text.as_str()),
+                        _ => None,
+                    };
+                    let is_cont = advance_fatal_continuation(
+                        &mut fatal_cont,
+                        body,
+                        trimmed,
+                        direct_fatal,
+                        next_line,
+                    );
+                    let priority = if is_cont {
+                        DistilledPriority::UserFrameSource as u8
+                    } else {
+                        classify_non_frame_priority(&view.text)
+                    };
                     out.push(DistilledLine {
                         view: view.clone(),
                         priority,
@@ -1728,6 +1772,151 @@ fn is_cmake_error_line(lower: &str) -> bool {
         || lower.contains("cmake error in ")
 }
 
+fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_rustc_fatal_header(trimmed: &str) -> bool {
+    if starts_with_ascii_ci(trimmed, b"error:") {
+        return true;
+    }
+    if starts_with_ascii_ci(trimmed, b"error[") {
+        let rest = &trimmed[6..];
+        if let Some(close) = rest.find(']') {
+            return close > 0 && rest[close + 1..].starts_with(':');
+        }
+    }
+    false
+}
+
+fn is_rustc_span_continuation_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("--> ")
+        || trimmed == "|"
+        || trimmed.starts_with("| ")
+        || trimmed.starts_with("= note:")
+        || trimmed.starts_with("= help:")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let digits_end = consume_ascii_digits(bytes, 0);
+    if digits_end > 0 {
+        let mut idx = digits_end;
+        while idx < bytes.len() && bytes[idx] == b' ' {
+            idx += 1;
+        }
+        if bytes.get(idx) == Some(&b'|')
+            && bytes.get(idx + 1).is_none_or(|&b| b == b' ' || b == b'\t')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_validation_error_header(trimmed: &str) -> bool {
+    trimmed.contains("ValidationError:") || trimmed.ends_with("ValidationError")
+}
+
+fn is_validation_error_field_path_line(body: &str) -> bool {
+    if body.starts_with(' ') || body.starts_with('\t') {
+        return false;
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']'))
+        && trimmed
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic() || b == b'_')
+}
+
+fn is_validation_error_detail_line(line: &str) -> bool {
+    let (body, _) = strip_rank_prefix(line);
+    (body.starts_with(' ') || body.starts_with('\t'))
+        && (body.contains("[type=") || body.contains("For further information visit"))
+}
+
+fn fatal_continuation_mode_for_header(trimmed: &str) -> FatalContinuationMode {
+    if is_rustc_fatal_header(trimmed) {
+        FatalContinuationMode::RustcSpan {
+            remaining: MAX_FATAL_CONTINUATION_LINES,
+        }
+    } else if has_error_or_exception_class(trimmed) {
+        FatalContinuationMode::ExceptionDetail {
+            remaining: MAX_FATAL_CONTINUATION_LINES,
+            is_validation_error: is_validation_error_header(trimmed),
+        }
+    } else {
+        FatalContinuationMode::None
+    }
+}
+
+fn advance_fatal_continuation(
+    mode: &mut FatalContinuationMode,
+    body: &str,
+    trimmed: &str,
+    direct_fatal: bool,
+    next_line: Option<&str>,
+) -> bool {
+    let matched_continuation = match *mode {
+        FatalContinuationMode::None => false,
+        FatalContinuationMode::RustcSpan { remaining } => {
+            if remaining > 0 && is_rustc_span_continuation_line(trimmed) {
+                *mode = if remaining > 1 {
+                    FatalContinuationMode::RustcSpan {
+                        remaining: remaining - 1,
+                    }
+                } else {
+                    FatalContinuationMode::None
+                };
+                true
+            } else {
+                false
+            }
+        }
+        FatalContinuationMode::ExceptionDetail {
+            remaining,
+            is_validation_error,
+        } => {
+            let is_indented = body.starts_with(' ') || body.starts_with('\t');
+            let is_field_path = is_validation_error
+                && is_validation_error_field_path_line(body)
+                && next_line.is_some_and(is_validation_error_detail_line);
+            if remaining > 0 && (is_indented || is_field_path) {
+                *mode = if remaining > 1 {
+                    FatalContinuationMode::ExceptionDetail {
+                        remaining: remaining - 1,
+                        is_validation_error,
+                    }
+                } else {
+                    FatalContinuationMode::None
+                };
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    if matched_continuation {
+        return true;
+    }
+
+    if direct_fatal {
+        *mode = fatal_continuation_mode_for_header(trimmed);
+        return false;
+    }
+
+    *mode = FatalContinuationMode::None;
+    false
+}
+
 fn is_fatal_diagnostic_line(line: &str) -> bool {
     let (body, _) = strip_rank_prefix(line);
     let trimmed = body.trim();
@@ -1743,12 +1932,19 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
     if is_pytest_assertion_diff_line(body) {
         return true;
     }
+    if is_rustc_fatal_header(trimmed) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let fatal_substrings = [
         "[siftrun] execution_error:",
         "[siftrun] execution_timeout:",
         "[siftrun] process exited silently",
         "[siftrun] terminated_by_signal",
+        "check failed:",
+        "failed_precondition:",
+        "resource_exhausted:",
+        "data_loss:",
         "ninja: build stopped",
         "could not override ",
         "hydra_full_error=1",

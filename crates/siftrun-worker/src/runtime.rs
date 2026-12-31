@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -48,6 +48,9 @@ const MAX_ID_ALLOCATION_ATTEMPTS: u64 = 10_000;
 const RAW_ARTIFACT_BUF_BYTES: usize = 65_536;
 const MIN_FLUSH_TICKER_INTERVAL_MS: u64 = 25;
 const MAX_FLUSH_TICKER_INTERVAL_MS: u64 = 250;
+const FATAL_RECOVERY_PAGE_SIZE: u32 = 200;
+const MAX_FATAL_RECOVERY_CHUNKS: usize = 2_000;
+const MAX_RECOVERED_FATAL_CHUNKS: usize = 16;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -1260,6 +1263,7 @@ impl WorkerRuntime {
 
         if input.mode == LogQueryMode::Summary {
             let chunk_scan_limit = limit.max(SUMMARY_CHUNK_SCAN_MIN_LIMIT);
+            let scan_limit_usize = usize::try_from(chunk_scan_limit).unwrap_or(usize::MAX);
             let tail_chunks = self.store.list_log_chunks(
                 &input.exp_id,
                 input.stream,
@@ -1267,7 +1271,8 @@ impl WorkerRuntime {
                 chunk_scan_limit,
                 true,
             )?;
-            let chunks = if input.stream.is_none() {
+            let tail_saturated = tail_chunks.len() >= scan_limit_usize;
+            let (mut chunks, stderr_saturated) = if input.stream.is_none() {
                 let stderr_chunks = self.store.list_log_chunks(
                     &input.exp_id,
                     Some(LogStream::Stderr),
@@ -1275,10 +1280,26 @@ impl WorkerRuntime {
                     chunk_scan_limit,
                     true,
                 )?;
-                merge_summary_chunks(tail_chunks, stderr_chunks)
+                let stderr_sat = stderr_chunks.len() >= scan_limit_usize;
+                (merge_summary_chunks(tail_chunks, stderr_chunks), stderr_sat)
             } else {
-                tail_chunks
+                (tail_chunks, false)
             };
+            if compression.has_fatal_trace
+                && (tail_saturated || stderr_saturated)
+                && !chunks.iter().any(|chunk| chunk.has_fatal_trace)
+            {
+                let recovered = self.recover_earlier_fatal_chunks(
+                    &input.exp_id,
+                    input.stream,
+                    after_seq,
+                    &chunks,
+                    stderr_saturated,
+                )?;
+                if !recovered.is_empty() {
+                    chunks = merge_summary_chunks(chunks, recovered);
+                }
+            }
             let metric_records = self.store.query_metrics(&MetricQuery {
                 exp_id: input.exp_id.clone(),
                 names: input.metric_names.clone(),
@@ -1443,6 +1464,137 @@ impl WorkerRuntime {
             },
             page_meta,
         ))
+    }
+
+    fn recover_earlier_fatal_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        loaded_chunks: &[LogChunkRecord],
+        stderr_saturated: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let mut recovered: Vec<LogChunkRecord> = Vec::new();
+        let mut scanned = 0usize;
+
+        match stream {
+            Some(target_stream) => {
+                let earliest_seq = loaded_chunks
+                    .iter()
+                    .filter(|chunk| chunk.stream == target_stream)
+                    .map(|chunk| chunk.seq)
+                    .min();
+                let stream_fatals = self.recover_stream_fatal_chunks(
+                    exp_id,
+                    target_stream,
+                    after_seq,
+                    earliest_seq,
+                    &mut scanned,
+                )?;
+                recovered.extend(stream_fatals);
+            }
+            None => {
+                if stderr_saturated {
+                    let earliest_stderr_seq = loaded_chunks
+                        .iter()
+                        .filter(|chunk| chunk.stream == LogStream::Stderr)
+                        .map(|chunk| chunk.seq)
+                        .min();
+                    let stderr_fatals = self.recover_stream_fatal_chunks(
+                        exp_id,
+                        LogStream::Stderr,
+                        after_seq,
+                        earliest_stderr_seq,
+                        &mut scanned,
+                    )?;
+                    recovered.extend(stderr_fatals);
+                }
+                let earliest_stdout_seq = loaded_chunks
+                    .iter()
+                    .filter(|chunk| chunk.stream == LogStream::Stdout)
+                    .map(|chunk| chunk.seq)
+                    .min();
+                let stdout_fatals = self.recover_stream_fatal_chunks(
+                    exp_id,
+                    LogStream::Stdout,
+                    after_seq,
+                    earliest_stdout_seq,
+                    &mut scanned,
+                )?;
+                recovered.extend(stdout_fatals);
+            }
+        }
+
+        recovered.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));
+        if recovered.len() > MAX_RECOVERED_FATAL_CHUNKS {
+            let drain_count = recovered.len() - MAX_RECOVERED_FATAL_CHUNKS;
+            recovered.drain(..drain_count);
+        }
+        Ok(recovered)
+    }
+
+    fn recover_stream_fatal_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: LogStream,
+        after_seq: Option<u64>,
+        earliest_loaded_seq: Option<u64>,
+        scanned: &mut usize,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let mut recovered: VecDeque<LogChunkRecord> =
+            VecDeque::with_capacity(MAX_RECOVERED_FATAL_CHUNKS);
+        let mut page_after_seq = after_seq;
+
+        while *scanned < MAX_FATAL_RECOVERY_CHUNKS {
+            let remaining = MAX_FATAL_RECOVERY_CHUNKS.saturating_sub(*scanned);
+            let page_limit = u32::try_from(remaining)
+                .unwrap_or(FATAL_RECOVERY_PAGE_SIZE)
+                .min(FATAL_RECOVERY_PAGE_SIZE);
+            if page_limit == 0 {
+                break;
+            }
+            let page = self.store.list_log_chunks(
+                exp_id,
+                Some(stream),
+                page_after_seq,
+                page_limit,
+                false,
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            let mut reached_loaded = false;
+            let mut last_seq = None;
+
+            for chunk in page {
+                *scanned = scanned.saturating_add(1);
+                last_seq = Some(chunk.seq);
+                if earliest_loaded_seq.is_some_and(|bound| chunk.seq >= bound) {
+                    reached_loaded = true;
+                    break;
+                }
+                if chunk.has_fatal_trace {
+                    if recovered.len() >= MAX_RECOVERED_FATAL_CHUNKS {
+                        recovered.pop_front();
+                    }
+                    recovered.push_back(chunk);
+                }
+            }
+
+            if reached_loaded || page_len < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                break;
+            }
+            let Some(next_after) = last_seq else {
+                break;
+            };
+            if page_after_seq.is_some_and(|prev| next_after <= prev) {
+                break;
+            }
+            page_after_seq = Some(next_after);
+        }
+
+        Ok(recovered.into_iter().collect())
     }
 
     fn spawn_experiment_task(&self, record: ExperimentRecord, executor: Arc<dyn CommandExecutor>) {

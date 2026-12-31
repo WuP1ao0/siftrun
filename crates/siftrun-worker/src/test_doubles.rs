@@ -389,6 +389,7 @@ struct StoreState {
 pub(crate) struct InMemoryStore {
     state: Mutex<StoreState>,
     record_metrics_calls: AtomicU64,
+    list_log_chunks_calls: AtomicU64,
 }
 
 impl InMemoryStore {
@@ -401,11 +402,20 @@ impl InMemoryStore {
                 ..StoreState::default()
             }),
             record_metrics_calls: AtomicU64::new(0),
+            list_log_chunks_calls: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn record_metrics_call_count(&self) -> u64 {
         self.record_metrics_calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn list_log_chunks_call_count(&self) -> u64 {
+        self.list_log_chunks_calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reset_list_log_chunks_call_count(&self) {
+        self.list_log_chunks_calls.store(0, Ordering::Relaxed);
     }
 }
 
@@ -696,6 +706,10 @@ impl ExperimentStore for InMemoryStore {
         limit: u32,
         tail: bool,
     ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        self.list_log_chunks_calls.fetch_add(1, Ordering::Relaxed);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let guard = lock_guard(&self.state);
         let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut items: Vec<LogChunkRecord> = guard
@@ -707,6 +721,7 @@ impl ExperimentStore for InMemoryStore {
             .filter(|chunk| stream.is_none_or(|s| chunk.stream == s))
             .filter(|chunk| after_seq.is_none_or(|seq| chunk.seq > seq))
             .collect();
+        items.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));
         if tail && items.len() > max_items {
             let start = items.len().saturating_sub(max_items);
             items = items.split_off(start);
