@@ -165,7 +165,7 @@ fn fold_consecutive<S: AsRef<str>>(
                 protected: false,
             });
             let tail = lines[tmpl_end - 1].as_ref();
-            if tail == head {
+            if tail == head || is_head_only_boilerplate_template(&cur_tmpl) {
                 out.push(PassItem::Marker {
                     count: tmpl_len - 1,
                 });
@@ -485,6 +485,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             return Some("<DOCKER_BUILD_STEP>");
         }
         b'0'..=b'9' => {
+            if is_xla_tf_info_chatter_line(trimmed) {
+                return Some("<XLA_TF_INFO>");
+            }
             if is_docker_layer_line(trimmed) && !contains_build_error_keyword(bytes) {
                 return Some("<DOCKER_LAYER>");
             }
@@ -597,6 +600,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'L' if is_bare_link_step(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<BUILD_STEP>");
         }
+        b'I' if is_xla_tf_info_chatter_line(trimmed) => {
+            return Some("<XLA_TF_INFO>");
+        }
         b'E' if trimmed.starts_with("Extracting ") && !contains_build_error_keyword(bytes) => {
             return Some("<EXTRACT_PKG>");
         }
@@ -612,10 +618,19 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         {
             return Some("<TEST_PASS>");
         }
-        b'w' if trimmed.starts_with("warnings.warn(") => {
-            return Some("<LIB_WARNING_CALL>");
+        b'w' => {
+            if trimmed.starts_with("warnings.warn(") {
+                return Some("<LIB_WARNING_CALL>");
+            }
+            if is_wandb_boilerplate_line(trimmed) {
+                return Some("<WANDB_BOILERPLATE>");
+            }
         }
         _ => {}
+    }
+
+    if is_nccl_info_chatter_line(trimmed) {
+        return Some("<NCCL_INFO>");
     }
 
     if is_hf_file_download_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
@@ -635,6 +650,179 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
+    matches!(
+        tmpl,
+        "<NCCL_INFO>" | "<XLA_TF_INFO>" | "<WANDB_BOILERPLATE>"
+    )
+}
+
+fn is_nccl_info_chatter_line(trimmed: &str) -> bool {
+    if !(trimmed.starts_with("NCCL INFO ") || trimmed.contains(" NCCL INFO ")) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    !contains_ascii_ci(bytes, b"error")
+        && !contains_ascii_ci(bytes, b"failed")
+        && !contains_ascii_ci(bytes, b"timeout")
+        && !contains_ascii_ci(bytes, b"fatal")
+        && !contains_ascii_ci(bytes, b"warn")
+}
+
+fn is_xla_tf_info_chatter_line(trimmed: &str) -> bool {
+    if !(is_tf_xla_timestamped_info_line(trimmed) || is_abseil_glog_info_line(trimmed)) {
+        return false;
+    }
+    !contains_xla_tf_excluded_keyword(trimmed.as_bytes())
+}
+
+fn is_tf_xla_timestamped_info_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 26
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'.'
+    {
+        return false;
+    }
+    if !(bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[17..19].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let mut i = 20;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 20 || !bytes[i..].starts_with(b": I ") {
+        return false;
+    }
+    let after = &trimmed[i + 4..];
+    after.starts_with("tensorflow/")
+        || after.starts_with("external/local_xla/")
+        || after.starts_with("external/xla/")
+        || after.starts_with("third_party/tensorflow/")
+}
+
+fn is_abseil_glog_info_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 22
+        || bytes[0] != b'I'
+        || bytes[5] != b' '
+        || bytes[8] != b':'
+        || bytes[11] != b':'
+        || bytes[14] != b'.'
+    {
+        return false;
+    }
+    if !(bytes[1..5].iter().all(u8::is_ascii_digit)
+        && bytes[6..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..11].iter().all(u8::is_ascii_digit)
+        && bytes[12..14].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let mut i = 15;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 15 {
+        return false;
+    }
+    let ws1_start = i;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i == ws1_start {
+        return false;
+    }
+    let pid_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == pid_start {
+        return false;
+    }
+    let ws2_start = i;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i == ws2_start {
+        return false;
+    }
+    let file_start = i;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b':' | b']') {
+        i += 1;
+    }
+    if i == file_start || i >= bytes.len() || bytes[i] != b':' {
+        return false;
+    }
+    i += 1;
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > line_start && i < bytes.len() && bytes[i] == b']'
+}
+
+fn contains_xla_tf_excluded_keyword(bytes: &[u8]) -> bool {
+    contains_build_error_keyword(bytes)
+        || contains_ascii_ci(bytes, b"check failed")
+        || contains_ascii_ci(bytes, b"exception")
+        || contains_ascii_ci(bytes, b"traceback")
+        || contains_ascii_ci(bytes, b"failed_precondition")
+        || contains_ascii_ci(bytes, b"resource_exhausted")
+        || contains_ascii_ci(bytes, b"loss=")
+        || contains_ascii_ci(bytes, b"loss:")
+        || contains_ascii_ci(bytes, b"acc=")
+        || contains_ascii_ci(bytes, b"acc:")
+        || contains_ascii_ci(bytes, b"f1=")
+        || contains_ascii_ci(bytes, b"psnr")
+}
+
+const WANDB_BOILERPLATE_PREFIXES: &[&str] = &[
+    "Currently logged in as:",
+    "Tracking run with wandb version",
+    "Run data is saved locally",
+    "Run `wandb offline`",
+    "Syncing run ",
+    "View project at ",
+    "View run at ",
+    "Waiting for W&B process to finish",
+    "Synced ",
+    "Find logs at:",
+    "⭐",
+    "🚀",
+    "Appending key for",
+    "W&B syncing is set to",
+    "Uploading data to wandb",
+];
+
+fn is_wandb_boilerplate_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("wandb: ") else {
+        return false;
+    };
+    let bytes = trimmed.as_bytes();
+    if contains_ascii_ci(bytes, b"error")
+        || contains_ascii_ci(bytes, b"failed")
+        || contains_ascii_ci(bytes, b"fatal")
+        || contains_ascii_ci(bytes, b"warning")
+    {
+        return false;
+    }
+    let body = rest.trim_start();
+    WANDB_BOILERPLATE_PREFIXES
+        .iter()
+        .any(|prefix| body.starts_with(prefix))
 }
 
 fn is_curl_progress_header_1(trimmed: &str) -> bool {
@@ -1814,6 +2002,107 @@ mod tests {
             assert_ne!(
                 tmpl, "<PKG_DOWNLOAD>",
                 "must NOT fold preserved/non-matching line: {preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn buckets_nccl_xla_tf_and_wandb_startup_chatter_without_folding_alerts_or_metrics() {
+        let mut tmpl = String::new();
+
+        for nccl_line in [
+            "gpu01:12345:12345 [0] NCCL INFO Bootstrap : Using eth0:10.0.0.1<0>",
+            "NCCL INFO Using network IB",
+            "gpu01:12345:12345 [4] NCCL INFO comm 0x55a1 rank 0 nranks 8 cudaDev 0 busId 10000 - Init COMPLETE",
+        ] {
+            line_template_into(nccl_line, &mut tmpl);
+            assert_eq!(tmpl, "<NCCL_INFO>", "expected <NCCL_INFO> for: {nccl_line}");
+        }
+
+        for nccl_preserved in [
+            "gpu01:12345:12345 [0] NCCL WARN Cuda failure 'out of memory'",
+            "gpu01:12345:12345 [0] NCCL ERROR remote process exited",
+            "gpu01:12345:12345 [0] NCCL INFO timeout waiting for peer",
+            "gpu01:12345:12345 [0] NCCL INFO init failed",
+            "gpu01:12345:12345 [0] NCCL INFO error code 3",
+            "gpu01:12345:12345 [0] NCCL INFO warn threshold exceeded",
+        ] {
+            line_template_into(nccl_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<NCCL_INFO>",
+                "must NOT fold NCCL alert line: {nccl_preserved}"
+            );
+        }
+
+        for xla_line in [
+            "2026-04-12 14:22:11.101234: I tensorflow/core/util/port.cc:153] oneDNN custom operations are on.",
+            "2026-04-12 14:22:11.201111: I external/local_xla/xla/stream_executor/cuda/cuda_executor.cc:901] NUMA node -1",
+            "2026-04-12 14:22:11.201111: I external/xla/xla/service/service.cc:168] XLA initialized",
+            "2026-04-12 14:22:11.201111: I third_party/tensorflow/core/common.cc:42] ready",
+            "I0412 14:22:11.400000 12345 pjrt_client.cc:112] TfrtGpuClient created with 8 devices",
+            "I0412 14:22:11.410000 12345 xla_bridge.py:867] Unable to initialize backend 'rocm': NOT_FOUND",
+        ] {
+            line_template_into(xla_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<XLA_TF_INFO>",
+                "expected <XLA_TF_INFO> for: {xla_line}"
+            );
+        }
+
+        for xla_preserved in [
+            "2026-04-12 14:22:11.101234: E tensorflow/core/util/port.cc:153] fatal op mismatch",
+            "2026-04-12 14:22:11.101234: W tensorflow/core/util/port.cc:153] memory pressure",
+            "2026-04-12 14:22:11.101234: F tensorflow/core/util/port.cc:153] Check failed: x > 0",
+            "F0101 12:00:00.000000 12345 pjrt_client.cc:412] Check failed: device_count > 0",
+            "E0412 14:22:11.400000 12345 allocator.cc:210] RESOURCE_EXHAUSTED: OOM",
+            "W0412 14:22:11.400000 12345 xla_bridge.py:100] fallback mode",
+            "I0412 14:22:11.400000 12345 train.py:88] step=10 loss=0.412 acc=0.91",
+            "I0412 14:22:11.400000 12345 eval.py:90] psnr 29.4 dB",
+            "I0412 14:22:11.400000 12345 op.cc:42] Check failed: ok",
+            "I0412 14:22:11.400000 12345 op.cc:42] RESOURCE_EXHAUSTED: OOM",
+        ] {
+            line_template_into(xla_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<XLA_TF_INFO>",
+                "must NOT fold XLA/TF alert or metric line: {xla_preserved}"
+            );
+        }
+
+        for wandb_line in [
+            "wandb: Currently logged in as: researcher (ml-lab).",
+            "wandb: Tracking run with wandb version 0.17.5",
+            "wandb: Run data is saved locally in /workspace/wandb/run-abc",
+            "wandb: Run `wandb offline` to turn off syncing.",
+            "wandb: Syncing run exp-llama3-lora-seed42",
+            "wandb: View project at https://wandb.ai/ml-lab/paper-repro",
+            "wandb: View run at https://wandb.ai/ml-lab/paper-repro/runs/abc123",
+            "wandb: Waiting for W&B process to finish... (success).",
+            "wandb: Synced 5 W&B file(s)",
+            "wandb: Find logs at: ./wandb/run-abc/logs",
+            "wandb: ⭐️ View project at https://wandb.ai/ml-lab/paper-repro",
+            "wandb: 🚀 View run at https://wandb.ai/ml-lab/paper-repro/runs/abc123",
+            "wandb: Appending key for api.wandb.ai to your netrc file",
+            "wandb: W&B syncing is set to `offline` in this directory.",
+            "wandb: Uploading data to wandb",
+        ] {
+            line_template_into(wandb_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<WANDB_BOILERPLATE>",
+                "expected <WANDB_BOILERPLATE> for: {wandb_line}"
+            );
+        }
+
+        for wandb_preserved in [
+            "wandb: Run summary:",
+            "wandb: val/acc 0.9185",
+            "wandb: ERROR Unable to authenticate",
+            "wandb: WARNING Network timeout",
+            "wandb: Synced 0 files failed with error",
+        ] {
+            line_template_into(wandb_preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<WANDB_BOILERPLATE>",
+                "must NOT fold wandb summary/metric/alert line: {wandb_preserved}"
             );
         }
     }

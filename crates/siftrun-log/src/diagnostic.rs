@@ -323,7 +323,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'b', b'a') => {
-                if !has_shell_prefix && starts_with_ascii_ci(rest, b"bash:") {
+                if !has_shell_prefix
+                    && (i == 0 || !is_word_byte(bytes[i - 1]))
+                    && starts_with_ascii_ci(rest, b"bash:")
+                {
                     has_shell_prefix = true;
                 }
                 if matches_backend_compiler_failed_at(bytes, i) {
@@ -476,7 +479,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'k', b'i') => {
                 if starts_with_ascii_ci(rest, b"killed")
                     && (starts_with_ascii_ci(rest, b"killed by signal")
-                        || starts_with_ascii_ci(rest, b"killed process")
+                        || matches_standalone_word_at(bytes, i, b"killed process")
                         || matches_shell_killed_at(bytes, i, has_shell_prefix))
                 {
                     return LineDiagnosticKind::Fatal;
@@ -493,7 +496,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'l', b'i') => {
-                if !has_shell_prefix && starts_with_ascii_ci(rest, b"line ") {
+                if !has_shell_prefix
+                    && (i == 0 || !is_word_byte(bytes[i - 1]))
+                    && starts_with_ascii_ci(rest, b"line ")
+                {
                     has_shell_prefix = true;
                 }
             }
@@ -571,7 +577,13 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'p', b'i') => {
-                if !has_shell_prefix && starts_with_ascii_ci(rest, b"pid") {
+                if !has_shell_prefix
+                    && (i == 0 || !is_word_byte(bytes[i - 1]))
+                    && starts_with_ascii_ci(rest, b"pid")
+                    && rest
+                        .get(3)
+                        .is_some_and(|&b| matches!(b, b' ' | b':' | b'=' | b'[' | b'('))
+                {
                     has_shell_prefix = true;
                 }
             }
@@ -594,7 +606,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b's', b'h') => {
-                if !has_shell_prefix && starts_with_ascii_ci(rest, b"sh:") {
+                if !has_shell_prefix
+                    && (i == 0 || !is_word_byte(bytes[i - 1]))
+                    && starts_with_ascii_ci(rest, b"sh:")
+                {
                     has_shell_prefix = true;
                 }
             }
@@ -630,7 +645,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b't', b'a') => {
-                if !has_shell_prefix && starts_with_ascii_ci(rest, b"task") {
+                if !has_shell_prefix
+                    && (i == 0 || !is_word_byte(bytes[i - 1]))
+                    && (starts_with_ascii_ci(rest, b"task ")
+                        || starts_with_ascii_ci(rest, b"task:"))
+                {
                     has_shell_prefix = true;
                 }
             }
@@ -1231,12 +1250,14 @@ fn has_torch_elastic_indicator(bytes: &[u8]) -> bool {
         .any(|needle| contains_ascii_ci(bytes, needle))
 }
 
-fn matches_shell_aborted_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) -> bool {
+fn matches_shell_pid_termination_at(
+    bytes: &[u8],
+    idx: usize,
+    word_len: usize,
+    has_shell_prefix: bool,
+) -> bool {
     let n = bytes.len();
-    let after_idx = idx + 7;
-    if idx == 0 && after_idx == n {
-        return true;
-    }
+    let after_idx = idx + word_len;
     if idx == 0 || !matches!(bytes[idx - 1], b' ' | b'\t') {
         return false;
     }
@@ -1252,6 +1273,13 @@ fn matches_shell_aborted_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) ->
     while digits_end > 0 && matches!(bytes[digits_end - 1], b' ' | b'\t') {
         digits_end -= 1;
     }
+    let closing_delim = if digits_end > 0 && matches!(bytes[digits_end - 1], b']' | b')') {
+        let d = bytes[digits_end - 1];
+        digits_end -= 1;
+        Some(d)
+    } else {
+        None
+    };
     let mut digits_start = digits_end;
     while digits_start > 0 && bytes[digits_start - 1].is_ascii_digit() {
         digits_start -= 1;
@@ -1263,6 +1291,12 @@ fn matches_shell_aborted_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) ->
     if !nonzero_pid {
         return false;
     }
+    if let Some(close) = closing_delim {
+        let expected_open = if close == b']' { b'[' } else { b'(' };
+        if digits_start == 0 || bytes[digits_start - 1] != expected_open {
+            return false;
+        }
+    }
     if digits_start == 0 {
         return true;
     }
@@ -1271,6 +1305,15 @@ fn matches_shell_aborted_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) ->
             bytes[digits_start - 1],
             b' ' | b'\t' | b':' | b'[' | b'(' | b'='
         )
+}
+
+fn matches_shell_aborted_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) -> bool {
+    let n = bytes.len();
+    let after_idx = idx + 7;
+    if idx == 0 && after_idx == n {
+        return true;
+    }
+    matches_shell_pid_termination_at(bytes, idx, 7, has_shell_prefix)
 }
 
 fn matches_shell_killed_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) -> bool {
@@ -1283,27 +1326,7 @@ fn matches_shell_killed_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) -> 
     {
         return true;
     }
-    if idx > 0 && bytes[idx - 1] == b' ' {
-        let after_ok = after_idx == n
-            || matches!(
-                bytes[after_idx],
-                b' ' | b'\t' | b'.' | b',' | b':' | b';' | b'(' | b')'
-            );
-        if after_ok {
-            let mut prefix_end = idx - 1;
-            while prefix_end > 0 && bytes[prefix_end - 1].is_ascii_whitespace() {
-                prefix_end -= 1;
-            }
-            let prefix = &bytes[..prefix_end];
-            if prefix.last().is_some_and(u8::is_ascii_digit)
-                && (has_shell_prefix
-                    || (prefix.iter().all(u8::is_ascii_digit) && prefix.iter().any(|&b| b != b'0')))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    matches_shell_pid_termination_at(bytes, idx, 6, has_shell_prefix)
 }
 
 fn matches_fatal_signal_number_at(bytes: &[u8], idx: usize) -> bool {

@@ -344,6 +344,23 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
 
         active_table = None;
 
+        if feats.has_eq_or_colon
+            && let Some(optuna_metrics) = try_extract_optuna_trial_line(trimmed, banner_epoch)
+        {
+            active_csv_headers = None;
+            let can_skip = !has_conflicting_same_name_uncoord(&optuna_metrics);
+            for metric in optuna_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
         let mut json_matched = false;
         if feats.has_lbrace
             && let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
@@ -3197,6 +3214,126 @@ fn starts_with_error_class_prefix(line: &str) -> bool {
         i += 1;
     }
     i > 0 && i < bytes.len() && bytes[i] == b':' && looks_like_error_key(&line[..i])
+}
+
+fn try_extract_optuna_trial_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    if is_system_error_kv_skip_line(line) || starts_with_error_class_prefix(line) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let needle = b" finished with value:";
+    let mut search_from = 0usize;
+
+    while let Some(rel) = find_ascii_ci(&bytes[search_from..], needle) {
+        let finished_pos = search_from + rel;
+        search_from = finished_pos + needle.len();
+
+        let mut num_end = finished_pos;
+        while num_end > 0 && matches!(bytes[num_end - 1], b' ' | b'\t') {
+            num_end -= 1;
+        }
+        let mut num_start = num_end;
+        while num_start > 0 && bytes[num_start - 1].is_ascii_digit() {
+            num_start -= 1;
+        }
+        if num_start == num_end {
+            continue;
+        }
+        let mut trial_end = num_start;
+        while trial_end > 0 && matches!(bytes[trial_end - 1], b' ' | b'\t') {
+            trial_end -= 1;
+        }
+        if trial_end == num_start || trial_end < 5 {
+            continue;
+        }
+        let trial_start = trial_end - 5;
+        if !bytes[trial_start..trial_end].eq_ignore_ascii_case(b"trial") {
+            continue;
+        }
+        if trial_start > 0
+            && (bytes[trial_start - 1].is_ascii_alphanumeric() || bytes[trial_start - 1] == b'_')
+        {
+            continue;
+        }
+
+        let Ok(trial_num) = line[num_start..num_end].parse::<u64>() else {
+            continue;
+        };
+        let Ok(trial_step) = i64::try_from(trial_num) else {
+            continue;
+        };
+
+        let after_val = line[finished_pos + needle.len()..].trim_start();
+        let Some(raw_val_tok) = after_val.split_ascii_whitespace().next() else {
+            continue;
+        };
+        let val_tok = raw_val_tok.trim_end_matches(['.', ',', ';']);
+        let Some(parsed_trial) = parse_metric_value(val_tok) else {
+            continue;
+        };
+
+        let mut out = Vec::with_capacity(2);
+        out.push(build_metric(
+            "trial_value".to_owned(),
+            Some(trial_step),
+            banner_epoch,
+            parsed_trial,
+        ));
+        if let Some(parsed_best) = parse_optuna_best_value(after_val) {
+            out.push(build_metric(
+                "best_value".to_owned(),
+                Some(trial_step),
+                banner_epoch,
+                parsed_best,
+            ));
+        }
+        return Some(out);
+    }
+
+    None
+}
+
+fn parse_optuna_best_value(tail: &str) -> Option<ParsedValue> {
+    let bytes = tail.as_bytes();
+    let needle = b"best is trial ";
+    let mut search_from = 0usize;
+
+    while let Some(rel) = find_ascii_ci(&bytes[search_from..], needle) {
+        let pos = search_from + rel;
+        search_from = pos + needle.len();
+        if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            continue;
+        }
+        let num_start = skip_ascii_hspaces(bytes, pos + needle.len());
+        let mut num_end = num_start;
+        while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+            num_end += 1;
+        }
+        if num_end == num_start || tail[num_start..num_end].parse::<u64>().is_err() {
+            continue;
+        }
+        let with_start = skip_ascii_hspaces(bytes, num_end);
+        if with_start == num_end {
+            continue;
+        }
+        let with_needle = b"with value:";
+        if !starts_with_ascii_ci(&bytes[with_start..], with_needle) {
+            continue;
+        }
+        let after_best = tail[with_start + with_needle.len()..].trim_start();
+        let Some(raw_best_tok) = after_best.split_ascii_whitespace().next() else {
+            continue;
+        };
+        let best_tok = raw_best_tok.trim_end_matches(['.', ',', ';']);
+        if let Some(parsed_best) = parse_metric_value(best_tok) {
+            return Some(parsed_best);
+        }
+    }
+
+    None
 }
 
 fn try_extract_json_line(line: &str, banner_epoch: Option<i64>) -> Option<Vec<ExtractedMetric>> {
