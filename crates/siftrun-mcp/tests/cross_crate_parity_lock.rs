@@ -9,10 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use siftrun_core::{
     AuditMode, AuditRequest, AuditVerdict, Clock, CommandExecutor, CompressionStats, CoreError,
-    EnvelopeStatus, ExecTargetSpec, ExperimentId, ExperimentStore, ExtractedMetric,
-    LogAndMetricsData, LogAndMetricsInput, LogProcessor, LogQueryMode, LogStream,
-    MAX_ENVELOPE_BYTES, MetricQuery, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
-    RequestId, ResponseEnvelope, SystemClock, WorkspaceConfig, WorkspaceId,
+    EnvelopeStatus, ExecTargetSpec, ExpSubmitInput, ExperimentId, ExperimentStatus,
+    ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogProcessor,
+    LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MetricQuery, NewExperiment, NewLogChunk,
+    PaperAuditor, ProcessedLogChunk, RequestId, ResponseEnvelope, SystemClock, WorkspaceConfig,
+    WorkspaceId,
 };
 use siftrun_exec::{LocalExecutor, build_remote_exec_command};
 use siftrun_log::DeterministicLogProcessor;
@@ -2547,6 +2548,611 @@ fn l2_cycle26_quoted_phrase_store_parity_metrics_and_ray_lightning_lock()
         "RuntimeError missing from Cycle 26 Ray+Lightning summary: {:?}",
         ray_data.log_lines
     );
+
+    Ok(())
+}
+
+fn write_noninteractive_env_probe_script(dir: &Path, name: &str) -> Result<String, Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let filename = format!("{name}.cmd");
+        let path = dir.join(&filename);
+        let content = concat!(
+            "@echo off\r\n",
+            "echo DEBIAN_FRONTEND=%DEBIAN_FRONTEND%\r\n",
+            "echo GIT_TERMINAL_PROMPT=%GIT_TERMINAL_PROMPT%\r\n",
+            "echo PIP_NO_INPUT=%PIP_NO_INPUT%\r\n",
+            "echo PYTHONUNBUFFERED=%PYTHONUNBUFFERED%\r\n",
+            "echo PYTHONIOENCODING=%PYTHONIOENCODING%\r\n",
+        );
+        write_executable_script(&path, content)?;
+        Ok(format!("./{filename}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let filename = format!("{name}.sh");
+        let path = dir.join(&filename);
+        let content = concat!(
+            "#!/bin/sh\n",
+            "printf 'DEBIAN_FRONTEND=%s\\n' \"$DEBIAN_FRONTEND\"\n",
+            "printf 'GIT_TERMINAL_PROMPT=%s\\n' \"$GIT_TERMINAL_PROMPT\"\n",
+            "printf 'PIP_NO_INPUT=%s\\n' \"$PIP_NO_INPUT\"\n",
+            "printf 'PYTHONUNBUFFERED=%s\\n' \"$PYTHONUNBUFFERED\"\n",
+            "printf 'PYTHONIOENCODING=%s\\n' \"$PYTHONIOENCODING\"\n",
+        );
+        write_executable_script(&path, content)?;
+        Ok(format!("./{filename}"))
+    }
+}
+
+#[test]
+fn c27_keras3_bar_and_rich_table_border_compaction_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c27_keras3_bar")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let mut bar_raw = String::new();
+    bar_raw.push_str("Epoch 1/5\n");
+    for step in 1..=24usize {
+        let cur = step * 40;
+        let filled = "\u{2501}".repeat(step);
+        let unfilled = "\u{2500}".repeat(25 - step);
+        let sec = step / 2;
+        let acc = 0.78 + (step as f64) * 0.0052;
+        let loss = 0.48 - (step as f64) * 0.0095;
+        let _ = writeln!(
+            bar_raw,
+            "{cur}/1000 {filled}{unfilled} {sec}s 10ms/step - accuracy: {acc:.4} - loss: {loss:.4}"
+        );
+    }
+    let final_epoch_line = "1000/1000 \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501} 12s 10ms/step - accuracy: 0.9124 - loss: 0.2415 - val_accuracy: 0.8932 - val_loss: 0.3102";
+    bar_raw.push_str(final_epoch_line);
+    bar_raw.push('\n');
+    for step in 1..=20usize {
+        let pct = step * 5;
+        let tip = if step % 2 == 0 {
+            "\u{257A}"
+        } else {
+            "\u{2578}"
+        };
+        let filled = "\u{2501}".repeat(step);
+        let unfilled = "\u{2500}".repeat(20 - step);
+        let _ = writeln!(
+            bar_raw,
+            "Evaluating {filled}{tip}{unfilled} {pct:3}% 0:00:{step:02}"
+        );
+    }
+
+    let bar_processed = processor.process_chunk(LogStream::Stdout, bar_raw.as_bytes());
+    let bar_stats = CompressionStats::from_totals(
+        bar_processed.raw_bytes as u64,
+        bar_processed.compacted_bytes as u64,
+        bar_processed.has_fatal_trace,
+    );
+
+    assert!(!bar_processed.has_fatal_trace);
+    assert!(
+        bar_processed.compacted_bytes * 5 <= bar_processed.raw_bytes
+            && bar_stats.compression_ratio >= 0.80,
+        "expected >= 0.80 compaction ratio on Cycle 27 Keras 3 / Rich bars, got {:.4} ({} -> {} B)\n{}",
+        bar_stats.compression_ratio,
+        bar_processed.raw_bytes,
+        bar_processed.compacted_bytes,
+        bar_processed.compacted_text
+    );
+    assert!(bar_processed.compacted_text.contains("[repeated "));
+    assert!(bar_processed.compacted_text.contains(final_epoch_line));
+
+    let proc_val_acc = bar_processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val_accuracy")
+        .ok_or("missing val_accuracy from Keras 3 final epoch")?;
+    assert!(approx_eq(
+        proc_val_acc.value_f64.ok_or("missing val_accuracy value")?,
+        0.8932,
+        1e-6
+    ));
+    let proc_val_loss = bar_processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val_loss")
+        .ok_or("missing val_loss from Keras 3 final epoch")?;
+    assert!(approx_eq(
+        proc_val_loss.value_f64.ok_or("missing val_loss value")?,
+        0.3102,
+        1e-6
+    ));
+    let proc_last_acc = bar_processed
+        .extracted_metrics
+        .iter()
+        .rev()
+        .find(|m| m.name == "accuracy")
+        .ok_or("missing accuracy from Keras 3 stream")?;
+    assert!(approx_eq(
+        proc_last_acc.value_f64.ok_or("missing accuracy value")?,
+        0.9124,
+        1e-6
+    ));
+    let proc_last_loss = bar_processed
+        .extracted_metrics
+        .iter()
+        .rev()
+        .find(|m| m.name == "loss")
+        .ok_or("missing loss from Keras 3 stream")?;
+    assert!(approx_eq(
+        proc_last_loss.value_f64.ok_or("missing loss value")?,
+        0.2415,
+        1e-6
+    ));
+
+    let table_lines = [
+        "\u{250C}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{252C}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2510}",
+        "\u{2502} Metric       \u{2502} Value    \u{2502}",
+        "\u{251C}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253C}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}",
+        "\u{2502} train_acc    \u{2502} 0.9124   \u{2502}",
+        "\u{2502} val_accuracy \u{2502} 0.8932   \u{2502}",
+        "\u{2502} val_loss     \u{2502} 0.3102   \u{2502}",
+        "\u{2514}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2534}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2518}",
+        "+--------------+----------+",
+        "| Summary      | Status   |",
+        "+--------------+----------+",
+        "| checkpoint   | saved    |",
+        "+--------------+----------+",
+    ];
+    let mut table_raw = String::new();
+    for line in table_lines {
+        let _ = writeln!(table_raw, "{line}");
+    }
+    let table_processed = processor.process_chunk(LogStream::Stdout, table_raw.as_bytes());
+    assert!(!table_processed.has_fatal_trace);
+    assert!(
+        !table_processed.compacted_text.contains("[repeated "),
+        "Rich/ASCII table lines were unexpectedly collapsed: {}",
+        table_processed.compacted_text
+    );
+    assert_eq!(table_processed.compacted_line_count, table_lines.len());
+    for line in table_lines {
+        assert!(
+            table_processed
+                .compacted_text
+                .lines()
+                .any(|out| out == line),
+            "Rich/ASCII table line mangled or lost: expected {line:?} in {:?}",
+            table_processed.compacted_text
+        );
+    }
+
+    let exp_id = register_experiment(&store, "exp_c27_keras3_bar", "c27_keras3_bar", 80_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 80_001, &bar_processed)?;
+    persist_processed_chunk(&store, &exp_id, 2, 80_002, &table_processed)?;
+    store.record_metrics(&exp_id, 1, 80_001, &bar_processed.extracted_metrics)?;
+
+    let store_metrics = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["val_accuracy".to_owned(), "val_loss".to_owned()]),
+        limit: 10,
+    })?;
+    assert_eq!(store_metrics.len(), 2);
+    assert!(store_metrics.iter().any(|m| {
+        m.name == "val_accuracy" && m.value_f64.is_some_and(|v| approx_eq(v, 0.8932, 1e-6))
+    }));
+    assert!(store_metrics.iter().any(|m| {
+        m.name == "val_loss" && m.value_f64.is_some_and(|v| approx_eq(v, 0.3102, 1e-6))
+    }));
+
+    let metrics_env = worker.query_log_and_metrics(
+        RequestId::new("req_c27_keras3_bar_metrics")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: Some(vec!["val_accuracy".to_owned(), "val_loss".to_owned()]),
+            cursor: None,
+            limit: Some(10),
+        },
+    );
+    assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
+    let metrics_data = metrics_env
+        .data
+        .ok_or("missing Cycle 27 Keras 3 metrics data")?;
+    assert_eq!(metrics_data.metrics.len(), 2);
+    assert!(metrics_data.metrics.iter().any(|m| {
+        m.name == "val_accuracy" && m.value_f64.is_some_and(|v| approx_eq(v, 0.8932, 1e-6))
+    }));
+    assert!(metrics_data.metrics.iter().any(|m| {
+        m.name == "val_loss" && m.value_f64.is_some_and(|v| approx_eq(v, 0.3102, 1e-6))
+    }));
+
+    let bounded_tail = worker.query_log_and_metrics_json(
+        RequestId::new("req_c27_keras3_bar_tail")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Tail,
+            query: None,
+            stream: Some(LogStream::Stdout),
+            metric_names: None,
+            cursor: None,
+            limit: Some(50),
+        },
+    );
+    assert!(
+        bounded_tail.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 27 Keras 3 tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_tail.len()
+    );
+    let parsed_tail: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_tail.as_str())?;
+    assert_eq!(parsed_tail.status, EnvelopeStatus::Ok);
+    let tail_data = parsed_tail
+        .data
+        .ok_or("missing Cycle 27 Keras 3 tail data")?;
+    assert!(
+        tail_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == final_epoch_line),
+        "final Keras 3 epoch line missing from WorkerRuntime tail: {:?}",
+        tail_data.log_lines
+    );
+    for table_line in table_lines {
+        assert!(
+            tail_data
+                .log_lines
+                .iter()
+                .any(|line| line.text == table_line),
+            "Rich/ASCII table border line {table_line:?} missing from WorkerRuntime tail: {:?}",
+            tail_data.log_lines
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c27_nn_module_dump_compaction_and_summary_parity_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c27_nn_module_dump")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let mut dump_raw = String::new();
+    dump_raw.push_str("LlamaForCausalLM(\n");
+    dump_raw.push_str("  (model): LlamaModel(\n");
+    dump_raw.push_str("    (embed_tokens): Embedding(128256, 4096)\n");
+    dump_raw.push_str("    (layers): ModuleList(\n");
+    for layer in 0..12usize {
+        let _ = writeln!(dump_raw, "      ({layer}): LlamaDecoderLayer(");
+        dump_raw.push_str("        (self_attn): LlamaSdpaAttention(\n");
+        dump_raw.push_str(
+            "          (q_proj): Linear(in_features=4096, out_features=4096, bias=False)\n",
+        );
+        dump_raw.push_str(
+            "          (k_proj): Linear(in_features=4096, out_features=1024, bias=False)\n",
+        );
+        dump_raw.push_str(
+            "          (v_proj): Linear(in_features=4096, out_features=1024, bias=False)\n",
+        );
+        dump_raw.push_str(
+            "          (o_proj): Linear(in_features=4096, out_features=4096, bias=False)\n",
+        );
+        dump_raw.push_str("          (rotary_emb): LlamaRotaryEmbedding()\n");
+        dump_raw.push_str("        )\n");
+        dump_raw.push_str("        (mlp): LlamaMLP(\n");
+        dump_raw.push_str(
+            "          (gate_proj): Linear(in_features=4096, out_features=14336, bias=False)\n",
+        );
+        dump_raw.push_str(
+            "          (up_proj): Linear(in_features=4096, out_features=14336, bias=False)\n",
+        );
+        dump_raw.push_str(
+            "          (down_proj): Linear(in_features=4096, out_features=4096, bias=False)\n",
+        );
+        dump_raw.push_str("          (act_fn): SiLU()\n");
+        dump_raw.push_str("        )\n");
+        dump_raw.push_str("        (input_layernorm): LlamaRMSNorm((4096,), eps=1e-05)\n");
+        dump_raw.push_str("        (post_attention_layernorm): LlamaRMSNorm((4096,), eps=1e-05)\n");
+        dump_raw.push_str("      )\n");
+    }
+    dump_raw.push_str("    )\n");
+    dump_raw.push_str("    (norm): LlamaRMSNorm((4096,), eps=1e-05)\n");
+    dump_raw.push_str("  )\n");
+    dump_raw.push_str("  (lm_head): Linear(in_features=4096, out_features=128256, bias=False)\n");
+    dump_raw.push_str(")\n");
+    let fatal_line = "RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB (c27_nn_module_dump_sentinel)";
+    dump_raw.push_str(fatal_line);
+    dump_raw.push('\n');
+
+    let dump_only_processed = processor.process_chunk(LogStream::Stderr, dump_raw.as_bytes());
+    let dump_only_stats = CompressionStats::from_totals(
+        dump_only_processed.raw_bytes as u64,
+        dump_only_processed.compacted_bytes as u64,
+        dump_only_processed.has_fatal_trace,
+    );
+    assert!(dump_only_processed.has_fatal_trace);
+    assert!(
+        dump_only_stats.compression_ratio >= 0.82,
+        "expected >= 0.82 compaction ratio on LlamaForCausalLM dump, got {:.4} ({} -> {} B)\n{}",
+        dump_only_stats.compression_ratio,
+        dump_only_processed.raw_bytes,
+        dump_only_processed.compacted_bytes,
+        dump_only_processed.compacted_text
+    );
+    assert!(
+        dump_only_processed
+            .compacted_text
+            .contains("LlamaForCausalLM(")
+    );
+    assert!(dump_only_processed.compacted_text.contains("[repeated "));
+    assert!(dump_only_processed.compacted_text.contains(fatal_line));
+
+    let mut padded_raw = dump_raw;
+    for token in TEARDOWN_TOKENS.iter().take(25) {
+        let _ = writeln!(padded_raw, "teardown_stage {token} flush_ok");
+    }
+
+    let padded_processed = processor.process_chunk(LogStream::Stderr, padded_raw.as_bytes());
+    let padded_stats = CompressionStats::from_totals(
+        padded_processed.raw_bytes as u64,
+        padded_processed.compacted_bytes as u64,
+        padded_processed.has_fatal_trace,
+    );
+    assert!(padded_processed.has_fatal_trace);
+    assert!(
+        padded_stats.compression_ratio >= 0.82,
+        "expected >= 0.82 compaction ratio on padded LlamaForCausalLM dump, got {:.4} ({} -> {} B)",
+        padded_stats.compression_ratio,
+        padded_processed.raw_bytes,
+        padded_processed.compacted_bytes
+    );
+    assert!(
+        padded_processed.compacted_line_count >= 28,
+        "expected distinct teardown lines not to fold, got compacted_line_count={}",
+        padded_processed.compacted_line_count
+    );
+
+    let exp_id = register_experiment(
+        &store,
+        "exp_c27_nn_module_dump",
+        "c27_nn_module_dump",
+        80_100,
+    )?;
+    persist_processed_chunk(&store, &exp_id, 1, 80_101, &padded_processed)?;
+
+    let bounded_tail = worker.query_log_and_metrics_json(
+        RequestId::new("req_c27_nn_module_dump_tail")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Tail,
+            query: None,
+            stream: Some(LogStream::Stderr),
+            metric_names: None,
+            cursor: None,
+            limit: Some(50),
+        },
+    );
+    assert!(
+        bounded_tail.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 27 nn.Module tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_tail.len()
+    );
+    let parsed_tail: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_tail.as_str())?;
+    assert_eq!(parsed_tail.status, EnvelopeStatus::Ok);
+    let tail_data = parsed_tail
+        .data
+        .ok_or("missing Cycle 27 nn.Module tail data")?;
+    assert!(
+        tail_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == "LlamaForCausalLM("),
+        "LlamaForCausalLM( header missing from WorkerRuntime tail: {:?}",
+        tail_data.log_lines
+    );
+    assert!(
+        tail_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == fatal_line),
+        "RuntimeError missing from WorkerRuntime tail: {:?}",
+        tail_data.log_lines
+    );
+
+    let bounded_summary = worker.query_log_and_metrics_json(
+        RequestId::new("req_c27_nn_module_dump_summary")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_summary.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 27 nn.Module summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_summary.len()
+    );
+    let parsed_summary: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_summary.as_str())?;
+    assert_eq!(parsed_summary.status, EnvelopeStatus::Ok);
+    let summary_data = parsed_summary
+        .data
+        .ok_or("missing Cycle 27 nn.Module summary data")?;
+    assert!(summary_data.compression.has_fatal_trace);
+    assert!(
+        summary_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == fatal_line),
+        "RuntimeError missing from WorkerRuntime summary.log_lines: {:?}",
+        summary_data.log_lines
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c27_debian_frontend")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store)?;
+    let probe_cmd = write_noninteractive_env_probe_script(ws.path(), "probe_c27_debian_frontend")?;
+
+    run_async(async {
+        let default_submit = worker
+            .submit_experiment(
+                RequestId::new("req_c27_debian_default_submit")?,
+                ExpSubmitInput {
+                    name: "c27_debian_frontend_default".to_owned(),
+                    command: vec![probe_cmd.clone()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(30),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert_eq!(default_submit.status, EnvelopeStatus::Ok);
+        let default_exp_id = default_submit
+            .data
+            .ok_or("missing default submit data")?
+            .exp_id;
+        let default_record = worker.wait_for_experiment(&default_exp_id).await?;
+        assert_eq!(default_record.status, ExperimentStatus::Succeeded);
+        assert_eq!(default_record.exit_code, Some(0));
+
+        let default_tail_json = worker.query_log_and_metrics_json(
+            RequestId::new("req_c27_debian_default_tail")?,
+            LogAndMetricsInput {
+                exp_id: default_exp_id,
+                mode: LogQueryMode::Tail,
+                query: None,
+                stream: Some(LogStream::Stdout),
+                metric_names: None,
+                cursor: None,
+                limit: Some(20),
+            },
+        );
+        assert!(
+            default_tail_json.len() <= MAX_ENVELOPE_BYTES,
+            "default env tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+            default_tail_json.len()
+        );
+        let default_tail: ResponseEnvelope<LogAndMetricsData> =
+            serde_json::from_str(default_tail_json.as_str())?;
+        assert_eq!(default_tail.status, EnvelopeStatus::Ok);
+        let default_lines = default_tail
+            .data
+            .ok_or("missing default tail data")?
+            .log_lines;
+        for expected in [
+            "DEBIAN_FRONTEND=noninteractive",
+            "GIT_TERMINAL_PROMPT=0",
+            "PIP_NO_INPUT=1",
+            "PYTHONUNBUFFERED=1",
+            "PYTHONIOENCODING=utf-8",
+        ] {
+            assert!(
+                default_lines
+                    .iter()
+                    .any(|line| line.text.trim() == expected),
+                "missing default noninteractive env line {expected:?} in {default_lines:?}"
+            );
+        }
+
+        let mut override_env = BTreeMap::new();
+        override_env.insert("DEBIAN_FRONTEND".to_owned(), "readline".to_owned());
+        let override_submit = worker
+            .submit_experiment(
+                RequestId::new("req_c27_debian_override_submit")?,
+                ExpSubmitInput {
+                    name: "c27_debian_frontend_override".to_owned(),
+                    command: vec![probe_cmd],
+                    cwd_rel: None,
+                    env: override_env,
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(30),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert_eq!(override_submit.status, EnvelopeStatus::Ok);
+        let override_exp_id = override_submit
+            .data
+            .ok_or("missing override submit data")?
+            .exp_id;
+        let override_record = worker.wait_for_experiment(&override_exp_id).await?;
+        assert_eq!(override_record.status, ExperimentStatus::Succeeded);
+        assert_eq!(override_record.exit_code, Some(0));
+
+        let override_tail_json = worker.query_log_and_metrics_json(
+            RequestId::new("req_c27_debian_override_tail")?,
+            LogAndMetricsInput {
+                exp_id: override_exp_id,
+                mode: LogQueryMode::Tail,
+                query: None,
+                stream: Some(LogStream::Stdout),
+                metric_names: None,
+                cursor: None,
+                limit: Some(20),
+            },
+        );
+        assert!(
+            override_tail_json.len() <= MAX_ENVELOPE_BYTES,
+            "override env tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+            override_tail_json.len()
+        );
+        let override_tail: ResponseEnvelope<LogAndMetricsData> =
+            serde_json::from_str(override_tail_json.as_str())?;
+        assert_eq!(override_tail.status, EnvelopeStatus::Ok);
+        let override_lines = override_tail
+            .data
+            .ok_or("missing override tail data")?
+            .log_lines;
+        assert!(
+            override_lines
+                .iter()
+                .any(|line| line.text.trim() == "DEBIAN_FRONTEND=readline"),
+            "DEBIAN_FRONTEND=readline override did not win in {override_lines:?}"
+        );
+        assert!(
+            !override_lines
+                .iter()
+                .any(|line| line.text.trim() == "DEBIAN_FRONTEND=noninteractive"),
+            "default DEBIAN_FRONTEND=noninteractive leaked despite override in {override_lines:?}"
+        );
+        for expected in [
+            "GIT_TERMINAL_PROMPT=0",
+            "PIP_NO_INPUT=1",
+            "PYTHONUNBUFFERED=1",
+            "PYTHONIOENCODING=utf-8",
+        ] {
+            assert!(
+                override_lines
+                    .iter()
+                    .any(|line| line.text.trim() == expected),
+                "missing sibling default env line {expected:?} in {override_lines:?}"
+            );
+        }
+
+        worker.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })??;
 
     Ok(())
 }
