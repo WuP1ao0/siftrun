@@ -938,6 +938,20 @@ struct MetricsSqlPlan {
     bound_values: Vec<Value>,
 }
 
+fn expand_metric_query_names(names: &[String]) -> Vec<String> {
+    let mut expanded_names = Vec::with_capacity(names.len());
+    for name in names {
+        if !expanded_names.contains(name) {
+            expanded_names.push(name.clone());
+        }
+        let lowered = name.to_ascii_lowercase();
+        if lowered != *name && !expanded_names.contains(&lowered) {
+            expanded_names.push(lowered);
+        }
+    }
+    expanded_names
+}
+
 fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
     let mut bound_values = Vec::new();
     bound_values.push(Value::Text(query.exp_id.as_str().to_owned()));
@@ -954,12 +968,13 @@ fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
                 .to_owned()
         }
         Some(names) => {
-            let mut placeholders = Vec::with_capacity(names.len());
-            for (offset, name) in names.iter().enumerate() {
+            let expanded_names = expand_metric_query_names(names);
+            let mut placeholders = Vec::with_capacity(expanded_names.len());
+            for (offset, name) in expanded_names.into_iter().enumerate() {
                 placeholders.push(format!("?{}", offset + 2));
-                bound_values.push(Value::Text(name.clone()));
+                bound_values.push(Value::Text(name));
             }
-            let limit_placeholder = names.len() + 2;
+            let limit_placeholder = placeholders.len() + 2;
             bound_values.push(Value::Integer(u32_to_i64(query.limit)));
             format!(
                 "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
@@ -1976,6 +1991,7 @@ mod tests {
     fn query_metrics_sql_plan_uses_descending_limit_and_index_without_schema_change()
     -> Result<(), Box<dyn Error>> {
         use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
         use siftrun_core::{ExperimentId, MetricQuery};
 
         use super::build_metrics_sql_plan;
@@ -1993,7 +2009,7 @@ mod tests {
         );
 
         let filtered_plan = build_metrics_sql_plan(&MetricQuery {
-            exp_id,
+            exp_id: exp_id.clone(),
             names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
             limit: 20,
         });
@@ -2002,6 +2018,88 @@ mod tests {
                 .sql
                 .contains("AND name IN (?2, ?3) ORDER BY metric_id DESC LIMIT ?4;")
         );
+        assert_eq!(
+            filtered_plan.bound_values,
+            vec![
+                Value::Text("exp_metrics_plan".to_owned()),
+                Value::Text("train/loss".to_owned()),
+                Value::Text("val/acc@1".to_owned()),
+                Value::Integer(20),
+            ]
+        );
+
+        let single_lower_plan = build_metrics_sql_plan(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: Some(vec!["train/loss".to_owned()]),
+            limit: 10,
+        });
+        assert!(
+            single_lower_plan
+                .sql
+                .contains("AND name IN (?2) ORDER BY metric_id DESC LIMIT ?3;")
+        );
+        assert_eq!(
+            single_lower_plan.bound_values,
+            vec![
+                Value::Text("exp_metrics_plan".to_owned()),
+                Value::Text("train/loss".to_owned()),
+                Value::Integer(10),
+            ]
+        );
+
+        let expanded_plan = build_metrics_sql_plan(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: Some(vec![
+                "Acc@1".to_owned(),
+                "coco/bbox_mAP".to_owned(),
+                "Val_Loss".to_owned(),
+            ]),
+            limit: 20,
+        });
+        assert!(
+            expanded_plan
+                .sql
+                .contains("AND name IN (?2, ?3, ?4, ?5, ?6, ?7) ORDER BY metric_id DESC LIMIT ?8;")
+        );
+        assert!(!expanded_plan.sql.contains("Acc@1"));
+        assert!(!expanded_plan.sql.contains("LOWER("));
+        assert_eq!(
+            expanded_plan.bound_values,
+            vec![
+                Value::Text("exp_metrics_plan".to_owned()),
+                Value::Text("Acc@1".to_owned()),
+                Value::Text("acc@1".to_owned()),
+                Value::Text("coco/bbox_mAP".to_owned()),
+                Value::Text("coco/bbox_map".to_owned()),
+                Value::Text("Val_Loss".to_owned()),
+                Value::Text("val_loss".to_owned()),
+                Value::Integer(20),
+            ]
+        );
+
+        let dedup_plan = build_metrics_sql_plan(&MetricQuery {
+            exp_id,
+            names: Some(vec![
+                "CustomScore".to_owned(),
+                "customscore".to_owned(),
+                "CustomScore".to_owned(),
+            ]),
+            limit: 15,
+        });
+        assert!(
+            dedup_plan
+                .sql
+                .contains("AND name IN (?2, ?3) ORDER BY metric_id DESC LIMIT ?4;")
+        );
+        assert_eq!(
+            dedup_plan.bound_values,
+            vec![
+                Value::Text("exp_metrics_plan".to_owned()),
+                Value::Text("CustomScore".to_owned()),
+                Value::Text("customscore".to_owned()),
+                Value::Integer(15),
+            ]
+        );
 
         let store = SqliteExperimentStore::open_in_memory()?;
         {
@@ -2009,7 +2107,12 @@ mod tests {
             let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
             assert_eq!(user_version, i64::from(SQLITE_SCHEMA_VERSION));
 
-            for (label, plan) in [("unfiltered", unfiltered_plan), ("filtered", filtered_plan)] {
+            for (label, plan) in [
+                ("unfiltered", unfiltered_plan),
+                ("filtered", filtered_plan),
+                ("expanded", expanded_plan),
+                ("dedup", dedup_plan),
+            ] {
                 let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
                 let mut stmt = conn.prepare(&explain_sql)?;
                 let mut rows = stmt.query(params_from_iter(plan.bound_values.iter()))?;

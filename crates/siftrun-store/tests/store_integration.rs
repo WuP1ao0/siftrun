@@ -2263,3 +2263,169 @@ fn query_metrics_retention_caps_many_distinct_series_and_preserves_unsaturated_r
     );
     Ok(())
 }
+
+#[test]
+fn query_metrics_matches_paper_cased_queries_against_lowercased_rows_in_ascending_order()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_case_tolerant")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_case_tolerant",
+        "exp_paper_case",
+        None,
+        1000,
+    )?)?;
+
+    let stored = vec![
+        ExtractedMetric::from_f64(
+            "acc@1",
+            Some(10),
+            Some(1),
+            81.25,
+            Some("%".to_owned()),
+            false,
+        ),
+        ExtractedMetric::from_f64("train/loss", Some(10), Some(1), 0.72, None, false),
+        ExtractedMetric::from_f64("coco/bbox_map", Some(20), Some(2), 45.8, None, false),
+        ExtractedMetric::from_f64("val_loss", Some(30), Some(3), 0.31, None, false),
+    ];
+    store.record_metrics(&exp.exp_id, 1, 2000, &stored)?;
+
+    let matched = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id,
+        names: Some(vec![
+            "Acc@1".to_owned(),
+            "coco/bbox_mAP".to_owned(),
+            "Val_Loss".to_owned(),
+        ]),
+        limit: 20,
+    })?;
+    assert_eq!(matched.len(), 3);
+    assert!(
+        matched
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert_eq!(
+        matched
+            .iter()
+            .map(|m| (m.name.as_str(), m.step, m.value_f64))
+            .collect::<Vec<_>>(),
+        vec![
+            ("acc@1", Some(10), Some(81.25)),
+            ("coco/bbox_map", Some(20), Some(45.8)),
+            ("val_loss", Some(30), Some(0.31)),
+        ]
+    );
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn query_metrics_preserves_custom_exact_case_without_duplicate_rows() -> Result<(), Box<dyn Error>>
+{
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_exact_case")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_exact_case",
+        "exp_custom_case",
+        None,
+        1000,
+    )?)?;
+
+    let stored = vec![
+        ExtractedMetric::from_f64("CustomScore", Some(5), Some(1), 99.5, None, false),
+        ExtractedMetric::from_f64("train/loss", Some(5), Some(1), 0.42, None, false),
+    ];
+    store.record_metrics(&exp.exp_id, 2, 2100, &stored)?;
+
+    let exact_hit = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: Some(vec!["CustomScore".to_owned()]),
+        limit: 10,
+    })?;
+    assert_eq!(exact_hit.len(), 1);
+    assert_eq!(exact_hit[0].name, "CustomScore");
+    assert_eq!(exact_hit[0].value_f64, Some(99.5));
+
+    let dedup_hit = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id,
+        names: Some(vec![
+            "CustomScore".to_owned(),
+            "customscore".to_owned(),
+            "CustomScore".to_owned(),
+        ]),
+        limit: 10,
+    })?;
+    assert_eq!(dedup_hit.len(), 1);
+    assert_eq!(dedup_hit[0].metric_id, exact_hit[0].metric_id);
+    assert_eq!(dedup_hit[0].name, "CustomScore");
+    assert_eq!(dedup_hit[0].value_f64, Some(99.5));
+    Ok(())
+}
+
+#[test]
+fn expanded_case_tolerant_metric_query_uses_index_and_avoids_full_scan()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("expanded_metrics_plan")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    let ws = sample_workspace("ws_plan_case")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_plan_case",
+        "exp_plan_case",
+        None,
+        1000,
+    )?)?;
+
+    store.record_metrics(
+        &exp.exp_id,
+        1,
+        2200,
+        &[
+            ExtractedMetric::from_f64("acc@1", Some(1), Some(1), 70.0, None, false),
+            ExtractedMetric::from_f64("coco/bbox_map", Some(1), Some(1), 41.2, None, false),
+            ExtractedMetric::from_f64("val_loss", Some(1), Some(1), 0.65, None, false),
+        ],
+    )?;
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    drop(store);
+
+    let raw_conn = Connection::open(&temp.db_path)?;
+    let mut stmt = raw_conn.prepare(
+        "EXPLAIN QUERY PLAN \
+         SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
+                unit, is_anomaly, source_seq, recorded_at_ms \
+         FROM metrics \
+         WHERE exp_id = ?1 AND name IN (?2, ?3, ?4, ?5, ?6, ?7) \
+         ORDER BY metric_id DESC \
+         LIMIT ?8;",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![
+        "exp_plan_case",
+        "Acc@1",
+        "acc@1",
+        "coco/bbox_mAP",
+        "coco/bbox_map",
+        "Val_Loss",
+        "val_loss",
+        20i64,
+    ])?;
+    let mut details = Vec::new();
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(3)?;
+        details.push(detail);
+    }
+    let combined = details.join(" | ");
+    assert!(
+        combined.contains("idx_metrics_exp_name_step"),
+        "expected expanded metric filter to use idx_metrics_exp_name_step, got: {combined}"
+    );
+    assert!(
+        !combined.contains("SCAN metrics"),
+        "expected expanded metric filter to avoid full table scan, got: {combined}"
+    );
+    Ok(())
+}
