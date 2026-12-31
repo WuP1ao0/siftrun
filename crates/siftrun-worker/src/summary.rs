@@ -18,6 +18,7 @@ const SUMMARY_FATAL_LINE_MAX_BYTES: usize = 512;
 const SUMMARY_CONTEXT_LINE_MAX_BYTES: usize = 256;
 const SUMMARY_MAX_BENIGN_WARNING_LINES: usize = 2;
 const SUMMARY_STDOUT_FATAL_CONTEXT_RADIUS: usize = 2;
+const BARE_SYNTAX_ERROR_LOOKAHEAD_LINES: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryLineTier {
@@ -367,6 +368,87 @@ fn next_line_in_stream<'a>(
     None
 }
 
+fn is_bare_syntax_error_terminal(line: &str) -> bool {
+    let (body, _) = strip_rank_prefix(line);
+    if body.starts_with(' ') || body.starts_with('\t') {
+        return false;
+    }
+    let trimmed = body.trim();
+    !trimmed.is_empty() && has_error_or_exception_class(trimmed)
+}
+
+fn is_bare_syntax_error_bridge(line: &str) -> bool {
+    let (body, had_rank) = strip_rank_prefix(line);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_caret_line(line) {
+        return true;
+    }
+    body.starts_with("    ") || body.starts_with('\t') || (had_rank && body.starts_with("   "))
+}
+
+fn bare_syntax_error_follows(
+    chunks: &[LogChunkRecord],
+    chunk_idx: usize,
+    raw_lines: &[&str],
+    raw_idx: usize,
+) -> bool {
+    let start_line = raw_lines[raw_idx];
+    let check_rank = !start_line.trim().is_empty();
+    let start_tag = split_rank_prefix(start_line).map(|(tag, _)| tag);
+    let stream = chunks[chunk_idx].stream;
+    let mut checked = 0usize;
+
+    let check_candidate = |candidate: &str| -> Option<bool> {
+        let (body, _) = strip_rank_prefix(candidate);
+        if body.trim().is_empty() {
+            return None;
+        }
+        if check_rank {
+            let cand_tag = split_rank_prefix(candidate).map(|(tag, _)| tag);
+            if !same_rank_context(start_tag, cand_tag) {
+                return Some(false);
+            }
+        }
+        if is_bare_syntax_error_terminal(candidate) {
+            return Some(true);
+        }
+        if is_bare_syntax_error_bridge(candidate) {
+            return None;
+        }
+        Some(false)
+    };
+
+    for &candidate in raw_lines.iter().skip(raw_idx + 1) {
+        if checked >= BARE_SYNTAX_ERROR_LOOKAHEAD_LINES {
+            return false;
+        }
+        checked += 1;
+        if let Some(decision) = check_candidate(candidate) {
+            return decision;
+        }
+    }
+
+    for later in &chunks[chunk_idx + 1..] {
+        if later.stream != stream || later.content_text.is_empty() {
+            continue;
+        }
+        for candidate in later.content_text.lines() {
+            if checked >= BARE_SYNTAX_ERROR_LOOKAHEAD_LINES {
+                return false;
+            }
+            checked += 1;
+            if let Some(decision) = check_candidate(candidate) {
+                return decision;
+            }
+        }
+    }
+
+    false
+}
+
 fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
     let mut tiered = TieredSummaryLines {
         fatal_stderr: Vec::new(),
@@ -391,16 +473,26 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
             LogStream::Stderr => &mut in_traceback_stderr,
         };
         let mut prev_was_benign_stderr_warning = false;
+        let mut prev_was_benign_stderr_chatter = false;
         for (raw_idx, &raw_line) in raw_lines.iter().enumerate() {
             let (body, _) = strip_rank_prefix(raw_line);
             if body.trim().is_empty() {
-                *in_traceback = false;
+                if *in_traceback
+                    && !bare_syntax_error_follows(chunks, chunk_idx, &raw_lines, raw_idx)
+                {
+                    *in_traceback = false;
+                }
                 prev_was_benign_stderr_warning = false;
+                prev_was_benign_stderr_chatter = false;
                 continue;
             }
             let starts_tb = is_traceback_header(raw_line);
+            let starts_bare_syntax = !*in_traceback
+                && !starts_tb
+                && is_python_frame_file_line(raw_line)
+                && bare_syntax_error_follows(chunks, chunk_idx, &raw_lines, raw_idx);
             let direct_fatal = is_fatal_diagnostic_line(raw_line);
-            let is_fatal = if starts_tb {
+            let is_fatal = if starts_tb || starts_bare_syntax {
                 *in_traceback = true;
                 true
             } else if *in_traceback {
@@ -426,16 +518,25 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                 direct_fatal
             };
 
-            let is_benign_warning = if chunk.stream == LogStream::Stderr && !is_fatal {
-                is_benign_stderr_warning_line(raw_line)
-                    || (prev_was_benign_stderr_warning
-                        && (is_repeated_marker_line(raw_line)
-                            || body.starts_with("  ")
-                            || body.starts_with('\t')))
-            } else {
-                false
-            };
-            prev_was_benign_stderr_warning = is_benign_warning;
+            let is_anomaly = is_anomaly_diagnostic_line(raw_line);
+            let is_benign_warning_direct =
+                if chunk.stream == LogStream::Stderr && !is_fatal && !is_anomaly {
+                    is_benign_stderr_warning_line(raw_line)
+                        || (prev_was_benign_stderr_warning
+                            && (is_repeated_marker_line(raw_line)
+                                || body.starts_with("  ")
+                                || body.starts_with('\t')))
+                } else {
+                    false
+                };
+            let is_benign_warning = is_benign_warning_direct
+                || (chunk.stream == LogStream::Stderr
+                    && !is_fatal
+                    && !is_anomaly
+                    && (is_benign_stderr_info_or_progress_line(raw_line)
+                        || (prev_was_benign_stderr_chatter && is_repeated_marker_line(raw_line))));
+            prev_was_benign_stderr_warning = is_benign_warning_direct;
+            prev_was_benign_stderr_chatter = is_benign_warning;
 
             parsed_lines.push(ParsedChunkLine {
                 text: raw_line,
@@ -1410,6 +1511,73 @@ fn select_distilled_within_budget(
     (picked, chosen_bytes)
 }
 
+fn is_tqdm_bar_char(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '#' | '=' | '-' | '>' | '.' | '_' | '0'..='9' | '\u{2500}'..='\u{259F}'
+    )
+}
+
+fn is_tqdm_progress_bar_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = trimmed[search_from..].find("%|") {
+        let pos = search_from + rel;
+        if pos > 0 && bytes[pos - 1].is_ascii_digit() {
+            let mut d_start = pos;
+            while d_start > 0 && bytes[d_start - 1].is_ascii_digit() {
+                d_start -= 1;
+            }
+            let digit_len = pos - d_start;
+            let left_ok = d_start == 0
+                || bytes[d_start - 1].is_ascii_whitespace()
+                || matches!(bytes[d_start - 1], b':' | b'(' | b'[');
+            if (1..=3).contains(&digit_len) && left_ok {
+                let after_open = &trimmed[pos + 2..];
+                if let Some(close_bar) = after_open.find('|') {
+                    let bar = &after_open[..close_bar];
+                    if !bar.is_empty() && bar.chars().all(is_tqdm_bar_char) {
+                        return true;
+                    }
+                }
+            }
+        }
+        search_from = pos + 2;
+    }
+    false
+}
+
+fn is_benign_stderr_info_or_progress_line(line: &str) -> bool {
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_tqdm_progress_bar_line(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const INFO_DEBUG_PREFIXES: [&str; 6] =
+        ["info:", "debug:", "[info]", "[debug]", "info ", "debug "];
+    if INFO_DEBUG_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    const INFO_DEBUG_MARKERS: [&str; 6] = [
+        " - info - ",
+        " - debug - ",
+        " | info | ",
+        " | debug | ",
+        " [info] ",
+        " [debug] ",
+    ];
+    INFO_DEBUG_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 fn is_benign_stderr_warning_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1497,6 +1665,51 @@ fn is_stack_frame_or_continuation(line: &str) -> bool {
     digits > 0 && digits < bytes.len() && bytes[digits] == b':'
 }
 
+fn is_pytest_assertion_diff_line(body: &str) -> bool {
+    body.strip_prefix("E   ")
+        .or_else(|| body.strip_prefix("E\t"))
+        .is_some_and(|rest| !rest.trim().is_empty())
+}
+
+fn has_hydra_not_in_struct(lower: &str) -> bool {
+    let needle = "is not in struct";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let before = &lower[..pos];
+        if has_standalone_word(before, "key") || before.contains('\'') || before.contains('"') {
+            return true;
+        }
+        search_from = pos + needle.len();
+    }
+    false
+}
+
+fn has_hydra_config_load_error(lower: &str) -> bool {
+    (lower.starts_with("in '") || lower.starts_with("in \""))
+        && (lower.contains("could not find ") || lower.contains("could not load "))
+}
+
+fn is_gnu_make_fatal_line(lower: &str) -> bool {
+    if lower.starts_with("make: *** ") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("make[") {
+        let digits_end = consume_ascii_digits(rest.as_bytes(), 0);
+        if digits_end > 0 && rest[digits_end..].starts_with("]: *** ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_cmake_error_line(lower: &str) -> bool {
+    lower.starts_with("cmake error")
+        || lower.contains("cmake error:")
+        || lower.contains("cmake error at ")
+        || lower.contains("cmake error in ")
+}
+
 fn is_fatal_diagnostic_line(line: &str) -> bool {
     let (body, _) = strip_rank_prefix(line);
     let trimmed = body.trim();
@@ -1509,6 +1722,9 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
     if trimmed.starts_with("FAILED ") {
         return true;
     }
+    if is_pytest_assertion_diff_line(body) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let fatal_substrings = [
         "[siftrun] execution_error:",
@@ -1516,6 +1732,15 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
         "[siftrun] process exited silently",
         "[siftrun] terminated_by_signal",
         "ninja: build stopped",
+        "could not override ",
+        "hydra_full_error=1",
+        "undefined reference to ",
+        "cannot find -l",
+        "multiple definition of ",
+        "ld returned 1 exit status",
+        ": command not found",
+        "is not recognized as an internal or external command",
+        "no module named ",
         "cuda out of memory",
         "outofmemoryerror",
         "cuda error:",
@@ -1561,6 +1786,13 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
         if lower.contains(needle) {
             return true;
         }
+    }
+    if is_cmake_error_line(&lower)
+        || is_gnu_make_fatal_line(&lower)
+        || has_hydra_not_in_struct(&lower)
+        || has_hydra_config_load_error(&lower)
+    {
+        return true;
     }
     if has_standalone_word(&lower, "panic") {
         return true;
@@ -1800,7 +2032,7 @@ pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
             }
             let trimmed = phrase.trim();
             if !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric) {
-                terms.push(trimmed.to_ascii_lowercase());
+                terms.push(trimmed.to_lowercase());
             }
         } else {
             let mut token = String::new();
@@ -1810,7 +2042,7 @@ pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
             }
             let trimmed = token.trim();
             if !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric) {
-                terms.push(trimmed.to_ascii_lowercase());
+                terms.push(trimmed.to_lowercase());
             }
         }
     }
@@ -1858,6 +2090,7 @@ pub(crate) fn chunks_to_matching_line_views(
         return fallback_first_lines(chunks, max_lines, max_line_bytes);
     }
 
+    let has_non_ascii_terms = terms.iter().any(|term| !term.is_ascii());
     let mut per_chunk_lines: Vec<Vec<&str>> = Vec::with_capacity(chunks.len());
     let mut full_matches: Vec<SearchIndexedLine<'_>> = Vec::new();
     let mut partial_matches: Vec<SearchIndexedLine<'_>> = Vec::new();
@@ -1868,7 +2101,11 @@ pub(crate) fn chunks_to_matching_line_views(
             if line.trim().is_empty() {
                 continue;
             }
-            let lower = line.to_ascii_lowercase();
+            let lower = if has_non_ascii_terms {
+                line.to_lowercase()
+            } else {
+                line.to_ascii_lowercase()
+            };
             let score = terms
                 .iter()
                 .filter(|term| line_matches_search_term(&lower, term))
@@ -1982,11 +2219,33 @@ fn fallback_first_lines(
     lines
 }
 
-fn truncate_line_around_match(line: &str, terms: &[String], max_bytes: usize) -> String {
+fn map_lower_byte_offset_to_original(line: &str, lower_target_byte: usize) -> Option<usize> {
+    let mut lower_bytes = 0usize;
+    for (orig_byte_idx, ch) in line.char_indices() {
+        if lower_bytes >= lower_target_byte {
+            return Some(orig_byte_idx);
+        }
+        for lc in ch.to_lowercase() {
+            lower_bytes = lower_bytes.saturating_add(lc.len_utf8());
+        }
+    }
+    if lower_bytes >= lower_target_byte {
+        Some(line.len())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn truncate_line_around_match(line: &str, terms: &[String], max_bytes: usize) -> String {
     if line.len() <= max_bytes {
         return line.to_owned();
     }
-    let lower = line.to_ascii_lowercase();
+    let has_non_ascii_terms = terms.iter().any(|term| !term.is_ascii());
+    let lower = if has_non_ascii_terms {
+        line.to_lowercase()
+    } else {
+        line.to_ascii_lowercase()
+    };
     let earliest_match = terms.iter().filter_map(|term| {
         if let Some(pos) = lower.find(term.as_str()) {
             return Some(pos);
@@ -1996,10 +2255,25 @@ fn truncate_line_around_match(line: &str, terms: &[String], max_bytes: usize) ->
             .filter_map(|part| lower.find(part))
             .min()
     });
-    let Some(match_pos) = earliest_match.min() else {
+    let Some(lower_match_pos) = earliest_match.min() else {
         return truncate_utf8_bytes(line, max_bytes);
     };
+    let match_pos = if has_non_ascii_terms {
+        let Some(mapped) = map_lower_byte_offset_to_original(line, lower_match_pos) else {
+            return truncate_utf8_bytes(line, max_bytes);
+        };
+        mapped
+    } else {
+        lower_match_pos
+    };
+    if match_pos >= line.len() || !line.is_char_boundary(match_pos) {
+        return truncate_utf8_bytes(line, max_bytes);
+    }
     if match_pos.saturating_add(64) <= max_bytes {
+        return truncate_utf8_bytes(line, max_bytes);
+    }
+    let prefix = "...";
+    if max_bytes <= prefix.len() {
         return truncate_utf8_bytes(line, max_bytes);
     }
     let lead = max_bytes / 4;
@@ -2007,10 +2281,9 @@ fn truncate_line_around_match(line: &str, terms: &[String], max_bytes: usize) ->
     while start < line.len() && !line.is_char_boundary(start) {
         start += 1;
     }
-    if start == 0 {
+    if start == 0 || start >= line.len() {
         return truncate_utf8_bytes(line, max_bytes);
     }
-    let prefix = "...";
     let body_cap = max_bytes.saturating_sub(prefix.len());
     let slice = truncate_utf8_bytes(&line[start..], body_cap);
     format!("{prefix}{slice}")

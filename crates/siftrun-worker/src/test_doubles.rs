@@ -595,12 +595,17 @@ impl ExperimentStore for InMemoryStore {
         }
         let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
         let chunks = guard.chunks.get(exp_id).cloned().unwrap_or_default();
+        let has_non_ascii_terms = terms.iter().any(|term| !term.is_ascii());
         let matches = chunks
             .into_iter()
             .filter(|chunk| stream.is_none_or(|s| chunk.stream == s))
             .filter(|chunk| after_seq.is_none_or(|seq| chunk.seq > seq))
             .filter(|chunk| {
-                let lower = chunk.content_text.to_ascii_lowercase();
+                let lower = if has_non_ascii_terms {
+                    chunk.content_text.to_lowercase()
+                } else {
+                    chunk.content_text.to_ascii_lowercase()
+                };
                 terms
                     .iter()
                     .all(|term| line_matches_search_term(&lower, term))

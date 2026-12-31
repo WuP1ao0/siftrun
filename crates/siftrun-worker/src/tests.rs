@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siftrun_core::{
-    ArtifactRef, AuditMode, AuditRequest, AuditVerdict, ControlAction, CoreError, ENVELOPE_VERSION,
-    EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlData, ExpControlInput, ExpSubmitData,
-    ExpSubmitInput, ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric,
-    LogAndMetricsData, LogAndMetricsInput, LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE,
-    MAX_ENVELOPE_BYTES, MAX_WAIT_SECS, MetricQuery, MetricSpecialValue, NewExperiment, NewLogChunk,
-    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig,
-    WorkspaceId, WorkspaceStatusData, WorkspaceStatusInput,
+    ArtifactRef, AuditMode, AuditRequest, AuditVerdict, CompressionStats, ControlAction, CoreError,
+    ENVELOPE_VERSION, EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlData, ExpControlInput,
+    ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentStatus, ExperimentStore,
+    ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogQueryMode,
+    LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS, MetricQuery,
+    MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope,
+    StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId, WorkspaceStatusData,
+    WorkspaceStatusInput,
 };
 use tokio::sync::Notify;
 
@@ -21,7 +22,10 @@ use crate::config::{DEFAULT_MAX_RAW_ARTIFACT_BYTES, WorkerConfig};
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
 use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
-use crate::summary::strip_rank_prefix;
+use crate::summary::{
+    SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views, parse_search_terms,
+    strip_rank_prefix, truncate_line_around_match,
+};
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
     JsonCompactingLogProcessor, ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub,
@@ -6753,6 +6757,593 @@ fn worker_config_validate_rejects_raw_artifact_cap_below_1024() -> Result<(), Bo
             .with_max_raw_artifact_bytes(invalid_bytes);
         let err = invalid_cfg.validate();
         assert!(matches!(err, Err(CoreError::InvalidInput(_))));
+    }
+    Ok(())
+}
+
+fn distinct_teardown_lines(prefix: &str) -> Vec<String> {
+    const WORDS: [&str; 18] = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo",
+    ];
+    WORDS
+        .iter()
+        .map(|w| format!("{prefix} {w}_handle cleaned up"))
+        .collect()
+}
+
+fn make_chunk_record(
+    exp_id: &ExperimentId,
+    chunk_id: i64,
+    seq: u64,
+    stream: LogStream,
+    has_fatal_trace: bool,
+    content_text: String,
+) -> LogChunkRecord {
+    let line_count = content_text.lines().count();
+    let byte_len = content_text.len();
+    LogChunkRecord {
+        chunk_id,
+        exp_id: exp_id.clone(),
+        stream,
+        seq,
+        raw_bytes: byte_len,
+        compacted_bytes: byte_len,
+        raw_line_count: line_count,
+        compacted_line_count: line_count,
+        has_fatal_trace,
+        content_text,
+        artifact_ref: None,
+        created_at_ms: 1_700_000_400_000 + chunk_id,
+    }
+}
+
+fn assemble_summary_bounded_envelope(
+    exp_id: &ExperimentId,
+    chunks: &[LogChunkRecord],
+    line_limit: usize,
+) -> Result<(Vec<String>, usize), Box<dyn Error>> {
+    let raw_bytes: u64 = chunks
+        .iter()
+        .map(|c| u64::try_from(c.raw_bytes).unwrap_or(u64::MAX))
+        .sum();
+    let compacted_bytes: u64 = chunks
+        .iter()
+        .map(|c| u64::try_from(c.compacted_bytes).unwrap_or(u64::MAX))
+        .sum();
+    let has_fatal_trace = chunks.iter().any(|c| c.has_fatal_trace);
+    let compression = CompressionStats {
+        raw_bytes,
+        compacted_bytes,
+        compression_ratio: 0.0,
+        has_fatal_trace,
+    };
+    let output = assemble_summary(SummaryAssemblyInput {
+        exp_id,
+        compression: &compression,
+        chunks,
+        metric_records: &[],
+        artifact_ref: None,
+        line_limit,
+        metric_limit: 12,
+    });
+    let data = LogAndMetricsData {
+        exp_id: exp_id.clone(),
+        mode: LogQueryMode::Summary,
+        compression,
+        log_lines: output.log_lines.clone(),
+        metrics: output.metrics,
+        anomalies_detected: output.anomalies_detected,
+        artifact_ref: None,
+    };
+    let env = ResponseEnvelope::ok("log_and_metrics", RequestId::new("req_c13_summary")?, data);
+    let bounded = env.into_bounded_json();
+    let lines = output.log_lines.into_iter().map(|l| l.text).collect();
+    Ok((lines, bounded.len()))
+}
+
+#[test]
+fn summary_nontraceback_fatals_hydra_syntax_cmake_ld_make_and_pytest_survive_teardown()
+-> Result<(), Box<dyn Error>> {
+    let exp_hydra = ExperimentId::new("exp_c13_hydra")?;
+    let mut hydra_lines = vec![
+        "hydra initializing workspace config".to_owned(),
+        "Could not override 'model.hidden_size'.".to_owned(),
+        "To append to your config use +model.hidden_size=768".to_owned(),
+        "Key 'hidden_size' is not in struct".to_owned(),
+        "In 'config': Could not find 'model/resnet'".to_owned(),
+        "In \"train\": Could not load \"dataset/imagenet\"".to_owned(),
+        "Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.".to_owned(),
+    ];
+    hydra_lines.extend(distinct_teardown_lines("wrapper teardown"));
+    let hydra_chunk = make_chunk_record(
+        &exp_hydra,
+        1,
+        1,
+        LogStream::Stdout,
+        true,
+        format!("{}\n", hydra_lines.join("\n")),
+    );
+    let (hydra_out, hydra_bytes) =
+        assemble_summary_bounded_envelope(&exp_hydra, &[hydra_chunk], 12)?;
+    assert!(hydra_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        hydra_out
+            .iter()
+            .any(|l| l.contains("Could not override 'model.hidden_size'"))
+    );
+    assert!(
+        hydra_out
+            .iter()
+            .any(|l| l.contains("Key 'hidden_size' is not in struct"))
+    );
+    assert!(
+        hydra_out
+            .iter()
+            .any(|l| l.contains("In 'config': Could not find 'model/resnet'"))
+    );
+    assert!(
+        hydra_out
+            .iter()
+            .any(|l| l.contains("In \"train\": Could not load \"dataset/imagenet\""))
+    );
+    assert!(hydra_out.iter().any(|l| l.contains("HYDRA_FULL_ERROR=1")));
+
+    let exp_struct_fp = ExperimentId::new("exp_c13_struct_fp")?;
+    let mut struct_fp_lines = vec!["this option is not in struct mode".to_owned()];
+    struct_fp_lines.extend(distinct_teardown_lines("tail progress"));
+    let struct_fp_chunk = make_chunk_record(
+        &exp_struct_fp,
+        2,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", struct_fp_lines.join("\n")),
+    );
+    let (struct_fp_out, _) =
+        assemble_summary_bounded_envelope(&exp_struct_fp, &[struct_fp_chunk], 5)?;
+    assert!(
+        !struct_fp_out
+            .iter()
+            .any(|l| l.contains("is not in struct mode"))
+    );
+
+    let exp_syntax = ExperimentId::new("exp_c13_bare_syntax")?;
+    let mut syntax_lines = vec![
+        "starting python syntax precheck".to_owned(),
+        "  File \"models/rope.py\", line 42".to_owned(),
+        "    return q * cos + rotate_half(q) * sin(".to_owned(),
+        "                                         ^".to_owned(),
+        "SyntaxError: '(' was never closed".to_owned(),
+    ];
+    syntax_lines.extend(distinct_teardown_lines("postrun hook"));
+    let syntax_chunk = make_chunk_record(
+        &exp_syntax,
+        3,
+        1,
+        LogStream::Stdout,
+        true,
+        format!("{}\n", syntax_lines.join("\n")),
+    );
+    let (syntax_out, syntax_bytes) =
+        assemble_summary_bounded_envelope(&exp_syntax, &[syntax_chunk], 12)?;
+    assert!(syntax_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        syntax_out
+            .iter()
+            .any(|l| l.contains("File \"models/rope.py\", line 42"))
+    );
+    assert!(
+        syntax_out
+            .iter()
+            .any(|l| l.contains("return q * cos + rotate_half(q) * sin("))
+    );
+    assert!(
+        syntax_out
+            .iter()
+            .any(|l| l.contains("SyntaxError: '(' was never closed"))
+    );
+
+    let exp_syntax_cross = ExperimentId::new("exp_c13_bare_syntax_cross_chunk")?;
+    let cross_c1 = make_chunk_record(
+        &exp_syntax_cross,
+        4,
+        1,
+        LogStream::Stderr,
+        false,
+        "  File \"models/mlp.py\", line 18\n    x = 1\n".to_owned(),
+    );
+    let mut cross_tail = vec![
+        "    ^".to_owned(),
+        "IndentationError: unexpected indent".to_owned(),
+    ];
+    cross_tail.extend(distinct_teardown_lines("cleanup step"));
+    let cross_c2 = make_chunk_record(
+        &exp_syntax_cross,
+        5,
+        2,
+        LogStream::Stderr,
+        true,
+        format!("{}\n", cross_tail.join("\n")),
+    );
+    let (cross_out, cross_bytes) =
+        assemble_summary_bounded_envelope(&exp_syntax_cross, &[cross_c1, cross_c2], 6)?;
+    assert!(cross_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        cross_out
+            .iter()
+            .any(|l| l.contains("File \"models/mlp.py\", line 18"))
+    );
+    assert!(
+        cross_out
+            .iter()
+            .any(|l| l.contains("IndentationError: unexpected indent"))
+    );
+
+    let exp_syntax_blank = ExperimentId::new("exp_c13_bare_syntax_blank")?;
+    let mut blank_lines = vec![
+        "  File \"models/empty.py\", line 99".to_owned(),
+        String::new(),
+        "    ^".to_owned(),
+        "TabError: inconsistent use of tabs and spaces in indentation".to_owned(),
+    ];
+    blank_lines.extend(distinct_teardown_lines("blank teardown"));
+    let blank_chunk = make_chunk_record(
+        &exp_syntax_blank,
+        6,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", blank_lines.join("\n")),
+    );
+    let (blank_out, _) = assemble_summary_bounded_envelope(&exp_syntax_blank, &[blank_chunk], 6)?;
+    assert!(
+        blank_out
+            .iter()
+            .any(|l| l.contains("File \"models/empty.py\", line 99"))
+    );
+    assert!(blank_out.iter().any(|l| l.contains("TabError:")));
+
+    let exp_file_fp = ExperimentId::new("exp_c13_file_fp")?;
+    let mut file_fp_lines = vec![
+        "  File \"models/util.py\", line 10".to_owned(),
+        "    except ValueError:".to_owned(),
+        "      pass".to_owned(),
+        "normal continuation line".to_owned(),
+    ];
+    file_fp_lines.extend(distinct_teardown_lines("normal tail"));
+    let file_fp_chunk = make_chunk_record(
+        &exp_file_fp,
+        7,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", file_fp_lines.join("\n")),
+    );
+    let (file_fp_out, _) = assemble_summary_bounded_envelope(&exp_file_fp, &[file_fp_chunk], 4)?;
+    assert!(
+        !file_fp_out
+            .iter()
+            .any(|l| l.contains("File \"models/util.py\", line 10"))
+    );
+
+    let exp_cmake = ExperimentId::new("exp_c13_cmake_ld_make")?;
+    let mut cmake_lines = vec![
+        "configuring custom cuda extension".to_owned(),
+        "CMake Error at CMakeLists.txt:42 (find_package):".to_owned(),
+        "/usr/bin/ld: cannot find -lcudart: No such file or directory".to_owned(),
+        "ext.o: undefined reference to `cublasGemmEx'".to_owned(),
+        "ext.o: multiple definition of `launch_kernel'".to_owned(),
+        "collect2: ld returned 1 exit status".to_owned(),
+        "make[1]: *** [CMakeFiles/ext.dir/build.make:76: ext.o] Error 1".to_owned(),
+        "make: *** [Makefile:12: all] Error 2".to_owned(),
+        "bash: line 1: nvcc: command not found".to_owned(),
+        "'nvcc' is not recognized as an internal or external command".to_owned(),
+        "No module named 'flash_attn'".to_owned(),
+    ];
+    cmake_lines.extend(distinct_teardown_lines("build wrapper"));
+    let cmake_chunk = make_chunk_record(
+        &exp_cmake,
+        8,
+        1,
+        LogStream::Stdout,
+        true,
+        format!("{}\n", cmake_lines.join("\n")),
+    );
+    let (cmake_out, cmake_bytes) =
+        assemble_summary_bounded_envelope(&exp_cmake, &[cmake_chunk], 16)?;
+    assert!(cmake_bytes <= MAX_ENVELOPE_BYTES);
+    for expected in [
+        "CMake Error at CMakeLists.txt:42",
+        "cannot find -lcudart",
+        "undefined reference to",
+        "multiple definition of",
+        "ld returned 1 exit status",
+        "make[1]: *** ",
+        "make: *** ",
+        "nvcc: command not found",
+        "is not recognized as an internal or external command",
+        "No module named 'flash_attn'",
+    ] {
+        assert!(cmake_out.iter().any(|l| l.contains(expected)));
+    }
+
+    let exp_pytest = ExperimentId::new("exp_c13_pytest_assert")?;
+    let mut pytest_lines = vec![
+        "=================================== FAILURES ==================================="
+            .to_owned(),
+        ">       assert round(val_acc, 4) == 0.8500".to_owned(),
+        "E       assert 0.421 == 0.85".to_owned(),
+        "E\tassert expected_dim == actual_dim".to_owned(),
+    ];
+    for idx in 0..8u32 {
+        pytest_lines.push(format!("captured log section layer_{idx} verified"));
+    }
+    pytest_lines.push("FAILED tests/test_eval.py::test_accuracy - assert 0.421 == 0.85".to_owned());
+    pytest_lines.extend(distinct_teardown_lines("pytest fixture teardown"));
+    let pytest_chunk = make_chunk_record(
+        &exp_pytest,
+        9,
+        1,
+        LogStream::Stdout,
+        true,
+        format!("{}\n", pytest_lines.join("\n")),
+    );
+    let (pytest_out, pytest_bytes) =
+        assemble_summary_bounded_envelope(&exp_pytest, &[pytest_chunk], 12)?;
+    assert!(pytest_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(
+        pytest_out
+            .iter()
+            .any(|l| l.contains("E       assert 0.421 == 0.85"))
+    );
+    assert!(
+        pytest_out
+            .iter()
+            .any(|l| l.contains("E\tassert expected_dim == actual_dim"))
+    );
+    assert!(
+        pytest_out
+            .iter()
+            .any(|l| l.contains("FAILED tests/test_eval.py::test_accuracy"))
+    );
+
+    let exp_pytest_fp = ExperimentId::new("exp_c13_pytest_fp")?;
+    let mut pytest_fp_lines = vec![
+        "E: informational tag".to_owned(),
+        "Epoch 1/10 started".to_owned(),
+        "E single space note".to_owned(),
+        "E   ".to_owned(),
+    ];
+    pytest_fp_lines.extend(distinct_teardown_lines("later stdout"));
+    let pytest_fp_chunk = make_chunk_record(
+        &exp_pytest_fp,
+        10,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", pytest_fp_lines.join("\n")),
+    );
+    let (pytest_fp_out, _) =
+        assemble_summary_bounded_envelope(&exp_pytest_fp, &[pytest_fp_chunk], 4)?;
+    assert!(
+        !pytest_fp_out
+            .iter()
+            .any(|l| l.contains("E: informational tag") || l.contains("E single space note"))
+    );
+    Ok(())
+}
+
+#[test]
+fn summary_demotes_benign_stderr_info_debug_and_tqdm_below_anomaly_stdout_with_safety_guards()
+-> Result<(), Box<dyn Error>> {
+    let exp_id = ExperimentId::new("exp_c13_stderr_info_vs_nan")?;
+    let stderr_info = concat!(
+        "INFO:accelerate.utils.modeling:Loaded pretrained weights into ResNet50 backbone\n",
+        "INFO:transformers.tokenization_utils_base:loading file tokenizer.json from cache\n",
+        "INFO:transformers.configuration_utils:Model config LlamaConfig hidden_size=4096\n",
+        "INFO:datasets.builder:Using custom data configuration default-imagenet\n",
+        "INFO:datasets.info:Generating train split from cached arrow shards\n",
+        "INFO:torch.distributed.nn:Initialized single-node execution context on cuda\n",
+        "DEBUG:urllib3.connectionpool:Starting new HTTPS connection\n",
+        "[INFO] lightning.pytorch.utilities.rank_zero:GPU available: True (cuda), used: True\n",
+        "[DEBUG] timm.models._builder:Loading pretrained weights from huggingface hub\n",
+        "INFO 12-30 10:00:00 engine.py:42] Initialized worker pool\n",
+        "DEBUG 12-30 10:00:01 scheduler.py:18] Warmup cosine schedule active\n",
+        "2026-12-30 10:00:02 - hydra - INFO - Working directory set to outputs/run\n",
+        "2026-12-30 10:00:03 | DEBUG | train:88 | DataLoader prefetch ready\n",
+        "[2026-12-30 10:00:04] [INFO] Checkpoint monitor watching validation accuracy\n",
+        "[repeated 5x]\n",
+        "100%|██████████| 50/50 [00:05<00:00,  9.81it/s]\n",
+        " 45%|####      | 45/100 [00:02<00:03, 18.0it/s]\n",
+    );
+    let stdout_nan = concat!(
+        "Epoch 1 | Step 10 | train/loss: 1.4200\n",
+        "Epoch 1 | Step 20 | train/loss: NaN | grad_norm: inf\n",
+    );
+    let chunks = vec![
+        make_chunk_record(
+            &exp_id,
+            1,
+            1,
+            LogStream::Stderr,
+            false,
+            stderr_info.to_owned(),
+        ),
+        make_chunk_record(
+            &exp_id,
+            2,
+            2,
+            LogStream::Stdout,
+            false,
+            stdout_nan.to_owned(),
+        ),
+    ];
+
+    let (tight_lines, tight_bytes) = assemble_summary_bounded_envelope(&exp_id, &chunks, 2)?;
+    assert!(tight_bytes <= MAX_ENVELOPE_BYTES);
+    assert_eq!(tight_lines.len(), 2);
+    assert!(tight_lines[0].contains("train/loss: NaN | grad_norm: inf"));
+    assert!(tight_lines[1].contains("train/loss: 1.4200"));
+
+    let (full_lines, full_bytes) = assemble_summary_bounded_envelope(&exp_id, &chunks, 12)?;
+    assert!(full_bytes <= MAX_ENVELOPE_BYTES);
+    assert!(full_lines[0].contains("train/loss: NaN | grad_norm: inf"));
+    assert!(full_lines[1].contains("train/loss: 1.4200"));
+    assert!(full_lines.len() <= 4);
+
+    let exp_guard = ExperimentId::new("exp_c13_stderr_safety_guards")?;
+    let guarded_stderr = concat!(
+        "INFO:root:starting validation pass\n",
+        "  indented custom diagnostic must not be swallowed\n",
+        "custom untagged stderr failure notice\n",
+        "INFO: loss is NaN on rank 0\n",
+        "INFO: RuntimeError: illegal memory access\n",
+    );
+    let guarded_stdout = "Epoch 1 | Step 10 | train/loss: 0.9500\n";
+    let guarded_chunks = vec![
+        make_chunk_record(
+            &exp_guard,
+            3,
+            1,
+            LogStream::Stderr,
+            false,
+            guarded_stderr.to_owned(),
+        ),
+        make_chunk_record(
+            &exp_guard,
+            4,
+            2,
+            LogStream::Stdout,
+            false,
+            guarded_stdout.to_owned(),
+        ),
+    ];
+
+    let (guard_lines, guard_bytes) =
+        assemble_summary_bounded_envelope(&exp_guard, &guarded_chunks, 4)?;
+    assert!(guard_bytes <= MAX_ENVELOPE_BYTES);
+    assert_eq!(guard_lines.len(), 4);
+    assert!(guard_lines[0].contains("INFO: RuntimeError: illegal memory access"));
+    assert!(
+        guard_lines
+            .iter()
+            .any(|l| l.contains("indented custom diagnostic must not be swallowed"))
+    );
+    assert!(
+        guard_lines
+            .iter()
+            .any(|l| l.contains("custom untagged stderr failure notice"))
+    );
+    assert!(
+        guard_lines
+            .iter()
+            .any(|l| l.contains("INFO: loss is NaN on rank 0"))
+    );
+    assert!(!guard_lines.iter().any(|l| l.contains("train/loss: 0.9500")));
+    Ok(())
+}
+
+#[test]
+fn search_unicode_case_folding_parity_and_safe_truncation_around_match()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(parse_search_terms("ÜBUNG"), vec!["übung".to_owned()]);
+    assert_eq!(
+        parse_search_terms("验证集准确率"),
+        vec!["验证集准确率".to_owned()]
+    );
+
+    let exp_id = ExperimentId::new("exp_c13_unicode_search")?;
+    let mut lines: Vec<String> = distinct_teardown_lines("warmup prelude")
+        .into_iter()
+        .take(15)
+        .collect();
+    lines.push("checkpoint übung_eval_pass 验证集准确率=91.2% sentinel_ok".to_owned());
+    lines.push("final evaluation complete".to_owned());
+    let content = format!("{}\n", lines.join("\n"));
+    let chunk = make_chunk_record(&exp_id, 1, 1, LogStream::Stdout, false, content.clone());
+
+    let upper_views = chunks_to_matching_line_views(std::slice::from_ref(&chunk), "ÜBUNG", 5, 256);
+    assert!(!upper_views.is_empty());
+    assert!(upper_views[0].text.contains("übung_eval_pass"));
+
+    let cjk_views =
+        chunks_to_matching_line_views(std::slice::from_ref(&chunk), "验证集准确率", 5, 256);
+    assert!(!cjk_views.is_empty());
+    assert!(cjk_views[0].text.contains("验证集准确率=91.2%"));
+
+    let temp = TempWorkspace::new("unicode_search_runtime")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8701)));
+    let clock = Arc::new(FakeClock::new(1_700_000_410_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+    seed_experiment_for_summary_test(&store, &exp_id, "unicode_search")?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: 17,
+        compacted_line_count: 17,
+        has_fatal_trace: false,
+        content_text: content,
+        artifact_ref: None,
+        created_at_ms: 1_700_000_410_001,
+    })?;
+    let rt_env = runtime.query_log_and_metrics(
+        RequestId::new("req_c13_unicode_rt")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Search,
+            query: Some("ÜBUNG".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert_eq!(rt_env.status, EnvelopeStatus::Ok);
+    let rt_data = rt_env.data.as_ref().ok_or("missing unicode search data")?;
+    assert!(!rt_data.log_lines.is_empty());
+    assert!(rt_data.log_lines[0].text.contains("übung_eval_pass"));
+    assert!(rt_env.into_bounded_json().len() <= MAX_ENVELOPE_BYTES);
+
+    let expanding_prefix = "İ".repeat(160);
+    let long_dotted_i = format!("{expanding_prefix} tail übung_eval_pass suffix_end");
+    let terms_uebung = parse_search_terms("ÜBUNG");
+    let clipped_dotted_i = truncate_line_around_match(&long_dotted_i, &terms_uebung, 120);
+    assert!(clipped_dotted_i.len() <= 120);
+    assert!(clipped_dotted_i.contains("übung_eval_pass"));
+
+    let shrinking_prefix = "ẞ".repeat(120);
+    let long_sharp_s = format!("{shrinking_prefix} tail übung_eval_pass suffix_end");
+    let clipped_sharp_s = truncate_line_around_match(&long_sharp_s, &terms_uebung, 120);
+    assert!(clipped_sharp_s.len() <= 120);
+    assert!(clipped_sharp_s.contains("übung_eval_pass"));
+
+    let mixed_long = format!(
+        "{}{}{}{} 验证集准确率=91.2% ß İ übung_eval_pass {}",
+        "İ".repeat(40),
+        "ß".repeat(40),
+        "ẞ".repeat(40),
+        "训练日志".repeat(30),
+        "结尾".repeat(30)
+    );
+    for query in ["ÜBUNG", "验证集准确率", "ß", "İ"] {
+        let terms = parse_search_terms(query);
+        for max_bytes in [2usize, 16, 64, 120, 200] {
+            let truncated = truncate_line_around_match(&mixed_long, &terms, max_bytes);
+            assert!(truncated.len() <= max_bytes);
+        }
     }
     Ok(())
 }
