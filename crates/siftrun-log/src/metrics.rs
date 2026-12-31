@@ -1596,19 +1596,7 @@ fn try_extract_multiword_metric_line(
     {
         return None;
     }
-    let (raw_lhs, raw_rhs) = if let Some((l, r)) = line.split_once(':') {
-        if line.contains('=') || r.contains(':') {
-            return None;
-        }
-        (l, r)
-    } else if let Some((l, r)) = line.split_once('=') {
-        if r.contains('=') {
-            return None;
-        }
-        (l, r)
-    } else {
-        return None;
-    };
+    let (raw_lhs, raw_rhs) = split_multiword_metric_kv(line)?;
     let rhs = raw_rhs.trim();
     if rhs.is_empty() {
         return None;
@@ -1632,7 +1620,7 @@ fn try_extract_multiword_metric_line(
         return None;
     }
 
-    let normalized = normalize_labeled_unit_metric_name(lhs)?;
+    let normalized = normalize_multiword_metric_name(&words)?;
     if is_ignored_key(&normalized) || is_step_key(&normalized) || is_epoch_key(&normalized) {
         return Some(Vec::new());
     }
@@ -1646,7 +1634,7 @@ fn try_extract_multiword_metric_line(
     }
 
     let last_lower = words[words.len() - 1].to_ascii_lowercase();
-    if !is_multiword_ml_head_noun(&last_lower) {
+    if !is_multiword_ml_head_token(&last_lower) {
         return None;
     }
 
@@ -1659,6 +1647,183 @@ fn try_extract_multiword_metric_line(
     }
 
     Some(vec![build_metric(normalized, None, banner_epoch, parsed)])
+}
+
+fn split_multiword_metric_kv(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut eq_pos: Option<usize> = None;
+    let mut colon_count = 0usize;
+    let mut first_colon = 0usize;
+    let mut second_colon = 0usize;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            if eq_pos.is_some() {
+                return None;
+            }
+            eq_pos = Some(idx);
+        } else if b == b':' {
+            colon_count += 1;
+            if colon_count == 1 {
+                first_colon = idx;
+            } else if colon_count == 2 {
+                second_colon = idx;
+            } else {
+                return None;
+            }
+        }
+    }
+
+    if let Some(eq) = eq_pos {
+        let lhs = &line[..eq];
+        let rhs = &line[eq + 1..];
+        if colon_count == 0 {
+            return Some((lhs, rhs));
+        }
+        if colon_count == 1 && first_colon < eq && lhs_ends_with_at_iou_range(lhs.trim_end()) {
+            return Some((lhs, rhs));
+        }
+        return None;
+    }
+
+    match colon_count {
+        1 => Some((&line[..first_colon], &line[first_colon + 1..])),
+        2 => {
+            let lhs = &line[..second_colon];
+            if lhs_ends_with_at_iou_range(lhs.trim_end()) {
+                Some((lhs, &line[second_colon + 1..]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lhs_ends_with_at_iou_range(lhs: &str) -> bool {
+    let Some(last_word) = lhs.split_ascii_whitespace().next_back() else {
+        return false;
+    };
+    let Some((_, threshold)) = last_word.split_once('@') else {
+        return false;
+    };
+    let Some((low, high)) = threshold.split_once(':') else {
+        return false;
+    };
+    is_iou_threshold_token(low) && is_iou_threshold_token(high)
+}
+
+fn is_valid_multiword_at_threshold(threshold: &str) -> bool {
+    if let Some((low, high)) = threshold.split_once(':') {
+        is_iou_threshold_token(low) && is_iou_threshold_token(high)
+    } else {
+        is_iou_threshold_token(threshold)
+    }
+}
+
+fn normalize_multiword_metric_name(words: &[&str]) -> Option<String> {
+    if !(2..=4).contains(&words.len()) {
+        return None;
+    }
+    if !words[0].as_bytes()[0].is_ascii_alphabetic() || is_labeled_unit_forbidden_lead(words[0]) {
+        return None;
+    }
+
+    let total_len: usize = words.iter().map(|w| w.len() + 1).sum();
+    let mut out = String::with_capacity(total_len);
+    let mut prev_underscore = false;
+    let last_idx = words.len() - 1;
+
+    for (idx, &word) in words.iter().enumerate() {
+        let bytes = word.as_bytes();
+        if bytes.is_empty()
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || word.contains("..")
+            || looks_like_error_key(word)
+        {
+            return None;
+        }
+        if idx > 0 && !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+        if idx == last_idx
+            && let Some((stem, threshold)) = word.split_once('@')
+        {
+            let stem_bytes = stem.as_bytes();
+            if stem_bytes.is_empty()
+                || !stem_bytes[0].is_ascii_alphanumeric()
+                || !stem_bytes[stem_bytes.len() - 1].is_ascii_alphanumeric()
+                || !is_valid_multiword_at_threshold(threshold)
+            {
+                return None;
+            }
+            for &b in stem_bytes {
+                if b.is_ascii_alphanumeric() {
+                    out.push(b.to_ascii_lowercase() as char);
+                    prev_underscore = false;
+                } else if matches!(b, b'-' | b'_') {
+                    if !prev_underscore && !out.is_empty() {
+                        out.push('_');
+                        prev_underscore = true;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            while out.ends_with('_') {
+                out.pop();
+            }
+            out.push('@');
+            out.push_str(threshold);
+            prev_underscore = false;
+            continue;
+        }
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() || b == b'.' {
+                out.push(b.to_ascii_lowercase() as char);
+                prev_underscore = false;
+            } else if matches!(b, b'-' | b'_') {
+                if !prev_underscore && !out.is_empty() {
+                    out.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.len() < 2 || out.len() > 64 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_multiword_ml_head_token(last_lower: &str) -> bool {
+    if is_multiword_ml_head_noun(last_lower) {
+        return true;
+    }
+    if let Some((stem, threshold)) = last_lower.split_once('@') {
+        return (is_multiword_ml_head_noun(stem) || matches!(stem, "pass" | "hits" | "top"))
+            && is_valid_multiword_at_threshold(threshold);
+    }
+    if let Some((stem, suffix)) = last_lower.split_once('-') {
+        if !(1..=8).contains(&suffix.len()) || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        if is_multiword_ml_head_noun(stem) {
+            return true;
+        }
+        if stem == "top" && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_multiword_forbidden_prose_lead(first_lower: &str) -> bool {

@@ -489,8 +489,13 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'%' if is_curl_progress_header_1(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<PKG_DOWNLOAD>");
         }
-        b'+' if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) => {
-            return Some("<UV_INSTALL>");
+        b'+' if !contains_build_error_keyword(bytes) => {
+            if is_uv_install_package_line(trimmed) {
+                return Some("<UV_INSTALL>");
+            }
+            if is_mamba_txn_row_line(trimmed) {
+                return Some("<MAMBA_TXN>");
+            }
         }
         b'-' => {
             if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) {
@@ -545,6 +550,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             if trimmed.starts_with("extracting: ") && !contains_build_error_keyword(bytes) {
                 return Some("<EXTRACT_PKG>");
             }
+            if is_cloud_shard_sync_line(trimmed) {
+                return Some("<CLOUD_SYNC>");
+            }
         }
         b'R' => {
             if trimmed.starts_with("Requirement already satisfied:") {
@@ -552,6 +560,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             }
             if is_git_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
                 return Some("<GIT_PROGRESS>");
+            }
+            if is_cloud_shard_sync_line(trimmed) {
+                return Some("<CLOUD_SYNC>");
             }
         }
         b'C' => {
@@ -569,6 +580,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             }
             if is_git_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
                 return Some("<GIT_PROGRESS>");
+            }
+            if is_cloud_shard_sync_line(trimmed) {
+                return Some("<CLOUD_SYNC>");
             }
         }
         b'D' => {
@@ -594,6 +608,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             }
             if is_git_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
                 return Some("<GIT_PROGRESS>");
+            }
+            if is_cloud_shard_sync_line(trimmed) {
+                return Some("<CLOUD_SYNC>");
             }
         }
         b'P' if trimmed.starts_with("Preparing to unpack ")
@@ -734,6 +751,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
                 return Some("<TEST_PASS>");
             }
         }
+        b'u' if is_cloud_shard_sync_line(trimmed) => {
+            return Some("<CLOUD_SYNC>");
+        }
         b'w' => {
             if trimmed.starts_with("warnings.warn(") {
                 return Some("<LIB_WARNING_CALL>");
@@ -790,6 +810,8 @@ fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
             | "<NN_MODULE_LAYER>"
             | "<HF_LOGGER_INFO>"
             | "<TORCH_CPP_INFO>"
+            | "<CLOUD_SYNC>"
+            | "<MAMBA_TXN>"
     )
 }
 
@@ -1668,6 +1690,137 @@ fn is_uv_install_package_line(trimmed: &str) -> bool {
         && ver
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!'))
+}
+
+fn is_cloud_shard_sync_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if contains_build_error_keyword(bytes)
+        || contains_alnum_word_ci(bytes, b"error")
+        || contains_ascii_ci(bytes, b"denied")
+        || contains_ascii_ci(bytes, b"timeout")
+    {
+        return false;
+    }
+    (trimmed.starts_with("download: s3://") && trimmed.contains(" to "))
+        || (trimmed.starts_with("upload: ") && trimmed.contains(" to s3://"))
+        || trimmed.starts_with("Copying gs://")
+}
+
+fn is_mamba_txn_row_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("+ ") else {
+        return false;
+    };
+    let bytes = trimmed.as_bytes();
+    if contains_build_error_keyword(bytes)
+        || contains_alnum_word_ci(bytes, b"error")
+        || contains_ascii_ci(bytes, b"conflict")
+    {
+        return false;
+    }
+
+    let mut count = 0usize;
+    let mut first = "";
+    let mut second = "";
+    let mut prev = "";
+    let mut last = "";
+
+    for field in rest.split_ascii_whitespace() {
+        if count == 0 {
+            if !is_mamba_pkg_token(field) {
+                return false;
+            }
+            first = field;
+        } else if count == 1 {
+            if !is_mamba_version_token(field) {
+                return false;
+            }
+            second = field;
+        } else if !is_mamba_table_field_token(field) {
+            return false;
+        }
+        prev = last;
+        last = field;
+        count += 1;
+    }
+
+    if count < 4 || first.is_empty() || second.is_empty() {
+        return false;
+    }
+
+    (is_mamba_numeric(prev) && is_mamba_size_unit(last)) || is_mamba_joined_size(last)
+}
+
+fn is_mamba_pkg_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_mamba_version_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().any(u8::is_ascii_digit)
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn is_mamba_table_field_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+'))
+}
+
+fn is_mamba_numeric(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > 12 {
+        return false;
+    }
+    let mut dot_pos: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_digit() {
+            continue;
+        }
+        if b == b'.' && dot_pos.is_none() {
+            dot_pos = Some(idx);
+            continue;
+        }
+        return false;
+    }
+    match dot_pos {
+        None => true,
+        Some(pos) => pos > 0 && pos + 1 < bytes.len(),
+    }
+}
+
+fn is_mamba_size_unit(token: &str) -> bool {
+    token.eq_ignore_ascii_case("b")
+        || token.eq_ignore_ascii_case("kb")
+        || token.eq_ignore_ascii_case("mb")
+        || token.eq_ignore_ascii_case("gb")
+        || token.eq_ignore_ascii_case("tb")
+        || token.eq_ignore_ascii_case("kib")
+        || token.eq_ignore_ascii_case("mib")
+        || token.eq_ignore_ascii_case("gib")
+        || token.eq_ignore_ascii_case("tib")
+}
+
+fn is_mamba_joined_size(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut split = 0usize;
+    while split < bytes.len() && (bytes[split].is_ascii_digit() || bytes[split] == b'.') {
+        split += 1;
+    }
+    split > 0
+        && split < bytes.len()
+        && is_mamba_numeric(&token[..split])
+        && is_mamba_size_unit(&token[split..])
 }
 
 fn is_pytest_passing_line(trimmed: &str) -> bool {

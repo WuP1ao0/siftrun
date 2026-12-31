@@ -261,6 +261,8 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         || trimmed == "Execution halted"
         || trimmed == "SystemExit"
         || trimmed.starts_with("SystemExit:")
+        || trimmed == "KeyboardInterrupt"
+        || trimmed.starts_with("KeyboardInterrupt:")
         || trimmed.starts_with("I couldn't open database file ")
         || trimmed.starts_with("I couldn't open file name ")
         || trimmed.starts_with("Latexmk: Errors,")
@@ -292,6 +294,13 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
 
     while i < limit {
         let b0 = bytes[i];
+        if b0 == b'4' {
+            if starts_with_ascii_ci(&bytes[i..], b"429 too many requests") {
+                return LineDiagnosticKind::Fatal;
+            }
+            i += 1;
+            continue;
+        }
         if b0 < b'A' {
             i += 1;
             continue;
@@ -376,6 +385,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'c', b'u') => {
                 if starts_with_ascii_ci(rest, b"cuda out of memory")
                     || starts_with_ascii_ci(rest, b"cuda error:")
+                    || starts_with_ascii_ci(rest, b"cuda driver version is insufficient")
                     || starts_with_ascii_ci(rest, b"cublas_status_")
                     || starts_with_ascii_ci(rest, b"cudnn_status_")
                 {
@@ -402,6 +412,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     || starts_with_ascii_ci(rest, b"cannot find -l")
                     || starts_with_ascii_ci(rest, b"cannot find zipfile directory")
                     || starts_with_ascii_ci(rest, b"cannot allocate memory")
+                    || starts_with_ascii_ci(rest, b"cannot access gated repo")
                     || (starts_with_ascii_ci(rest, b"can't open file '")
                         && i >= 2
                         && bytes[i - 2] == b':'
@@ -509,6 +520,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'f', b'l') => {
                 if matches_standalone_word_at(bytes, i, b"floating point exception") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'f', b'o') => {
+                if starts_with_ascii_ci(rest, b"found no nvidia driver on your system") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
