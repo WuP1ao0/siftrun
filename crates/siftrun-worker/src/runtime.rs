@@ -21,6 +21,7 @@ use siftrun_core::{
 use tokio::sync::Notify;
 
 use crate::config::WorkerConfig;
+use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
 use crate::summary::{
     SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_METRIC_SCAN_LIMIT, SummaryAssemblyInput,
@@ -86,6 +87,7 @@ struct StreamingLogSink {
     raw_file: Mutex<Option<BufWriter<std::fs::File>>>,
     stdout_coalescer: Mutex<StreamCoalescer>,
     stderr_coalescer: Mutex<StreamCoalescer>,
+    metric_dedup: Mutex<CrossChunkMetricDedup>,
     seq: AtomicU64,
 }
 
@@ -115,6 +117,7 @@ impl StreamingLogSink {
                 framing.flush_bytes,
                 framing.flush_interval_ms,
             )),
+            metric_dedup: Mutex::new(CrossChunkMetricDedup::new()),
             seq: AtomicU64::new(1),
         }
     }
@@ -146,6 +149,12 @@ impl StreamingLogSink {
         }
         let processed = self.log_processor.process_chunk(stream, bytes);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let filtered_metrics = if processed.extracted_metrics.is_empty() {
+            Vec::new()
+        } else {
+            let mut guard = lock_unpoisoned(&self.metric_dedup);
+            guard.filter_batch(processed.extracted_metrics)
+        };
         let new_chunk = NewLogChunk {
             exp_id: self.exp_id.clone(),
             stream: processed.stream,
@@ -160,10 +169,10 @@ impl StreamingLogSink {
             created_at_ms: now_ms,
         };
         let _ = self.store.append_log_chunk(&new_chunk);
-        if !processed.extracted_metrics.is_empty() {
-            let _ =
-                self.store
-                    .record_metrics(&self.exp_id, seq, now_ms, &processed.extracted_metrics);
+        if !filtered_metrics.is_empty() {
+            let _ = self
+                .store
+                .record_metrics(&self.exp_id, seq, now_ms, &filtered_metrics);
         }
     }
 

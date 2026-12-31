@@ -234,6 +234,7 @@ struct StoreState {
 
 pub(crate) struct InMemoryStore {
     state: Mutex<StoreState>,
+    record_metrics_calls: AtomicU64,
 }
 
 impl InMemoryStore {
@@ -245,7 +246,12 @@ impl InMemoryStore {
                 next_metric_id: 1,
                 ..StoreState::default()
             }),
+            record_metrics_calls: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn record_metrics_call_count(&self) -> u64 {
+        self.record_metrics_calls.load(Ordering::Relaxed)
     }
 }
 
@@ -581,6 +587,7 @@ impl ExperimentStore for InMemoryStore {
         recorded_at_ms: i64,
         metrics: &[ExtractedMetric],
     ) -> Result<(), CoreError> {
+        self.record_metrics_calls.fetch_add(1, Ordering::Relaxed);
         let mut guard = lock_guard(&self.state);
         let mut next_id = guard.next_metric_id;
         let entry = guard.metrics.entry(exp_id.clone()).or_default();
@@ -711,6 +718,13 @@ impl ExperimentStore for InMemoryStore {
 }
 
 #[derive(Clone)]
+pub(crate) struct FakeRouteOutcome {
+    pub(crate) chunks: Vec<(LogStream, Vec<u8>)>,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) os_pid: Option<u32>,
+}
+
+#[derive(Clone)]
 pub(crate) enum FakeExecBehavior {
     Complete {
         chunks: Vec<(LogStream, Vec<u8>)>,
@@ -726,6 +740,16 @@ pub(crate) enum FakeExecBehavior {
     WaitForCancel {
         started: Arc<Notify>,
         os_pid: u32,
+    },
+    BurstThenWaitForCancel {
+        burst_chunks: Vec<(LogStream, Vec<u8>)>,
+        burst_sent: Arc<Notify>,
+        post_cancel_chunks: Vec<(LogStream, Vec<u8>)>,
+        os_pid: u32,
+    },
+    RoutedByEnv {
+        env_key: String,
+        routes: HashMap<String, FakeRouteOutcome>,
     },
     TimedOut {
         os_pid: Option<u32>,
@@ -781,6 +805,38 @@ impl FakeExecutor {
         }
     }
 
+    pub(crate) fn burst_then_wait_for_cancel(
+        burst_chunks: Vec<(LogStream, Vec<u8>)>,
+        burst_sent: Arc<Notify>,
+        post_cancel_chunks: Vec<(LogStream, Vec<u8>)>,
+        os_pid: u32,
+    ) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::BurstThenWaitForCancel {
+                burst_chunks,
+                burst_sent,
+                post_cancel_chunks,
+                os_pid,
+            },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn routed_by_env(
+        env_key: impl Into<String>,
+        routes: HashMap<String, FakeRouteOutcome>,
+    ) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::RoutedByEnv {
+                env_key: env_key.into(),
+                routes,
+            },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
     pub(crate) fn timed_out(os_pid: Option<u32>) -> Self {
         Self {
             target_kind: ExecTargetKind::Local,
@@ -801,12 +857,13 @@ impl CommandExecutor for FakeExecutor {
 
     fn execute<'a>(
         &'a self,
-        _request: &'a ExecRequest,
+        request: &'a ExecRequest,
         cancel: CancelToken,
         sink: Arc<dyn LogStreamSink>,
     ) -> Pin<Box<dyn Future<Output = Result<ExecOutcome, CoreError>> + Send + 'a>> {
         self.invocations.fetch_add(1, Ordering::Relaxed);
         let behavior = self.behavior.clone();
+        let request_env = request.env.clone();
         Box::pin(async move {
             match behavior {
                 FakeExecBehavior::Complete {
@@ -859,6 +916,48 @@ impl CommandExecutor for FakeExecutor {
                         os_pid: Some(os_pid),
                         termination: ExecTermination::Cancelled,
                         duration_ms: 25,
+                    })
+                }
+                FakeExecBehavior::BurstThenWaitForCancel {
+                    burst_chunks,
+                    burst_sent,
+                    post_cancel_chunks,
+                    os_pid,
+                } => {
+                    sink.on_pid(os_pid);
+                    for (stream, bytes) in burst_chunks {
+                        sink.on_chunk(stream, &bytes);
+                    }
+                    burst_sent.notify_waiters();
+                    cancel.cancelled().await;
+                    for (stream, bytes) in post_cancel_chunks {
+                        sink.on_chunk(stream, &bytes);
+                    }
+                    Ok(ExecOutcome {
+                        exit_code: None,
+                        os_pid: Some(os_pid),
+                        termination: ExecTermination::Cancelled,
+                        duration_ms: 25,
+                    })
+                }
+                FakeExecBehavior::RoutedByEnv { env_key, routes } => {
+                    let route_val = request_env.get(&env_key).ok_or_else(|| {
+                        CoreError::InvalidInput(format!("missing route env key: {env_key}"))
+                    })?;
+                    let outcome = routes.get(route_val).ok_or_else(|| {
+                        CoreError::InvalidInput(format!("unknown route env value: {route_val}"))
+                    })?;
+                    if let Some(pid) = outcome.os_pid {
+                        sink.on_pid(pid);
+                    }
+                    for (stream, bytes) in &outcome.chunks {
+                        sink.on_chunk(*stream, bytes);
+                    }
+                    Ok(ExecOutcome {
+                        exit_code: outcome.exit_code,
+                        os_pid: outcome.os_pid,
+                        termination: ExecTermination::Completed,
+                        duration_ms: 15,
                     })
                 }
                 FakeExecBehavior::TimedOut { os_pid } => {
@@ -1230,5 +1329,82 @@ impl ExperimentStore for ObservingTerminalStore {
 
     fn workspace_counts(&self, workspace_id: &WorkspaceId) -> Result<StatusCounts, CoreError> {
         self.inner.workspace_counts(workspace_id)
+    }
+}
+
+pub(crate) struct UncoordMetricLogProcessor;
+
+impl UncoordMetricLogProcessor {
+    fn parse_scalar_and_unit(raw: &str) -> Option<(f64, Option<String>)> {
+        match raw {
+            "NaN" | "nan" => return Some((f64::NAN, None)),
+            "inf" | "+inf" | "Infinity" => return Some((f64::INFINITY, None)),
+            "-inf" | "-Infinity" => return Some((f64::NEG_INFINITY, None)),
+            _ => {}
+        }
+        if let Some(num) = raw.strip_suffix("ms") {
+            return num.parse::<f64>().ok().map(|v| (v, Some("ms".to_owned())));
+        }
+        if let Some(num) = raw.strip_suffix('s') {
+            return num.parse::<f64>().ok().map(|v| (v, Some("s".to_owned())));
+        }
+        raw.parse::<f64>().ok().map(|v| (v, None))
+    }
+}
+
+impl LogProcessor for UncoordMetricLogProcessor {
+    fn process_chunk(&self, stream: LogStream, raw: &[u8]) -> ProcessedLogChunk {
+        let text = String::from_utf8_lossy(raw);
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let raw_line_count = raw_lines.len();
+        let mut metrics = Vec::new();
+        let mut has_fatal_trace = false;
+
+        for line in &raw_lines {
+            let trimmed = line.trim();
+            if trimmed.contains("Traceback")
+                || trimmed.contains("RuntimeError")
+                || trimmed.contains("OutOfMemoryError")
+            {
+                has_fatal_trace = true;
+            }
+            let mut line_step: Option<i64> = None;
+            let mut line_epoch: Option<i64> = None;
+            for token in trimmed.split_whitespace() {
+                if let Some((key, val)) = token.split_once('=') {
+                    if key == "step" {
+                        line_step = val.parse::<i64>().ok();
+                    } else if key == "epoch" {
+                        line_epoch = val.parse::<i64>().ok();
+                    }
+                }
+            }
+            for token in trimmed.split_whitespace() {
+                if let Some((key, val)) = token.split_once('=')
+                    && matches!(
+                        key,
+                        "latency" | "cache_hit" | "loss" | "acc" | "val_acc" | "grad_norm"
+                    )
+                    && let Some((num, unit)) = Self::parse_scalar_and_unit(val)
+                {
+                    metrics.push(ExtractedMetric::from_f64(
+                        key, line_step, line_epoch, num, unit, false,
+                    ));
+                }
+            }
+        }
+
+        let compacted_text = raw_lines.join("\n");
+        let compacted_bytes = compacted_text.len();
+        ProcessedLogChunk {
+            stream,
+            compacted_text,
+            raw_bytes: raw.len(),
+            compacted_bytes,
+            raw_line_count,
+            compacted_line_count: raw_line_count,
+            has_fatal_trace,
+            extracted_metrics: metrics,
+        }
     }
 }

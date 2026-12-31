@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
 use std::path::PathBuf;
@@ -11,18 +11,19 @@ use siftrun_core::{
     ExperimentStatus, ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput,
     LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MetricQuery,
     MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope,
-    StatusTransition, WorkspaceConfig, WorkspaceId, WorkspaceStatusInput,
+    StatusTransition, WorkspaceConfig, WorkspaceId, WorkspaceStatusData, WorkspaceStatusInput,
 };
 use tokio::sync::Notify;
 
 use crate::auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAuditor};
 use crate::config::WorkerConfig;
+use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
 use crate::runtime::{WorkerRuntime, executors_from_iter};
 use crate::test_doubles::{
-    FakeClock, FakeExecutor, FakeLogProcessor, InMemoryStore, JsonCompactingLogProcessor,
-    ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub, UnavailableAuditorStub,
-    WarningAuditorStub,
+    FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
+    JsonCompactingLogProcessor, ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub,
+    UnavailableAuditorStub, UncoordMetricLogProcessor, WarningAuditorStub,
 };
 
 struct TempWorkspace {
@@ -1941,4 +1942,669 @@ fn search_mode_long_chunk_returns_matching_lines_first_within_limit_and_4kb_budg
     assert!(!phrase_data.log_lines.is_empty());
     assert!(phrase_data.log_lines[0].text.contains("CUDA out of memory"));
     Ok(())
+}
+
+#[test]
+fn cross_chunk_dedup_persists_constant_uncoordinated_metrics_once_and_preserves_changes_and_coords()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("cross_chunk_dedup")?;
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_110_000));
+
+        let mut constant_chunks = Vec::new();
+        for idx in 1..=25u32 {
+            let line = format!(
+                "[rank0]: heartbeat iter={idx:03} pad={} latency=1.2ms cache_hit=0.99\n",
+                "x".repeat(80)
+            );
+            constant_chunks.push((LogStream::Stdout, line.into_bytes()));
+        }
+
+        let mut mixed_chunks = Vec::new();
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: init pad={} latency=1.2ms cache_hit=0.99\nstep=10 loss=1.50\n",
+                "a".repeat(60)
+            )
+            .into_bytes(),
+        ));
+        for idx in 2..=11u32 {
+            mixed_chunks.push((
+                LogStream::Stdout,
+                format!(
+                    "[rank0]: steady iter={idx:02} pad={} latency=1.2ms cache_hit=0.99\n",
+                    "b".repeat(80)
+                )
+                .into_bytes(),
+            ));
+        }
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: drift_up pad={} latency=1.5ms cache_hit=0.99\n",
+                "c".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: drift_hold pad={} latency=1.5ms cache_hit=0.99\n",
+                "d".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: drift_back pad={} latency=1.2ms cache_hit=0.99\n",
+                "e".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: unit_change pad={} latency=1.2s cache_hit=0.99\n",
+                "f".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: anomaly_nan_1 pad={} latency=NaN cache_hit=0.99\n",
+                "g".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: anomaly_nan_2 pad={} latency=NaN cache_hit=0.99\n",
+                "h".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: anomaly_inf pad={} latency=inf cache_hit=0.99\n",
+                "i".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: coord_step_repeat pad={} step=10 loss=1.50\n",
+                "j".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: coord_epoch_1 pad={} epoch=2 acc=0.88\n",
+                "k".repeat(80)
+            )
+            .into_bytes(),
+        ));
+        mixed_chunks.push((
+            LogStream::Stdout,
+            format!(
+                "[rank0]: coord_epoch_2 pad={} epoch=2 acc=0.88\n",
+                "m".repeat(80)
+            )
+            .into_bytes(),
+        ));
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "constant".to_owned(),
+            FakeRouteOutcome {
+                chunks: constant_chunks,
+                exit_code: Some(0),
+                os_pid: Some(9201),
+            },
+        );
+        routes.insert(
+            "mixed".to_owned(),
+            FakeRouteOutcome {
+                chunks: mixed_chunks,
+                exit_code: Some(0),
+                os_pid: Some(9202),
+            },
+        );
+        let executor = Arc::new(FakeExecutor::routed_by_env("DEDUP_SCENARIO", routes));
+        let config = make_config(temp.path.clone(), false, 1_000)?.with_stream_flush_bytes(160);
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(UncoordMetricLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut const_input = sample_submit_input("const_25_chunks", None);
+        const_input
+            .env
+            .insert("DEDUP_SCENARIO".to_owned(), "constant".to_owned());
+        let const_submit = runtime
+            .submit_experiment(RequestId::new("req_dedup_const")?, const_input)
+            .await;
+        let const_exp_id = const_submit.data.ok_or("missing const submit data")?.exp_id;
+        let const_done = runtime.wait_for_experiment(&const_exp_id).await?;
+        assert_eq!(const_done.status, ExperimentStatus::Succeeded);
+
+        let const_stored_chunks = store.list_log_chunks(&const_exp_id, None, None, 100, false)?;
+        assert!(const_stored_chunks.len() >= 20);
+        assert_eq!(const_stored_chunks.len(), 25);
+
+        let const_metrics = store.query_metrics(&MetricQuery {
+            exp_id: const_exp_id,
+            names: None,
+            limit: 100,
+        })?;
+        assert_eq!(const_metrics.len(), 2);
+        assert_eq!(const_metrics[0].name, "latency");
+        assert_eq!(const_metrics[0].value_f64, Some(1.2));
+        assert_eq!(const_metrics[0].unit.as_deref(), Some("ms"));
+        assert_eq!(const_metrics[1].name, "cache_hit");
+        assert_eq!(const_metrics[1].value_f64, Some(0.99));
+        assert_eq!(store.record_metrics_call_count(), 1);
+
+        let mut mixed_input = sample_submit_input("mixed_transitions", None);
+        mixed_input
+            .env
+            .insert("DEDUP_SCENARIO".to_owned(), "mixed".to_owned());
+        let mixed_submit = runtime
+            .submit_experiment(RequestId::new("req_dedup_mixed")?, mixed_input)
+            .await;
+        let mixed_exp_id = mixed_submit.data.ok_or("missing mixed submit data")?.exp_id;
+        let mixed_done = runtime.wait_for_experiment(&mixed_exp_id).await?;
+        assert_eq!(mixed_done.status, ExperimentStatus::Succeeded);
+
+        let mixed_stored_chunks = store.list_log_chunks(&mixed_exp_id, None, None, 100, false)?;
+        assert_eq!(mixed_stored_chunks.len(), 21);
+
+        let latency_metrics = store.query_metrics(&MetricQuery {
+            exp_id: mixed_exp_id.clone(),
+            names: Some(vec!["latency".to_owned()]),
+            limit: 100,
+        })?;
+        assert_eq!(latency_metrics.len(), 6);
+        assert_eq!(latency_metrics[0].value_f64, Some(1.2));
+        assert_eq!(latency_metrics[0].unit.as_deref(), Some("ms"));
+        assert_eq!(latency_metrics[1].value_f64, Some(1.5));
+        assert_eq!(latency_metrics[1].unit.as_deref(), Some("ms"));
+        assert_eq!(latency_metrics[2].value_f64, Some(1.2));
+        assert_eq!(latency_metrics[2].unit.as_deref(), Some("ms"));
+        assert_eq!(latency_metrics[3].value_f64, Some(1.2));
+        assert_eq!(latency_metrics[3].unit.as_deref(), Some("s"));
+        assert_eq!(
+            latency_metrics[4].special_value,
+            Some(MetricSpecialValue::Nan)
+        );
+        assert!(latency_metrics[4].is_anomaly);
+        assert_eq!(
+            latency_metrics[5].special_value,
+            Some(MetricSpecialValue::PosInf)
+        );
+        assert!(latency_metrics[5].is_anomaly);
+
+        let cache_metrics = store.query_metrics(&MetricQuery {
+            exp_id: mixed_exp_id.clone(),
+            names: Some(vec!["cache_hit".to_owned()]),
+            limit: 100,
+        })?;
+        assert_eq!(cache_metrics.len(), 1);
+        assert_eq!(cache_metrics[0].value_f64, Some(0.99));
+
+        let loss_metrics = store.query_metrics(&MetricQuery {
+            exp_id: mixed_exp_id.clone(),
+            names: Some(vec!["loss".to_owned()]),
+            limit: 100,
+        })?;
+        assert_eq!(loss_metrics.len(), 2);
+        assert!(loss_metrics.iter().all(|m| m.step == Some(10)));
+
+        let acc_metrics = store.query_metrics(&MetricQuery {
+            exp_id: mixed_exp_id,
+            names: Some(vec!["acc".to_owned()]),
+            limit: 100,
+        })?;
+        assert_eq!(acc_metrics.len(), 2);
+        assert!(acc_metrics.iter().all(|m| m.epoch == Some(2)));
+
+        assert_eq!(store.record_metrics_call_count(), 1 + 9);
+
+        let mut bounded = CrossChunkMetricDedup::with_capacity_limit(2);
+        let first_pass = bounded.filter_batch(vec![
+            ExtractedMetric::from_f64("a", None, None, 1.0, None, false),
+            ExtractedMetric::from_f64("b", None, None, 2.0, None, false),
+            ExtractedMetric::from_f64("c", None, None, 3.0, None, false),
+        ]);
+        assert_eq!(first_pass.len(), 3);
+        let second_pass = bounded.filter_batch(vec![
+            ExtractedMetric::from_f64("a", None, None, 1.0, None, false),
+            ExtractedMetric::from_f64("b", None, None, 2.0, None, false),
+            ExtractedMetric::from_f64("c", None, None, 3.0, None, false),
+        ]);
+        assert_eq!(second_pass.len(), 1);
+        assert_eq!(second_pass[0].name, "c");
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("multi_exp_hyperparam")?;
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_120_000));
+
+        let mut exp1_chunks = Vec::new();
+        for idx in 1..=10u32 {
+            exp1_chunks.push((
+                LogStream::Stdout,
+                format!(
+                    "[run1]: pad={} latency=1.2ms cache_hit=0.98 iter={idx}\n",
+                    "p".repeat(80)
+                )
+                .into_bytes(),
+            ));
+        }
+        exp1_chunks.push((
+            LogStream::Stdout,
+            b"step=100 epoch=1 loss=0.45 val_acc=0.84\nstep=200 epoch=2 loss=0.22 val_acc=0.91\n"
+                .to_vec(),
+        ));
+
+        let mut exp2_chunks = Vec::new();
+        for idx in 1..=10u32 {
+            exp2_chunks.push((
+                LogStream::Stdout,
+                format!(
+                    "[run2]: pad={} latency=1.8ms cache_hit=0.99 iter={idx}\n",
+                    "q".repeat(80)
+                )
+                .into_bytes(),
+            ));
+        }
+        exp2_chunks.push((
+            LogStream::Stdout,
+            b"step=100 epoch=1 loss=0.38 val_acc=0.88\nstep=200 epoch=2 loss=0.14 val_acc=0.95\n"
+                .to_vec(),
+        ));
+
+        let exp3_chunks = vec![
+            (
+                LogStream::Stdout,
+                b"step=50 epoch=1 loss=0.95 val_acc=0.61\nstep=100 epoch=1 loss=NaN grad_norm=inf\n"
+                    .to_vec(),
+            ),
+            (
+                LogStream::Stderr,
+                b"RuntimeError: gradient exploded at lr=1e-2\n".to_vec(),
+            ),
+        ];
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "lr_1e3_bs32".to_owned(),
+            FakeRouteOutcome {
+                chunks: exp1_chunks,
+                exit_code: Some(0),
+                os_pid: Some(9301),
+            },
+        );
+        routes.insert(
+            "lr_3e4_bs64".to_owned(),
+            FakeRouteOutcome {
+                chunks: exp2_chunks,
+                exit_code: Some(0),
+                os_pid: Some(9302),
+            },
+        );
+        routes.insert(
+            "lr_1e2_bs16".to_owned(),
+            FakeRouteOutcome {
+                chunks: exp3_chunks,
+                exit_code: Some(1),
+                os_pid: Some(9303),
+            },
+        );
+        let executor = Arc::new(FakeExecutor::routed_by_env("HP_PROFILE", routes));
+        let config = make_config(temp.path.clone(), false, 1_000)?.with_stream_flush_bytes(160);
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(UncoordMetricLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let specs = [
+            (
+                "exp_lr_1e3_bs32",
+                "lr_1e3_bs32",
+                "1e-3",
+                "32",
+                ExperimentStatus::Succeeded,
+            ),
+            (
+                "exp_lr_3e4_bs64",
+                "lr_3e4_bs64",
+                "3e-4",
+                "64",
+                ExperimentStatus::Succeeded,
+            ),
+            (
+                "exp_lr_1e2_bs16",
+                "lr_1e2_bs16",
+                "1e-2",
+                "16",
+                ExperimentStatus::Failed,
+            ),
+        ];
+
+        let mut exp_ids = Vec::new();
+        for (idx, (name, profile, lr, bs, expected_status)) in specs.iter().enumerate() {
+            clock.advance(100);
+            let mut env = BTreeMap::new();
+            env.insert("HP_PROFILE".to_owned(), (*profile).to_owned());
+            env.insert("LR".to_owned(), (*lr).to_owned());
+            env.insert("BATCH_SIZE".to_owned(), (*bs).to_owned());
+            let submit = runtime
+                .submit_experiment(
+                    RequestId::new(format!("req_hp_submit_{idx}"))?,
+                    ExpSubmitInput {
+                        name: (*name).to_owned(),
+                        command: vec![
+                            "python".to_owned(),
+                            "train.py".to_owned(),
+                            "--lr".to_owned(),
+                            (*lr).to_owned(),
+                            "--batch-size".to_owned(),
+                            (*bs).to_owned(),
+                        ],
+                        cwd_rel: Some(".".to_owned()),
+                        env,
+                        target: ExecTargetSpec::Local,
+                        timeout_secs: Some(60),
+                        run_audit: Some(false),
+                        idempotency_key: None,
+                    },
+                )
+                .await;
+            assert_eq!(submit.status, EnvelopeStatus::Ok);
+            let exp_id = submit.data.ok_or("missing submit data")?.exp_id;
+            let finished = runtime.wait_for_experiment(&exp_id).await?;
+            assert_eq!(finished.status, *expected_status);
+            assert_eq!(finished.env.get("LR").map(String::as_str), Some(*lr));
+            assert_eq!(
+                finished.env.get("BATCH_SIZE").map(String::as_str),
+                Some(*bs)
+            );
+            exp_ids.push(exp_id);
+        }
+
+        let ws_json = runtime.workspace_status_json(
+            RequestId::new("req_hp_ws_status")?,
+            WorkspaceStatusInput {
+                recent_limit: Some(10),
+            },
+        );
+        assert!(ws_json.len() <= MAX_ENVELOPE_BYTES);
+        let ws_env: ResponseEnvelope<WorkspaceStatusData> = serde_json::from_str(ws_json.as_str())?;
+        assert_eq!(ws_env.status, EnvelopeStatus::Ok);
+        let ws_data = ws_env.data.ok_or("missing workspace status data")?;
+        assert_eq!(ws_data.counts.succeeded, 2);
+        assert_eq!(ws_data.counts.failed, 1);
+        assert_eq!(ws_data.recent_experiments.len(), 3);
+
+        let mut summary_best_acc = Vec::new();
+        for (idx, exp_id) in exp_ids.iter().enumerate() {
+            let summary_json = runtime.query_log_and_metrics_json(
+                RequestId::new(format!("req_hp_summary_{idx}"))?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Summary,
+                    query: None,
+                    stream: None,
+                    metric_names: None,
+                    cursor: None,
+                    limit: Some(20),
+                },
+            );
+            assert!(summary_json.len() <= MAX_ENVELOPE_BYTES);
+            let summary_env: ResponseEnvelope<LogAndMetricsData> =
+                serde_json::from_str(summary_json.as_str())?;
+            let summary_data = summary_env.data.ok_or("missing summary data")?;
+
+            let metrics_json = runtime.query_log_and_metrics_json(
+                RequestId::new(format!("req_hp_metrics_{idx}"))?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Metrics,
+                    query: None,
+                    stream: None,
+                    metric_names: None,
+                    cursor: None,
+                    limit: Some(50),
+                },
+            );
+            assert!(metrics_json.len() <= MAX_ENVELOPE_BYTES);
+            let metrics_env: ResponseEnvelope<LogAndMetricsData> =
+                serde_json::from_str(metrics_json.as_str())?;
+            let metrics_data = metrics_env.data.ok_or("missing metrics data")?;
+
+            if idx == 0 {
+                assert_eq!(summary_data.anomalies_detected, 0);
+                let lat: Vec<_> = metrics_data
+                    .metrics
+                    .iter()
+                    .filter(|m| m.name == "latency")
+                    .collect();
+                assert_eq!(lat.len(), 1);
+                assert_eq!(lat[0].value_f64, Some(1.2));
+                let best = metrics_data
+                    .metrics
+                    .iter()
+                    .filter(|m| m.name == "val_acc")
+                    .filter_map(|m| m.value_f64)
+                    .next_back()
+                    .ok_or("missing exp1 val_acc")?;
+                summary_best_acc.push(best);
+            } else if idx == 1 {
+                assert_eq!(summary_data.anomalies_detected, 0);
+                let lat: Vec<_> = metrics_data
+                    .metrics
+                    .iter()
+                    .filter(|m| m.name == "latency")
+                    .collect();
+                assert_eq!(lat.len(), 1);
+                assert_eq!(lat[0].value_f64, Some(1.8));
+                let best = metrics_data
+                    .metrics
+                    .iter()
+                    .filter(|m| m.name == "val_acc")
+                    .filter_map(|m| m.value_f64)
+                    .next_back()
+                    .ok_or("missing exp2 val_acc")?;
+                summary_best_acc.push(best);
+            } else {
+                assert_eq!(summary_data.anomalies_detected, 2);
+                assert!(
+                    summary_data
+                        .log_lines
+                        .iter()
+                        .any(|l| l.text.contains("RuntimeError: gradient exploded"))
+                );
+                assert!(
+                    metrics_data
+                        .metrics
+                        .iter()
+                        .any(|m| m.name == "loss"
+                            && m.special_value == Some(MetricSpecialValue::Nan))
+                );
+            }
+        }
+
+        assert_eq!(summary_best_acc, vec![0.91, 0.95]);
+        assert!(summary_best_acc[1] > summary_best_acc[0]);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn burst_stream_cancellation_flushes_captured_chunks_metrics_and_bytes_before_cancelled()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("burst_cancel_flush")?;
+        let inner_store = Arc::new(InMemoryStore::new());
+        let observing_store = Arc::new(ObservingTerminalStore::new(
+            Arc::clone(&inner_store),
+            temp.path.clone(),
+        ));
+        let burst_sent = Arc::new(Notify::new());
+
+        let mut burst_chunks: Vec<(LogStream, Vec<u8>)> = Vec::new();
+        let mut expected_raw_bytes: Vec<u8> = Vec::new();
+        for step in 1..=12i64 {
+            let line = format!(
+                "[burst]: pad={} latency=1.2ms cache_hit=0.99\nstep={step} loss={:.3}\n",
+                "z".repeat(60),
+                1.0 - (step as f64) * 0.05
+            );
+            let bytes = line.into_bytes();
+            expected_raw_bytes.extend_from_slice(&bytes);
+            burst_chunks.push((LogStream::Stdout, bytes));
+        }
+
+        let partial_stdout = b"step=999 loss=0.333".to_vec();
+        expected_raw_bytes.extend_from_slice(&partial_stdout);
+        burst_chunks.push((LogStream::Stdout, partial_stdout));
+
+        let partial_stderr = b"stderr_partial_tail_marker_before_cancel".to_vec();
+        expected_raw_bytes.extend_from_slice(&partial_stderr);
+        burst_chunks.push((LogStream::Stderr, partial_stderr));
+
+        let post_cancel_stdout = b" tail_after_cancel_signal".to_vec();
+        expected_raw_bytes.extend_from_slice(&post_cancel_stdout);
+        let post_cancel_chunks = vec![(LogStream::Stdout, post_cancel_stdout)];
+
+        let executor = Arc::new(FakeExecutor::burst_then_wait_for_cancel(
+            burst_chunks,
+            Arc::clone(&burst_sent),
+            post_cancel_chunks,
+            9401,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_130_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?.with_stream_flush_bytes(160);
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&observing_store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(UncoordMetricLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_burst_cancel_submit")?,
+                sample_submit_input("burst_cancel_run", None),
+            )
+            .await;
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+
+        tokio::time::timeout(Duration::from_secs(2), burst_sent.notified()).await?;
+
+        let cancel_env = runtime
+            .control_experiment(
+                RequestId::new("req_burst_cancel_do")?,
+                ExpControlInput {
+                    action: ControlAction::Cancel,
+                    exp_id: Some(exp_id.clone()),
+                    reason: Some("cancel_during_burst".to_owned()),
+                },
+            )
+            .await;
+        assert_eq!(cancel_env.status, EnvelopeStatus::Ok);
+        let cancel_data = cancel_env.data.as_ref().ok_or("missing cancel data")?;
+        assert_eq!(
+            cancel_data.current_status,
+            Some(ExperimentStatus::Cancelled)
+        );
+        assert!(cancel_env.into_bounded_json().len() <= MAX_ENVELOPE_BYTES);
+
+        let snapshots = observing_store.snapshots();
+        assert_eq!(snapshots.len(), 1);
+        let snap = &snapshots[0];
+        assert_eq!(snap.to_status, ExperimentStatus::Cancelled);
+
+        assert_eq!(
+            snap.raw_artifact_bytes.as_deref(),
+            Some(expected_raw_bytes.as_slice())
+        );
+
+        let total_chunk_raw_bytes: usize = snap.chunks.iter().map(|c| c.raw_bytes).sum();
+        assert_eq!(total_chunk_raw_bytes, expected_raw_bytes.len());
+        assert!(snap.chunks.len() >= 13);
+
+        let combined_stdout: String = snap
+            .chunks
+            .iter()
+            .filter(|c| c.stream == LogStream::Stdout)
+            .map(|c| c.content_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined_stdout.contains("step=999 loss=0.333"));
+        assert!(combined_stdout.contains("tail_after_cancel_signal"));
+
+        let combined_stderr: String = snap
+            .chunks
+            .iter()
+            .filter(|c| c.stream == LogStream::Stderr)
+            .map(|c| c.content_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined_stderr.contains("stderr_partial_tail_marker_before_cancel"));
+
+        let loss_metrics: Vec<_> = snap.metrics.iter().filter(|m| m.name == "loss").collect();
+        assert_eq!(loss_metrics.len(), 13);
+        assert!(
+            loss_metrics
+                .iter()
+                .any(|m| m.step == Some(999) && m.value_f64 == Some(0.333))
+        );
+        for step in 1..=12i64 {
+            assert!(loss_metrics.iter().any(|m| m.step == Some(step)));
+        }
+
+        let latency_metrics: Vec<_> = snap
+            .metrics
+            .iter()
+            .filter(|m| m.name == "latency")
+            .collect();
+        assert_eq!(latency_metrics.len(), 1);
+
+        let cache_metrics: Vec<_> = snap
+            .metrics
+            .iter()
+            .filter(|m| m.name == "cache_hit")
+            .collect();
+        assert_eq!(cache_metrics.len(), 1);
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }
