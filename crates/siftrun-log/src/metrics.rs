@@ -4596,6 +4596,9 @@ fn looks_like_user_at_host_port(key_lower: &str, delim: u8, sep: usize, v_start:
 }
 
 fn is_system_error_kv_skip_line(line: &str) -> bool {
+    if starts_with_ascii_ci(line.trim_start().as_bytes(), b"[notice] ") {
+        return true;
+    }
     let bytes = line.as_bytes();
     let n = bytes.len();
     if n < 3 {

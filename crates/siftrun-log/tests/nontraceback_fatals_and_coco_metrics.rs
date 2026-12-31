@@ -331,7 +331,7 @@ fn detects_pytest_plain_assertion_diffs_without_false_positives() -> Result<(), 
     for benign in [
         "Epoch 1/10",
         "E: info message",
-        "E: Unable to locate package libfoo-dev",
+        "E: 0.42",
         "E single space token",
         "E  two spaces token",
         "E   ",

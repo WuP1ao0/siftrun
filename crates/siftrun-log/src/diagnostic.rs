@@ -245,6 +245,8 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     }
 
     if trimmed.starts_with("FAILED ")
+        || trimmed.starts_with("ERROR collecting ")
+        || is_apt_error_prefix(trimmed)
         || starts_with_ascii_ci(bytes, b"error:")
         || (starts_with_ascii_ci(bytes, b"error[") && contains_ascii_ci(bytes, b"]:"))
         || starts_with_ascii_ci(bytes, b"could not override ")
@@ -364,6 +366,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     || starts_with_ascii_ci(rest, b"caused by:")
                     || starts_with_ascii_ci(rest, b"cannot find -l")
                     || starts_with_ascii_ci(rest, b"cannot find zipfile directory")
+                    || (starts_with_ascii_ci(rest, b"can't open file '")
+                        && i >= 2
+                        && bytes[i - 2] == b':'
+                        && bytes[i - 1] == b' ')
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -435,7 +441,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'f', b'a') => {
                 if starts_with_ascii_ci(rest, b"fatal error")
-                    || starts_with_ascii_ci(rest, b"fatal:")
+                    || matches_fatal_colon_at(bytes, i)
                     || starts_with_ascii_ci(rest, b"failed_precondition:")
                 {
                     return LineDiagnosticKind::Fatal;
@@ -536,6 +542,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'n', b'o') => {
                 if starts_with_ascii_ci(rest, b"no module named ")
                     || starts_with_ascii_ci(rest, b"no space left on device")
+                    || (starts_with_ascii_ci(rest, b"no such file or directory")
+                        && i >= 2
+                        && matches!(bytes[i - 2], b':' | b']')
+                        && bytes[i - 1] == b' ')
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -601,7 +611,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'r', b'e') => {
-                if starts_with_ascii_ci(rest, b"resource_exhausted:") {
+                if starts_with_ascii_ci(rest, b"resource_exhausted:")
+                    || matches_resolve_package_not_found_at(bytes, i)
+                {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -706,7 +718,8 @@ fn fatal_continuation_for_line(line: &str) -> FatalContinuation {
     let body = strip_optional_rank_prefix(line);
     let trimmed = body.trim();
     let bytes = trimmed.as_bytes();
-    if contains_cpp_or_compiler_exception_header(bytes) {
+    if contains_cpp_or_compiler_exception_header(bytes) || contains_resolve_package_not_found(bytes)
+    {
         return FatalContinuation::ExceptionDetail {
             remaining: MAX_FATAL_CONTINUATION_LINES,
             is_validation: false,
@@ -783,6 +796,63 @@ fn contains_backend_compiler_failed(bytes: &[u8]) -> bool {
             return true;
         }
         offset = pos + 1;
+    }
+    false
+}
+
+fn is_apt_error_prefix(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("E: ") else {
+        return false;
+    };
+    let rest_bytes = rest.as_bytes();
+    if rest_bytes.len() < 8 || !rest_bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    let first_word = rest.split_ascii_whitespace().next().unwrap_or("");
+    first_word.len() >= 2
+        && first_word
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-')
+}
+
+fn matches_fatal_colon_at(bytes: &[u8], idx: usize) -> bool {
+    if !starts_with_ascii_ci(&bytes[idx..], b"fatal") {
+        return false;
+    }
+    let left_ok =
+        idx == 0 || bytes[idx - 1].is_ascii_whitespace() || matches!(bytes[idx - 1], b'[' | b':');
+    if !left_ok {
+        return false;
+    }
+    let mut pos = idx + 5;
+    let max_end = pos.saturating_add(8).min(bytes.len());
+    while pos < max_end && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos < bytes.len() && bytes[pos] == b':'
+}
+
+fn matches_resolve_package_not_found_at(bytes: &[u8], idx: usize) -> bool {
+    let needle = b"ResolvePackageNotFound:";
+    let end = idx + needle.len();
+    if end > bytes.len() || &bytes[idx..end] != needle {
+        return false;
+    }
+    idx == 0 || !is_word_byte(bytes[idx - 1])
+}
+
+fn contains_resolve_package_not_found(bytes: &[u8]) -> bool {
+    let needle = b"ResolvePackageNotFound:";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let last_start = bytes.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        if bytes[i] == b'R' && matches_resolve_package_not_found_at(bytes, i) {
+            return true;
+        }
+        i += 1;
     }
     false
 }

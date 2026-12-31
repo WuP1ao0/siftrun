@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::diagnostic::{analyze_diagnostics, contains_ascii_ci};
+use crate::diagnostic::{analyze_diagnostics, contains_ascii_ci, starts_with_ascii_ci};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompactionConfig {
@@ -498,7 +498,20 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
                 return Some("<PKG_DOWNLOAD>");
             }
         }
+        b'A' if !contains_build_error_keyword(bytes) => {
+            if trimmed.starts_with("AUTOTUNE ") {
+                return Some("<INDUCTOR_AUTOTUNE>");
+            }
+            if trimmed.starts_with("All model checkpoint weights were used when initializing") {
+                return Some("<HF_INIT_INFO>");
+            }
+        }
         b'a'..=b'f' => {
+            if is_inductor_autotune_kernel_row(line, trimmed)
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<INDUCTOR_AUTOTUNE>");
+            }
             if is_docker_layer_line(trimmed) && !contains_build_error_keyword(bytes) {
                 return Some("<DOCKER_LAYER>");
             }
@@ -579,12 +592,38 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             {
                 return Some("<PIP_WHEEL>");
             }
+            if trimmed.starts_with("Some weights of ")
+                && trimmed.contains(" were not initialized")
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<HF_INIT_INFO>");
+            }
+            if trimmed.starts_with("Special tokens have been added in the vocabulary")
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<HF_INIT_INFO>");
+            }
+        }
+        b'W' if trimmed.starts_with("WARNING: Running pip as the 'root' user")
+            && !contains_build_error_keyword(bytes) =>
+        {
+            return Some("<PIP_NOTICE>");
+        }
+        b'Y' if trimmed.starts_with("You should probably TRAIN this model")
+            && !contains_build_error_keyword(bytes) =>
+        {
+            return Some("<HF_INIT_INFO>");
         }
         b'G' if is_apt_get_line(bytes) && !contains_build_error_keyword(bytes) => {
             return Some("<APT_GET>");
         }
-        b'[' if is_prefixed_build_step(trimmed) && !contains_build_error_keyword(bytes) => {
-            return Some("<BUILD_STEP>");
+        b'[' if !contains_build_error_keyword(bytes) => {
+            if is_prefixed_build_step(trimmed) {
+                return Some("<BUILD_STEP>");
+            }
+            if starts_with_ascii_ci(bytes, b"[notice] ") {
+                return Some("<PIP_NOTICE>");
+            }
         }
         b'B' if !contains_build_error_keyword(bytes) => {
             if is_bare_build_object_step(trimmed) {
@@ -612,11 +651,18 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'x' if is_tar_extract_line(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<EXTRACT_PKG>");
         }
-        b't' if trimmed.starts_with("test ")
-            && trimmed.trim_end().ends_with(" ... ok")
-            && !contains_build_error_keyword(bytes) =>
-        {
-            return Some("<TEST_PASS>");
+        b't' => {
+            if is_inductor_autotune_kernel_row(line, trimmed)
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<INDUCTOR_AUTOTUNE>");
+            }
+            if trimmed.starts_with("test ")
+                && trimmed.trim_end().ends_with(" ... ok")
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<TEST_PASS>");
+            }
         }
         b'w' => {
             if trimmed.starts_with("warnings.warn(") {
@@ -655,8 +701,20 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
 fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
     matches!(
         tmpl,
-        "<NCCL_INFO>" | "<XLA_TF_INFO>" | "<WANDB_BOILERPLATE>"
+        "<NCCL_INFO>" | "<XLA_TF_INFO>" | "<WANDB_BOILERPLATE>" | "<INDUCTOR_AUTOTUNE>"
     )
+}
+
+fn is_inductor_autotune_kernel_row(line: &str, trimmed: &str) -> bool {
+    if !line.starts_with("  ") {
+        return false;
+    }
+    let has_kernel_prefix = trimmed.starts_with("triton_")
+        || trimmed.starts_with("cublas_")
+        || trimmed.starts_with("aten_")
+        || trimmed.starts_with("cutlass_")
+        || trimmed.starts_with("extern_");
+    has_kernel_prefix && trimmed.contains(" ms ") && trimmed.trim_end().ends_with('%')
 }
 
 fn is_nccl_info_chatter_line(trimmed: &str) -> bool {
