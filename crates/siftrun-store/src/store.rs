@@ -9,9 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use siftrun_core::{
     ArtifactRef, AuditSummary, CompressionStats, CoreError, ExecTargetSpec, ExperimentBrief,
     ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
-    ExtractedMetric, LogChunkRecord, LogStream, MetricQuery, MetricRecord, MetricSpecialValue,
-    NewExperiment, NewLogChunk, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
-    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
+    ExtractedMetric, LogChunkRecord, LogStream, MAX_LOG_LIMIT, MetricQuery, MetricRecord,
+    MetricSpecialValue, NewExperiment, NewLogChunk, StatusCounts, StatusTransition, WorkspaceId,
+    WorkspaceRecord, validate_env_map, validate_experiment_name, validate_relative_path,
+    validate_timeout_secs,
 };
 
 use crate::error::{
@@ -52,6 +53,18 @@ const LATEST_SERIES_AND_ANOMALIES_SQL: &str = "\
         GROUP BY name \
     ) k ON m.metric_id = k.keep_id \
     ORDER BY m.metric_id DESC;";
+
+const EARLIEST_SERIES_SQL: &str = "\
+    SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
+           m.unit, m.is_anomaly, m.source_seq, m.recorded_at_ms \
+    FROM metrics m \
+    INNER JOIN ( \
+        SELECT MIN(metric_id) AS keep_id \
+        FROM metrics \
+        WHERE exp_id = ?1 \
+        GROUP BY name \
+    ) k ON m.metric_id = k.keep_id \
+    ORDER BY m.metric_id ASC;";
 
 pub struct SqliteExperimentStore {
     conn: Mutex<Connection>,
@@ -717,37 +730,36 @@ impl ExperimentStore for SqliteExperimentStore {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
-        if let Some(names) = &query.names
-            && names.is_empty()
-        {
-            return Ok(Vec::new());
-        }
-
-        let limit_usize = i64_to_usize("query_metrics.limit", u32_to_i64(query.limit))?;
-        let plan = build_metrics_sql_plan(query);
-        let conn = self.lock_conn()?;
-        let mut out = {
-            let mut stmt = conn
-                .prepare(&plan.sql)
-                .map_err(|err| sqlite_err("prepare query_metrics", err))?;
-
-            let mut rows = stmt
-                .query(params_from_iter(plan.bound_values.iter()))
-                .map_err(|err| sqlite_err("query metrics", err))?;
-
-            let mut latest = Vec::new();
-            while let Some(row) = rows
-                .next()
-                .map_err(|err| sqlite_err("iterate query_metrics", err))?
-            {
-                latest.push(decode_metric_record(row)?);
-            }
-            latest
+        let expanded_names = match &query.names {
+            Some(names) if names.is_empty() => return Ok(Vec::new()),
+            Some(names) => Some(expand_metric_query_names(names)),
+            None => None,
         };
 
-        if query.names.is_none() && out.len() == limit_usize {
-            let required = query_latest_series_and_anomalies(&conn, &query.exp_id)?;
-            return Ok(merge_retained_metrics(out, required, limit_usize));
+        let limit_usize = i64_to_usize("query_metrics.limit", u32_to_i64(query.limit))?;
+        let plan = build_metrics_sql_plan_with_expanded(
+            &query.exp_id,
+            expanded_names.as_deref(),
+            query.limit,
+        );
+        let conn = self.lock_conn()?;
+        let mut out = execute_metrics_plan(
+            &conn,
+            &plan,
+            "prepare query_metrics",
+            "query metrics",
+            "iterate query_metrics",
+        )?;
+
+        if out.len() == limit_usize {
+            let required =
+                query_latest_series_and_anomalies(&conn, &query.exp_id, expanded_names.as_deref())?;
+            let anchors = if query.limit > MAX_LOG_LIMIT {
+                query_earliest_series(&conn, &query.exp_id, expanded_names.as_deref())?
+            } else {
+                Vec::new()
+            };
+            return Ok(merge_retained_metrics(out, required, anchors, limit_usize));
         }
 
         out.reverse();
@@ -952,13 +964,27 @@ fn expand_metric_query_names(names: &[String]) -> Vec<String> {
     expanded_names
 }
 
-fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
-    let mut bound_values = Vec::new();
-    bound_values.push(Value::Text(query.exp_id.as_str().to_owned()));
+fn bind_expanded_names(names: &[String], bound_values: &mut Vec<Value>) -> String {
+    let mut placeholders = Vec::with_capacity(names.len());
+    for name in names {
+        let idx = bound_values.len() + 1;
+        placeholders.push(format!("?{idx}"));
+        bound_values.push(Value::Text(name.clone()));
+    }
+    placeholders.join(", ")
+}
 
-    let sql = match &query.names {
+fn build_metrics_sql_plan_with_expanded(
+    exp_id: &ExperimentId,
+    expanded_names: Option<&[String]>,
+    limit: u32,
+) -> MetricsSqlPlan {
+    let mut bound_values = Vec::new();
+    bound_values.push(Value::Text(exp_id.as_str().to_owned()));
+
+    let sql = match expanded_names {
         None => {
-            bound_values.push(Value::Integer(u32_to_i64(query.limit)));
+            bound_values.push(Value::Integer(u32_to_i64(limit)));
             "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
                     unit, is_anomaly, source_seq, recorded_at_ms \
              FROM metrics \
@@ -968,22 +994,16 @@ fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
                 .to_owned()
         }
         Some(names) => {
-            let expanded_names = expand_metric_query_names(names);
-            let mut placeholders = Vec::with_capacity(expanded_names.len());
-            for (offset, name) in expanded_names.into_iter().enumerate() {
-                placeholders.push(format!("?{}", offset + 2));
-                bound_values.push(Value::Text(name));
-            }
-            let limit_placeholder = placeholders.len() + 2;
-            bound_values.push(Value::Integer(u32_to_i64(query.limit)));
+            let in_clause = bind_expanded_names(names, &mut bound_values);
+            let limit_placeholder = bound_values.len() + 1;
+            bound_values.push(Value::Integer(u32_to_i64(limit)));
             format!(
                 "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
                         unit, is_anomaly, source_seq, recorded_at_ms \
                  FROM metrics \
-                 WHERE exp_id = ?1 AND name IN ({}) \
+                 WHERE exp_id = ?1 AND name IN ({in_clause}) \
                  ORDER BY metric_id DESC \
-                 LIMIT ?{limit_placeholder};",
-                placeholders.join(", ")
+                 LIMIT ?{limit_placeholder};"
             )
         }
     };
@@ -991,48 +1011,171 @@ fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
     MetricsSqlPlan { sql, bound_values }
 }
 
+#[cfg(test)]
+fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
+    let expanded_names = query.names.as_deref().map(expand_metric_query_names);
+    build_metrics_sql_plan_with_expanded(&query.exp_id, expanded_names.as_deref(), query.limit)
+}
+
+fn build_latest_series_and_anomalies_sql_plan(
+    exp_id: &ExperimentId,
+    expanded_names: Option<&[String]>,
+) -> MetricsSqlPlan {
+    let mut bound_values = Vec::new();
+    bound_values.push(Value::Text(exp_id.as_str().to_owned()));
+
+    let sql = match expanded_names {
+        None => LATEST_SERIES_AND_ANOMALIES_SQL.to_owned(),
+        Some(names) => {
+            let in_clause = bind_expanded_names(names, &mut bound_values);
+            format!(
+                "SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
+                        m.unit, m.is_anomaly, m.source_seq, m.recorded_at_ms \
+                 FROM metrics m \
+                 INNER JOIN ( \
+                     SELECT MAX(metric_id) AS keep_id \
+                     FROM metrics \
+                     WHERE exp_id = ?1 AND name IN ({in_clause}) \
+                     GROUP BY name \
+                     UNION \
+                     SELECT MAX(metric_id) AS keep_id \
+                     FROM metrics \
+                     WHERE exp_id = ?1 AND name IN ({in_clause}) AND is_anomaly = 1 \
+                     GROUP BY name \
+                 ) k ON m.metric_id = k.keep_id \
+                 ORDER BY m.metric_id DESC;"
+            )
+        }
+    };
+
+    MetricsSqlPlan { sql, bound_values }
+}
+
+fn build_earliest_series_sql_plan(
+    exp_id: &ExperimentId,
+    expanded_names: Option<&[String]>,
+) -> MetricsSqlPlan {
+    let mut bound_values = Vec::new();
+    bound_values.push(Value::Text(exp_id.as_str().to_owned()));
+
+    let sql = match expanded_names {
+        None => EARLIEST_SERIES_SQL.to_owned(),
+        Some(names) => {
+            let in_clause = bind_expanded_names(names, &mut bound_values);
+            format!(
+                "SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
+                        m.unit, m.is_anomaly, m.source_seq, m.recorded_at_ms \
+                 FROM metrics m \
+                 INNER JOIN ( \
+                     SELECT MIN(metric_id) AS keep_id \
+                     FROM metrics \
+                     WHERE exp_id = ?1 AND name IN ({in_clause}) \
+                     GROUP BY name \
+                 ) k ON m.metric_id = k.keep_id \
+                 ORDER BY m.metric_id ASC;"
+            )
+        }
+    };
+
+    MetricsSqlPlan { sql, bound_values }
+}
+
+fn execute_metrics_plan(
+    conn: &Connection,
+    plan: &MetricsSqlPlan,
+    prepare_ctx: &'static str,
+    query_ctx: &'static str,
+    iterate_ctx: &'static str,
+) -> Result<Vec<MetricRecord>, CoreError> {
+    let mut stmt = conn
+        .prepare(&plan.sql)
+        .map_err(|err| sqlite_err(prepare_ctx, err))?;
+
+    let mut rows = stmt
+        .query(params_from_iter(plan.bound_values.iter()))
+        .map_err(|err| sqlite_err(query_ctx, err))?;
+
+    let mut records = Vec::new();
+    while let Some(row) = rows.next().map_err(|err| sqlite_err(iterate_ctx, err))? {
+        records.push(decode_metric_record(row)?);
+    }
+    Ok(records)
+}
+
 fn query_latest_series_and_anomalies(
     conn: &Connection,
     exp_id: &ExperimentId,
+    expanded_names: Option<&[String]>,
 ) -> Result<Vec<MetricRecord>, CoreError> {
-    let mut stmt = conn
-        .prepare(LATEST_SERIES_AND_ANOMALIES_SQL)
-        .map_err(|err| sqlite_err("prepare query_latest_series_and_anomalies", err))?;
-
-    let mut rows = stmt
-        .query(params![exp_id.as_str()])
-        .map_err(|err| sqlite_err("query latest_series_and_anomalies", err))?;
-
-    let mut required = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|err| sqlite_err("iterate latest_series_and_anomalies", err))?
-    {
-        required.push(decode_metric_record(row)?);
+    if matches!(expanded_names, Some([])) {
+        return Ok(Vec::new());
     }
-    Ok(required)
+    let plan = build_latest_series_and_anomalies_sql_plan(exp_id, expanded_names);
+    execute_metrics_plan(
+        conn,
+        &plan,
+        "prepare query_latest_series_and_anomalies",
+        "query latest_series_and_anomalies",
+        "iterate latest_series_and_anomalies",
+    )
+}
+
+fn query_earliest_series(
+    conn: &Connection,
+    exp_id: &ExperimentId,
+    expanded_names: Option<&[String]>,
+) -> Result<Vec<MetricRecord>, CoreError> {
+    if matches!(expanded_names, Some([])) {
+        return Ok(Vec::new());
+    }
+    let plan = build_earliest_series_sql_plan(exp_id, expanded_names);
+    execute_metrics_plan(
+        conn,
+        &plan,
+        "prepare query_earliest_series",
+        "query earliest_series",
+        "iterate earliest_series",
+    )
 }
 
 fn merge_retained_metrics(
     latest_desc: Vec<MetricRecord>,
     required_desc: Vec<MetricRecord>,
+    anchors_asc: Vec<MetricRecord>,
     limit: usize,
 ) -> Vec<MetricRecord> {
     let existing_ids: HashSet<i64> = latest_desc.iter().map(|rec| rec.metric_id).collect();
-    if required_desc
-        .iter()
-        .all(|rec| existing_ids.contains(&rec.metric_id))
+    if latest_desc.len() <= limit
+        && required_desc
+            .iter()
+            .all(|rec| existing_ids.contains(&rec.metric_id))
+        && anchors_asc
+            .iter()
+            .all(|rec| existing_ids.contains(&rec.metric_id))
     {
         let mut out = latest_desc;
         out.reverse();
         return out;
     }
 
-    let capacity = limit.min(latest_desc.len().saturating_add(required_desc.len()));
+    let total_candidates = latest_desc
+        .len()
+        .saturating_add(required_desc.len())
+        .saturating_add(anchors_asc.len());
+    let capacity = limit.min(total_candidates);
     let mut merged = Vec::with_capacity(capacity);
     let mut included_ids = HashSet::with_capacity(capacity);
 
     for rec in required_desc {
+        if merged.len() >= limit {
+            break;
+        }
+        if included_ids.insert(rec.metric_id) {
+            merged.push(rec);
+        }
+    }
+
+    for rec in anchors_asc {
         if merged.len() >= limit {
             break;
         }
@@ -2161,6 +2304,445 @@ mod tests {
             !combined.contains("SCAN metrics"),
             "expected retention query to avoid full table scan, got: {combined}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_retention_and_earliest_anchor_sql_plans_use_index_and_parameterized_bindings()
+    -> Result<(), Box<dyn Error>> {
+        use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
+        use siftrun_core::ExperimentId;
+
+        use super::{
+            build_earliest_series_sql_plan, build_latest_series_and_anomalies_sql_plan,
+            expand_metric_query_names,
+        };
+
+        let exp_id = ExperimentId::new("exp_filtered_anchor_plan")?;
+        let expanded = expand_metric_query_names(&[
+            "Train/Loss".to_owned(),
+            "Val/Acc@1".to_owned(),
+            "O'Reilly/metric".to_owned(),
+        ]);
+
+        let filtered_latest = build_latest_series_and_anomalies_sql_plan(&exp_id, Some(&expanded));
+        assert!(!filtered_latest.sql.contains("Train/Loss"));
+        assert!(!filtered_latest.sql.contains("O'Reilly"));
+        assert!(
+            filtered_latest
+                .sql
+                .contains("WHERE exp_id = ?1 AND name IN (?2, ?3, ?4, ?5, ?6, ?7) GROUP BY name")
+        );
+        assert!(filtered_latest.sql.contains(
+            "WHERE exp_id = ?1 AND name IN (?2, ?3, ?4, ?5, ?6, ?7) AND is_anomaly = 1 GROUP BY name"
+        ));
+        assert_eq!(
+            filtered_latest.bound_values,
+            vec![
+                Value::Text("exp_filtered_anchor_plan".to_owned()),
+                Value::Text("Train/Loss".to_owned()),
+                Value::Text("train/loss".to_owned()),
+                Value::Text("Val/Acc@1".to_owned()),
+                Value::Text("val/acc@1".to_owned()),
+                Value::Text("O'Reilly/metric".to_owned()),
+                Value::Text("o'reilly/metric".to_owned()),
+            ]
+        );
+
+        let unfiltered_earliest = build_earliest_series_sql_plan(&exp_id, None);
+        assert!(unfiltered_earliest.sql.contains("MIN(metric_id)"));
+        assert!(
+            unfiltered_earliest
+                .sql
+                .contains("ORDER BY m.metric_id ASC;")
+        );
+        assert_eq!(
+            unfiltered_earliest.bound_values,
+            vec![Value::Text("exp_filtered_anchor_plan".to_owned())]
+        );
+
+        let filtered_earliest = build_earliest_series_sql_plan(&exp_id, Some(&expanded));
+        assert!(!filtered_earliest.sql.contains("Train/Loss"));
+        assert!(!filtered_earliest.sql.contains("O'Reilly"));
+        assert!(
+            filtered_earliest
+                .sql
+                .contains("WHERE exp_id = ?1 AND name IN (?2, ?3, ?4, ?5, ?6, ?7) GROUP BY name")
+        );
+        assert!(filtered_earliest.sql.contains("ORDER BY m.metric_id ASC;"));
+        assert_eq!(filtered_earliest.bound_values, filtered_latest.bound_values);
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        for (label, plan) in [
+            ("filtered_latest_and_anomalies", filtered_latest),
+            ("unfiltered_earliest", unfiltered_earliest),
+            ("filtered_earliest", filtered_earliest),
+        ] {
+            let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+            let mut stmt = conn.prepare(&explain_sql)?;
+            let mut rows = stmt.query(params_from_iter(plan.bound_values.iter()))?;
+            let mut details = Vec::new();
+            while let Some(row) = rows.next()? {
+                let detail: String = row.get(3)?;
+                details.push(detail);
+            }
+            let combined = details.join(" | ");
+            assert!(
+                combined.contains("idx_metrics_exp_name_step"),
+                "expected {label} to use idx_metrics_exp_name_step, got: {combined}"
+            );
+            assert!(
+                !combined.contains("SCAN metrics"),
+                "expected {label} to avoid full table scan, got: {combined}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_retention_and_long_run_trajectory_anchors_work_end_to_end()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::BTreeMap;
+
+        use siftrun_core::{
+            CONFIG_SCHEMA_VERSION, ExecTargetSpec, ExperimentId, ExperimentStore, ExtractedMetric,
+            MAX_LOG_LIMIT, MetricQuery, MetricSpecialValue, NewExperiment, WorkspaceId,
+            WorkspaceRecord,
+        };
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let ws = WorkspaceRecord {
+            workspace_id: WorkspaceId::new("ws_c14_traj")?,
+            root_path: "/workspace/c14".to_owned(),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        store.ensure_workspace(&ws)?;
+
+        let exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_5000_traj")?,
+            workspace_id: ws.workspace_id.clone(),
+            name: "long-run-5000".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1000,
+        })?;
+
+        let mut batch = Vec::with_capacity(5003);
+        for step in 1..=5000i64 {
+            let epoch = Some((step - 1) / 1000 + 1);
+            batch.push(ExtractedMetric::from_f64(
+                "train/loss",
+                Some(step),
+                epoch,
+                2.5 - (step as f64) * 0.0004,
+                None,
+                false,
+            ));
+            if step == 100 {
+                batch.push(ExtractedMetric::from_f64(
+                    "val/acc@1",
+                    Some(100),
+                    epoch,
+                    64.25,
+                    Some("%".to_owned()),
+                    false,
+                ));
+            }
+            if step == 500 {
+                batch.push(ExtractedMetric::from_f64(
+                    "val/acc@1",
+                    Some(500),
+                    epoch,
+                    89.5,
+                    Some("%".to_owned()),
+                    false,
+                ));
+            }
+            if step == 250 {
+                batch.push(ExtractedMetric::from_f64(
+                    "grad_norm",
+                    Some(250),
+                    epoch,
+                    f64::NAN,
+                    None,
+                    false,
+                ));
+            }
+        }
+        store.record_metrics(&exp.exp_id, 1, 2000, &batch)?;
+
+        let filt_20 = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
+            limit: 20,
+        })?;
+        assert_eq!(filt_20.len(), 20);
+        assert!(
+            filt_20
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        assert!(
+            filt_20
+                .iter()
+                .any(|m| m.name == "val/acc@1" && m.step == Some(500) && m.value_f64 == Some(89.5))
+        );
+        assert!(
+            filt_20
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(5000))
+        );
+        assert!(!filt_20.iter().any(|m| m.name == "grad_norm"));
+        assert!(
+            !filt_20
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(1))
+        );
+
+        let filt_20_mixed_case = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec!["Train/Loss".to_owned(), "Val/Acc@1".to_owned()]),
+            limit: 20,
+        })?;
+        assert_eq!(filt_20_mixed_case, filt_20);
+
+        let filt_20_with_anom = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec!["train/loss".to_owned(), "grad_norm".to_owned()]),
+            limit: 20,
+        })?;
+        assert_eq!(filt_20_with_anom.len(), 20);
+        assert!(filt_20_with_anom.iter().any(|m| {
+            m.name == "grad_norm"
+                && m.step == Some(250)
+                && m.special_value == Some(MetricSpecialValue::Nan)
+                && m.is_anomaly
+        }));
+        assert!(
+            filt_20_with_anom
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(5000))
+        );
+
+        let wide_unfiltered = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: None,
+            limit: 4096,
+        })?;
+        assert_eq!(wide_unfiltered.len(), 4096);
+        assert!(
+            wide_unfiltered
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        assert!(
+            wide_unfiltered
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(1))
+        );
+        assert!(
+            wide_unfiltered
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(5000))
+        );
+        assert!(
+            wide_unfiltered.iter().any(|m| m.name == "val/acc@1"
+                && m.step == Some(100)
+                && m.value_f64 == Some(64.25))
+        );
+        assert!(
+            wide_unfiltered
+                .iter()
+                .any(|m| m.name == "val/acc@1" && m.step == Some(500) && m.value_f64 == Some(89.5))
+        );
+        assert!(
+            wide_unfiltered
+                .iter()
+                .any(|m| m.name == "grad_norm" && m.step == Some(250) && m.is_anomaly)
+        );
+
+        let wide_filtered = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
+            limit: 4096,
+        })?;
+        assert_eq!(wide_filtered.len(), 4096);
+        assert!(
+            wide_filtered
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        assert!(
+            wide_filtered
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(1))
+        );
+        assert!(
+            wide_filtered
+                .iter()
+                .any(|m| m.name == "train/loss" && m.step == Some(5000))
+        );
+        assert!(
+            wide_filtered
+                .iter()
+                .any(|m| m.name == "val/acc@1" && m.step == Some(100))
+        );
+        assert!(
+            wide_filtered
+                .iter()
+                .any(|m| m.name == "val/acc@1" && m.step == Some(500))
+        );
+        assert!(!wide_filtered.iter().any(|m| m.name == "grad_norm"));
+
+        let boundary_at_max = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id.clone(),
+            names: Some(vec!["train/loss".to_owned()]),
+            limit: MAX_LOG_LIMIT,
+        })?;
+        assert_eq!(boundary_at_max.len(), MAX_LOG_LIMIT as usize);
+        assert_eq!(boundary_at_max[0].step, Some(4901));
+        assert_eq!(boundary_at_max.last().and_then(|m| m.step), Some(5000));
+
+        let boundary_above_max = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id,
+            names: Some(vec!["train/loss".to_owned()]),
+            limit: MAX_LOG_LIMIT + 1,
+        })?;
+        assert_eq!(boundary_above_max.len(), (MAX_LOG_LIMIT + 1) as usize);
+        assert_eq!(boundary_above_max[0].step, Some(1));
+        assert_eq!(boundary_above_max[1].step, Some(4901));
+        assert_eq!(boundary_above_max.last().and_then(|m| m.step), Some(5000));
+
+        let v4b_exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_v4b_500")?,
+            workspace_id: ws.workspace_id,
+            name: "v4b-500".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1100,
+        })?;
+        let v4b_batch: Vec<ExtractedMetric> = (1..=500i64)
+            .map(|step| {
+                ExtractedMetric::from_f64(
+                    "train/loss",
+                    Some(step),
+                    Some(1),
+                    1.0 / (step as f64),
+                    None,
+                    false,
+                )
+            })
+            .collect();
+        store.record_metrics(&v4b_exp.exp_id, 1, 2100, &v4b_batch)?;
+
+        let v4b_20 = store.query_metrics(&MetricQuery {
+            exp_id: v4b_exp.exp_id,
+            names: None,
+            limit: 20,
+        })?;
+        assert_eq!(v4b_20.len(), 20);
+        let expected_v4b: Vec<Option<i64>> = (481..=500).map(Some).collect();
+        assert_eq!(
+            v4b_20.iter().map(|m| m.step).collect::<Vec<_>>(),
+            expected_v4b
+        );
+        assert!(
+            v4b_20
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_retained_metrics_prioritizes_latest_and_anomalies_above_earliest_anchors()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::BTreeMap;
+
+        use siftrun_core::{
+            CONFIG_SCHEMA_VERSION, ExecTargetSpec, ExperimentId, ExperimentStore, ExtractedMetric,
+            MAX_LOG_LIMIT, MetricQuery, NewExperiment, WorkspaceId, WorkspaceRecord,
+        };
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let ws = WorkspaceRecord {
+            workspace_id: WorkspaceId::new("ws_anchor_priority")?,
+            root_path: "/workspace/prio".to_owned(),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        store.ensure_workspace(&ws)?;
+
+        let exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_120_series")?,
+            workspace_id: ws.workspace_id,
+            name: "many-series".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1000,
+        })?;
+
+        let mut batch = Vec::with_capacity(240);
+        for idx in 1..=120i64 {
+            batch.push(ExtractedMetric::from_f64(
+                format!("series_{idx:03}"),
+                Some(1),
+                Some(1),
+                idx as f64,
+                None,
+                false,
+            ));
+        }
+        for idx in 1..=120i64 {
+            batch.push(ExtractedMetric::from_f64(
+                format!("series_{idx:03}"),
+                Some(2),
+                Some(2),
+                (idx as f64) + 1000.0,
+                None,
+                false,
+            ));
+        }
+        store.record_metrics(&exp.exp_id, 1, 2000, &batch)?;
+
+        let limit = MAX_LOG_LIMIT + 5;
+        let capped = store.query_metrics(&MetricQuery {
+            exp_id: exp.exp_id,
+            names: None,
+            limit,
+        })?;
+        assert_eq!(capped.len(), limit as usize);
+        assert!(
+            capped
+                .windows(2)
+                .all(|pair| pair[0].metric_id < pair[1].metric_id)
+        );
+        assert!(capped.iter().all(|m| m.step == Some(2)));
+        assert_eq!(capped[0].name, "series_016");
+        assert_eq!(capped.last().map(|m| m.name.as_str()), Some("series_120"));
         Ok(())
     }
 }

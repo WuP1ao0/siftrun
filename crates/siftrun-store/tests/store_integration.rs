@@ -2429,3 +2429,136 @@ fn expanded_case_tolerant_metric_query_uses_index_and_avoids_full_scan()
     );
     Ok(())
 }
+
+#[test]
+fn filtered_query_metrics_retains_rare_series_and_early_anomaly_across_5000_steps()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_filtered_retention_5000")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_filtered_retention_5000",
+        "exp_filtered_5000",
+        None,
+        1000,
+    )?)?;
+
+    let mut batch = Vec::with_capacity(5003);
+    for step in 1..=5000i64 {
+        let epoch = Some((step - 1) / 1000 + 1);
+        let value = if step == 50 {
+            f64::NAN
+        } else {
+            2.0 - (step as f64) * 0.0003
+        };
+        batch.push(ExtractedMetric::from_f64(
+            "train/loss",
+            Some(step),
+            epoch,
+            value,
+            None,
+            false,
+        ));
+        if step == 100 {
+            batch.push(ExtractedMetric::from_f64(
+                "val/acc@1",
+                Some(100),
+                epoch,
+                70.5,
+                Some("%".to_owned()),
+                false,
+            ));
+        }
+        if step == 500 {
+            batch.push(ExtractedMetric::from_f64(
+                "val/acc@1",
+                Some(500),
+                epoch,
+                91.25,
+                Some("%".to_owned()),
+                false,
+            ));
+        }
+    }
+    store.record_metrics(&exp.exp_id, 1, 2000, &batch)?;
+
+    let filtered_20 = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(filtered_20.len(), 20);
+    assert!(
+        filtered_20
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert!(
+        filtered_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(50) && m.is_anomaly)
+    );
+    assert!(
+        filtered_20
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(500) && m.value_f64 == Some(91.25))
+    );
+    assert!(
+        filtered_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(5000))
+    );
+
+    let filtered_mixed_case = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: Some(vec!["Train/Loss".to_owned(), "Val/Acc@1".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(filtered_mixed_case, filtered_20);
+
+    let wide_4096 = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: None,
+        limit: 4096,
+    })?;
+    assert_eq!(wide_4096.len(), 4096);
+    assert!(
+        wide_4096
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert!(
+        wide_4096
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(1))
+    );
+    assert!(
+        wide_4096
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(50) && m.is_anomaly)
+    );
+    assert!(
+        wide_4096
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(5000))
+    );
+    assert!(
+        wide_4096
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(100) && m.value_f64 == Some(70.5))
+    );
+    assert!(
+        wide_4096
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(500) && m.value_f64 == Some(91.25))
+    );
+
+    let wide_filtered_4096 = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id,
+        names: Some(vec!["Train/Loss".to_owned(), "Val/Acc@1".to_owned()]),
+        limit: 4096,
+    })?;
+    assert_eq!(wide_filtered_4096, wide_4096);
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
