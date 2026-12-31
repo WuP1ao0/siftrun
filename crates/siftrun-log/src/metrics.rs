@@ -1735,6 +1735,7 @@ fn is_multiword_ml_head_noun(last_lower: &str) -> bool {
             | "entropy"
             | "latency"
             | "throughput"
+            | "norm"
     )
 }
 
@@ -4520,9 +4521,26 @@ fn scan_kv_pairs(
 
             let trailing_pct =
                 k_end < n && bytes[k_end] == b'%' && is_valid_pct_key_prefix(key_raw);
-            let mut sep = if trailing_pct { k_end + 1 } else { k_end };
-            while sep < n && matches!(bytes[sep], b' ' | b'\t') {
-                sep += 1;
+            let sacrebleu_sep = if !trailing_pct
+                && k_end < n
+                && bytes[k_end] == b'+'
+                && key_raw.eq_ignore_ascii_case("bleu")
+            {
+                scan_sacrebleu_v1_signature_eq(bytes, k_end)
+            } else {
+                None
+            };
+            let mut sep = if let Some(eq_pos) = sacrebleu_sep {
+                eq_pos
+            } else if trailing_pct {
+                k_end + 1
+            } else {
+                k_end
+            };
+            if sacrebleu_sep.is_none() {
+                while sep < n && matches!(bytes[sep], b' ' | b'\t') {
+                    sep += 1;
+                }
             }
 
             if sep < n && (bytes[sep] == b'=' || bytes[sep] == b':') {
@@ -4846,6 +4864,59 @@ fn looks_like_ipv4_suffix(suffix: &str) -> bool {
         }
     }
     dots >= 2 && seg_len > 0
+}
+
+fn scan_sacrebleu_v1_signature_eq(bytes: &[u8], plus_pos: usize) -> Option<usize> {
+    let n = bytes.len();
+    if plus_pos >= n || bytes[plus_pos] != b'+' {
+        return None;
+    }
+    let max_end = (plus_pos + 256).min(n);
+    let mut pos = plus_pos;
+    let mut segment_count = 0usize;
+    let mut has_dotted_segment = false;
+
+    while pos < max_end && bytes[pos] == b'+' {
+        pos += 1;
+        let seg_start = pos;
+        if seg_start >= max_end || !bytes[seg_start].is_ascii_alphabetic() {
+            return None;
+        }
+        let mut seg_has_dot = false;
+        let mut prev_dot = false;
+        while pos < max_end
+            && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'.' | b'_' | b'-'))
+        {
+            if bytes[pos] == b'.' {
+                if prev_dot {
+                    return None;
+                }
+                seg_has_dot = true;
+                prev_dot = true;
+            } else {
+                prev_dot = false;
+            }
+            pos += 1;
+        }
+        if pos == seg_start || prev_dot {
+            return None;
+        }
+        if seg_has_dot {
+            has_dotted_segment = true;
+        }
+        segment_count += 1;
+    }
+
+    if segment_count == 0 || !has_dotted_segment {
+        return None;
+    }
+
+    let eq_pos = skip_ascii_hspaces(bytes, pos);
+    if eq_pos < n && bytes[eq_pos] == b'=' {
+        Some(eq_pos)
+    } else {
+        None
+    }
 }
 
 fn scan_iou_range_key(line: &str, bytes: &[u8], key_start: usize, k_end: usize) -> IouRangeScan {

@@ -241,7 +241,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         return LineDiagnosticKind::Fatal;
     }
 
-    let trimmed = body.trim();
+    let trimmed = if line.starts_with([' ', '\t']) {
+        strip_optional_rank_prefix(body.trim()).trim()
+    } else {
+        body.trim()
+    };
     let bytes = trimmed.as_bytes();
     let n = bytes.len();
     if n < 3 {
@@ -255,6 +259,8 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         || trimmed.starts_with("--- FAIL: ")
         || (trimmed.starts_with("Error in ") && trimmed.contains(':'))
         || trimmed == "Execution halted"
+        || trimmed == "SystemExit"
+        || trimmed.starts_with("SystemExit:")
         || trimmed.starts_with("I couldn't open database file ")
         || trimmed.starts_with("I couldn't open file name ")
         || trimmed.starts_with("Latexmk: Errors,")
@@ -277,6 +283,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     let mut preserve = starts_with_ascii_ci(bytes, b"-- could not find ");
     let mut checked_assertion_failed = false;
     let mut checked_torchrun_exitcode = false;
+    let mut checked_torch_cpp_info: Option<bool> = None;
+    let mut has_glibc_version = false;
+    let mut has_not_found = false;
     let mut has_shell_prefix = false;
     let mut i = 0;
     let limit = n - 1;
@@ -329,6 +338,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"addresssanitizer:")
                     || starts_with_ascii_ci(rest, b"address already in use")
                 {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'a', b'n') => {
+                if starts_with_ascii_ci(rest, b"an illegal memory access was encountered") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -410,6 +424,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'd', b'a') => {
                 if starts_with_ascii_ci(rest, b"data_loss:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'd', b'e') => {
+                if starts_with_ascii_ci(rest, b"device-side assert triggered") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -496,6 +515,14 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'f', b'r') => {
                 if starts_with_ascii_ci(rest, b"free(): invalid ") {
                     return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'g', b'l') => {
+                if !has_glibc_version && starts_with_ascii_ci(rest, b"glibcxx_") {
+                    if has_not_found {
+                        return LineDiagnosticKind::Fatal;
+                    }
+                    has_glibc_version = true;
                 }
             }
             (b'g', b'r') => {
@@ -609,6 +636,12 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 {
                     return LineDiagnosticKind::Fatal;
                 }
+                if !has_not_found && starts_with_ascii_ci(rest, b"not found") {
+                    if has_glibc_version {
+                        return LineDiagnosticKind::Fatal;
+                    }
+                    has_not_found = true;
+                }
             }
             (b'n', b'a') => {
                 if !preserve
@@ -664,7 +697,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'p', b'r') => {
                 if starts_with_ascii_ci(rest, b"processgroupnccl") {
-                    return LineDiagnosticKind::Fatal;
+                    let is_benign_info = *checked_torch_cpp_info
+                        .get_or_insert_with(|| is_benign_torch_cpp_info_line(trimmed));
+                    if !is_benign_info {
+                        return LineDiagnosticKind::Fatal;
+                    }
                 }
             }
             (b'p', b'a') => {
@@ -764,11 +801,25 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'u', b'n') => {
                 if starts_with_ascii_ci(rest, b"uncaught exception")
                     || starts_with_ascii_ci(rest, b"unhandled exception")
+                    || starts_with_ascii_ci(rest, b"unhandled system error")
+                    || starts_with_ascii_ci(rest, b"unhandled cuda error")
                     || starts_with_ascii_ci(rest, b"undefined reference to ")
+                    || starts_with_ascii_ci(rest, b"undefined symbol:")
                     || starts_with_ascii_ci(rest, b"unexpected end of file")
                     || starts_with_ascii_ci(rest, b"undefinedbehaviorsanitizer:")
                 {
                     return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'v', b'e') => {
+                if !has_glibc_version
+                    && (starts_with_ascii_ci(rest, b"version `glibc")
+                        || starts_with_ascii_ci(rest, b"version 'glibc"))
+                {
+                    if has_not_found {
+                        return LineDiagnosticKind::Fatal;
+                    }
+                    has_glibc_version = true;
                 }
             }
             (b'w', b'a') if starts_with_ascii_ci(rest, b"watchdog caught") => {
@@ -1651,6 +1702,118 @@ pub(crate) fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usiz
     }
 
     None
+}
+
+pub(crate) fn parse_torch_cpp_log_header(trimmed: &str) -> Option<(u8, &str, &str)> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 24
+        || bytes[0] != b'['
+        || !matches!(bytes[1], b'I' | b'W')
+        || bytes[6] != b' '
+        || bytes[9] != b':'
+        || bytes[12] != b':'
+        || bytes[15] != b'.'
+    {
+        return None;
+    }
+    if !(bytes[2..6].iter().all(u8::is_ascii_digit)
+        && bytes[7..9].iter().all(u8::is_ascii_digit)
+        && bytes[10..12].iter().all(u8::is_ascii_digit)
+        && bytes[13..15].iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    let level = bytes[1];
+    let mut i = 16;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 16 {
+        return None;
+    }
+    let ws_start = i;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i == ws_start {
+        return None;
+    }
+    let file_start = i;
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !matches!(bytes[i], b':' | b']' | b'[')
+    {
+        i += 1;
+    }
+    if i == file_start || i >= bytes.len() || bytes[i] != b':' {
+        return None;
+    }
+    let file_name = &trimmed[file_start..i];
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty()
+        || stem.ends_with('/')
+        || ext.is_empty()
+        || ext.len() > 8
+        || !ext.as_bytes()[0].is_ascii_alphabetic()
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    i += 1;
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == line_start || i >= bytes.len() || bytes[i] != b']' {
+        return None;
+    }
+    let after_bracket = &trimmed[i + 1..];
+    if !after_bracket.starts_with(' ') {
+        return None;
+    }
+    let payload = after_bracket.trim_start_matches(' ');
+    if payload.is_empty() {
+        return None;
+    }
+    Some((level, file_name, payload))
+}
+
+pub(crate) fn is_benign_torch_cpp_info_line(trimmed: &str) -> bool {
+    let Some((level, _, payload)) = parse_torch_cpp_log_header(trimmed) else {
+        return false;
+    };
+    if level != b'I' {
+        return false;
+    }
+    let payload_bytes = payload.as_bytes();
+    !contains_ascii_ci(payload_bytes, b"error")
+        && !contains_ascii_ci(payload_bytes, b"fatal")
+        && !contains_ascii_ci(payload_bytes, b"exception")
+        && !contains_ascii_ci(payload_bytes, b"traceback")
+        && !contains_alnum_word_ci(payload_bytes, b"oom")
+        && !contains_alnum_word_ci(payload_bytes, b"nan")
+        && !contains_alnum_word_ci(payload_bytes, b"inf")
+}
+
+pub(crate) fn contains_alnum_word_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = haystack.len();
+    let m = needle_lower.len();
+    if m == 0 || m > n {
+        return false;
+    }
+    let last = n - m;
+    let mut i = 0;
+    while i <= last {
+        if haystack[i..i + m].eq_ignore_ascii_case(needle_lower) {
+            let left_ok = i == 0 || !haystack[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + m == n || !haystack[i + m].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 #[inline]

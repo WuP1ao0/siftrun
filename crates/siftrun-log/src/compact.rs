@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use crate::diagnostic::{analyze_diagnostics, contains_ascii_ci, starts_with_ascii_ci};
+use crate::diagnostic::{
+    analyze_diagnostics, contains_alnum_word_ci, contains_ascii_ci, is_benign_torch_cpp_info_line,
+    parse_torch_cpp_log_header, starts_with_ascii_ci,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompactionConfig {
@@ -653,6 +656,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             if is_hf_logger_info_line(trimmed) {
                 return Some("<HF_LOGGER_INFO>");
             }
+            if is_torch_cpp_info_line(trimmed) {
+                return Some("<TORCH_CPP_INFO>");
+            }
             if !contains_build_error_keyword(bytes) {
                 if is_deepspeed_info_chatter_line(trimmed) {
                     return Some("<DEEPSPEED_INFO>");
@@ -783,6 +789,7 @@ fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
             | "<LIGHTNING_INIT>"
             | "<NN_MODULE_LAYER>"
             | "<HF_LOGGER_INFO>"
+            | "<TORCH_CPP_INFO>"
     )
 }
 
@@ -1100,6 +1107,31 @@ fn is_vllm_info_chatter_line(trimmed: &str) -> bool {
     !contains_deepspeed_vllm_excluded_keyword(trimmed.as_bytes())
 }
 
+fn is_torch_cpp_info_line(trimmed: &str) -> bool {
+    if is_benign_torch_cpp_info_line(trimmed) {
+        return true;
+    }
+    let Some((level, file_name, payload)) = parse_torch_cpp_log_header(trimmed) else {
+        return false;
+    };
+    if level != b'W' {
+        return false;
+    }
+    let is_socket_cpp = file_name == "socket.cpp" || file_name.ends_with("/socket.cpp");
+    if !is_socket_cpp || !payload.starts_with("[c10d] ") {
+        return false;
+    }
+    let payload_bytes = payload.as_bytes();
+    !contains_ascii_ci(payload_bytes, b"fatal")
+        && !contains_ascii_ci(payload_bytes, b"watchdog")
+        && !contains_ascii_ci(payload_bytes, b"timeout")
+        && !contains_ascii_ci(payload_bytes, b"exception")
+        && !contains_ascii_ci(payload_bytes, b"traceback")
+        && !contains_alnum_word_ci(payload_bytes, b"oom")
+        && !contains_alnum_word_ci(payload_bytes, b"nan")
+        && !contains_alnum_word_ci(payload_bytes, b"inf")
+}
+
 fn is_hf_logger_info_line(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
     if !bytes.starts_with(b"[INFO|") {
@@ -1179,27 +1211,6 @@ fn contains_deepspeed_vllm_excluded_keyword(bytes: &[u8]) -> bool {
         || contains_ascii_ci(bytes, b"perplexity")
         || contains_ascii_ci(bytes, b"throughput")
         || contains_ascii_ci(bytes, b"tok/s")
-}
-
-fn contains_alnum_word_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let n = haystack.len();
-    let m = needle_lower.len();
-    if m == 0 || m > n {
-        return false;
-    }
-    let last = n - m;
-    let mut i = 0;
-    while i <= last {
-        if haystack[i..i + m].eq_ignore_ascii_case(needle_lower) {
-            let left_ok = i == 0 || !haystack[i - 1].is_ascii_alphanumeric();
-            let right_ok = i + m == n || !haystack[i + m].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 fn is_inductor_autotune_kernel_row(line: &str, trimmed: &str) -> bool {
