@@ -2562,3 +2562,288 @@ fn filtered_query_metrics_retains_rare_series_and_early_anomaly_across_5000_step
     assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
     Ok(())
 }
+
+#[test]
+fn early_camelcase_and_interleaved_hybrid_search_pagination_has_zero_skips_or_duplicates()
+-> Result<(), Box<dyn Error>> {
+    use std::collections::HashSet;
+
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c16_camelcase")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c16_camelcase",
+        "exp_c16_interleaved",
+        None,
+        1000,
+    )?)?;
+
+    let mut expected_seqs = Vec::new();
+    for seq in 1..=20u64 {
+        let (stream, text, has_fatal_trace, should_match) = match seq {
+            1 => (
+                LogStream::Stderr,
+                "EARLY_CAMELCASE_HIT torch.cuda.OutOfMemoryError: alloc 24 GiB".to_owned(),
+                true,
+                true,
+            ),
+            4 | 7 | 13 => (
+                LogStream::Stderr,
+                format!("seq={seq} torch.cuda.OutOfMemoryError during backward"),
+                true,
+                true,
+            ),
+            2 | 3 | 5 | 8 | 9 | 10 | 11 | 12 | 15 | 18 | 19 => (
+                LogStream::Stdout,
+                format!("seq={seq} standalone OutOfMemory warning"),
+                false,
+                true,
+            ),
+            _ => (
+                LogStream::Stdout,
+                format!("seq={seq} steady training step loss=0.25"),
+                false,
+                false,
+            ),
+        };
+        if should_match {
+            expected_seqs.push(seq);
+        }
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let mut collected_seqs = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, cursor, 5)?;
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 5);
+        for chunk in &page {
+            assert!(seen_ids.insert(chunk.chunk_id));
+            collected_seqs.push(chunk.seq);
+        }
+        cursor = page.last().map(|c| c.seq);
+    }
+    assert_eq!(collected_seqs, expected_seqs);
+
+    let first_page = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, None, 5)?;
+    assert_eq!(
+        first_page.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert!(first_page[0].content_text.contains("EARLY_CAMELCASE_HIT"));
+
+    let stderr_only =
+        store.search_logs_fts(&exp.exp_id, "OutOfMemory", Some(LogStream::Stderr), None, 2)?;
+    assert_eq!(
+        stderr_only.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![1, 4]
+    );
+    let stderr_page2 = store.search_logs_fts(
+        &exp.exp_id,
+        "OutOfMemory",
+        Some(LogStream::Stderr),
+        Some(4),
+        2,
+    )?;
+    assert_eq!(
+        stderr_page2.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![7, 13]
+    );
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn dual_stream_shared_seq_camelcase_hit_is_never_skipped_when_fts_fills_limit()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_dual_stream_seq")?;
+    store.ensure_workspace(&ws)?;
+
+    let exp_stderr_first = store.create_experiment(&sample_experiment(
+        "ws_dual_stream_seq",
+        "exp_dual_stderr_first",
+        None,
+        1000,
+    )?)?;
+    let camel_text = "EARLY_DUAL_STREAM torch.cuda.OutOfMemoryError";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_stderr_first.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: camel_text.len(),
+        compacted_bytes: camel_text.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: camel_text.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1001,
+    })?;
+    for seq in 1..=5u64 {
+        let text = format!("stdout seq={seq} standalone OutOfMemory");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_stderr_first.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1001 + seq as i64,
+        })?;
+    }
+
+    let hits_first =
+        store.search_logs_fts(&exp_stderr_first.exp_id, "OutOfMemory", None, None, 5)?;
+    assert_eq!(hits_first.len(), 5);
+    assert_eq!(
+        hits_first
+            .iter()
+            .map(|c| (c.stream, c.seq))
+            .collect::<Vec<_>>(),
+        vec![
+            (LogStream::Stderr, 1),
+            (LogStream::Stdout, 1),
+            (LogStream::Stdout, 2),
+            (LogStream::Stdout, 3),
+            (LogStream::Stdout, 4),
+        ]
+    );
+    assert!(hits_first[0].content_text.contains("EARLY_DUAL_STREAM"));
+
+    let exp_stdout_first = store.create_experiment(&sample_experiment(
+        "ws_dual_stream_seq",
+        "exp_dual_stdout_first",
+        None,
+        2000,
+    )?)?;
+    for seq in 1..=5u64 {
+        let text = format!("stdout seq={seq} standalone OutOfMemory");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_stdout_first.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 2000 + seq as i64,
+        })?;
+    }
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_stdout_first.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: camel_text.len(),
+        compacted_bytes: camel_text.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: camel_text.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 2010,
+    })?;
+
+    let hits_second =
+        store.search_logs_fts(&exp_stdout_first.exp_id, "OutOfMemory", None, None, 5)?;
+    assert_eq!(hits_second.len(), 5);
+    assert_eq!(
+        hits_second
+            .iter()
+            .map(|c| (c.stream, c.seq))
+            .collect::<Vec<_>>(),
+        vec![
+            (LogStream::Stdout, 1),
+            (LogStream::Stderr, 1),
+            (LogStream::Stdout, 2),
+            (LogStream::Stdout, 3),
+            (LogStream::Stdout, 4),
+        ]
+    );
+    assert!(hits_second[1].content_text.contains("EARLY_DUAL_STREAM"));
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn zero_seq_camelcase_hit_is_never_skipped_when_fts_fills_limit() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_zero_seq")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_zero_seq",
+        "exp_zero_seq",
+        None,
+        1000,
+    )?)?;
+
+    let zero_text = "EARLY_ZERO_SEQ torch.cuda.OutOfMemoryError";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 0,
+        raw_bytes: zero_text.len(),
+        compacted_bytes: zero_text.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: zero_text.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1000,
+    })?;
+    for seq in 1..=5u64 {
+        let text = format!("stdout seq={seq} standalone OutOfMemory");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let page1 = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, None, 5)?;
+    assert_eq!(
+        page1.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(page1[0].stream, LogStream::Stderr);
+    assert!(page1[0].content_text.contains("EARLY_ZERO_SEQ"));
+
+    let page2 = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, Some(4), 5)?;
+    assert_eq!(page2.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![5]);
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}

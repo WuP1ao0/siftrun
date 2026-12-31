@@ -565,15 +565,21 @@ impl ExperimentStore for SqliteExperimentStore {
             matched
         };
 
-        if chunks.len() >= limit_usize {
-            return Ok(chunks);
-        }
+        let max_seq = if chunks.len() >= limit_usize {
+            match chunks.last().map(|c| c.seq) {
+                Some(seq) => Some(u64_to_i64("max_seq", seq)?),
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let fts_keys: Vec<(u64, i64)> = chunks.iter().map(|c| (c.seq, c.chunk_id)).collect();
         let fallback_params = FallbackSearchParams {
             exp_id,
             stream: stream_str,
             after_seq: after_seq_i64,
+            max_seq,
             terms: &terms,
             fts_keys: &fts_keys,
             limit: limit_usize,
@@ -1201,6 +1207,7 @@ struct FallbackSearchParams<'a> {
     exp_id: &'a ExperimentId,
     stream: Option<&'a str>,
     after_seq: Option<i64>,
+    max_seq: Option<i64>,
     terms: &'a [String],
     fts_keys: &'a [(u64, i64)],
     limit: usize,
@@ -1244,7 +1251,7 @@ fn build_fallback_sql_plan(
     } else {
         0
     };
-    let mut bound_values = Vec::with_capacity(4 + sql_ascii_terms.len() + excluded_capacity);
+    let mut bound_values = Vec::with_capacity(5 + sql_ascii_terms.len() + excluded_capacity);
     bound_values.push(Value::Text(params_in.exp_id.as_str().to_owned()));
 
     if let Some(stream) = params_in.stream {
@@ -1257,6 +1264,12 @@ fn build_fallback_sql_plan(
         let idx = bound_values.len() + 1;
         sql.push_str(&format!(" AND seq > ?{idx}"));
         bound_values.push(Value::Integer(after_seq));
+    }
+
+    if let Some(max_seq) = params_in.max_seq {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" AND seq <= ?{idx}"));
+        bound_values.push(Value::Integer(max_seq));
     }
 
     if exclude_fts_in_sql {
@@ -1985,6 +1998,7 @@ mod tests {
             exp_id: &exp_id,
             stream: Some("stderr"),
             after_seq: Some(1),
+            max_seq: None,
             terms: &ascii_terms,
             fts_keys: &fts_keys,
             limit: 5,
@@ -2049,6 +2063,7 @@ mod tests {
                 exp_id: &exp_id,
                 stream: None,
                 after_seq: Some(1),
+                max_seq: None,
                 terms: &ascii_terms,
                 fts_keys: &fts_keys,
                 limit: 5,
@@ -2078,6 +2093,7 @@ mod tests {
             exp_id: &exp_id,
             stream: None,
             after_seq: None,
+            max_seq: None,
             terms: &mixed_terms,
             fts_keys: &[],
             limit: 5,
@@ -2099,6 +2115,7 @@ mod tests {
             exp_id: &exp_id,
             stream: None,
             after_seq: None,
+            max_seq: None,
             terms: &injection_terms,
             fts_keys: &[],
             limit: 10,
@@ -2743,6 +2760,350 @@ mod tests {
         assert!(capped.iter().all(|m| m.step == Some(2)));
         assert_eq!(capped[0].name, "series_016");
         assert_eq!(capped.last().map(|m| m.name.as_str()), Some("series_120"));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_max_seq_fallback_plan_uses_exp_seq_index_without_table_scan()
+    -> Result<(), Box<dyn Error>> {
+        use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
+        use siftrun_core::ExperimentId;
+
+        use super::{FallbackSearchParams, build_fallback_sql_plan};
+        use crate::fts::extract_search_terms;
+
+        let exp_id = ExperimentId::new("exp_bounded_plan")?;
+        let terms = extract_search_terms("OutOfMemory");
+        let fts_keys = vec![
+            (2u64, 2i64),
+            (3u64, 3i64),
+            (4u64, 4i64),
+            (5u64, 5i64),
+            (6u64, 6i64),
+        ];
+
+        let plan_head = build_fallback_sql_plan(&FallbackSearchParams {
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: None,
+            max_seq: Some(6),
+            terms: &terms,
+            fts_keys: &fts_keys,
+            limit: 5,
+        })?;
+        assert!(plan_head.sql.contains("WHERE exp_id = ?1 AND seq <= ?2"));
+        assert!(
+            plan_head
+                .sql
+                .contains("AND chunk_id NOT IN (?3, ?4, ?5, ?6, ?7)")
+        );
+        assert!(
+            plan_head
+                .sql
+                .contains("AND instr(lower(content_text), ?8) > 0")
+        );
+        assert!(
+            plan_head
+                .sql
+                .contains("ORDER BY seq ASC, chunk_id ASC LIMIT ?9;")
+        );
+        assert_eq!(
+            plan_head.bound_values,
+            vec![
+                Value::Text("exp_bounded_plan".to_owned()),
+                Value::Integer(6),
+                Value::Integer(2),
+                Value::Integer(3),
+                Value::Integer(4),
+                Value::Integer(5),
+                Value::Integer(6),
+                Value::Text("outofmemory".to_owned()),
+                Value::Integer(5),
+            ]
+        );
+
+        let plan_range = build_fallback_sql_plan(&FallbackSearchParams {
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: Some(1),
+            max_seq: Some(6),
+            terms: &terms,
+            fts_keys: &fts_keys,
+            limit: 5,
+        })?;
+        assert!(
+            plan_range
+                .sql
+                .contains("WHERE exp_id = ?1 AND seq > ?2 AND seq <= ?3")
+        );
+
+        let plan_stream = build_fallback_sql_plan(&FallbackSearchParams {
+            exp_id: &exp_id,
+            stream: Some("stderr"),
+            after_seq: Some(1),
+            max_seq: Some(10),
+            terms: &terms,
+            fts_keys: &fts_keys,
+            limit: 5,
+        })?;
+        assert!(
+            plan_stream
+                .sql
+                .contains("WHERE exp_id = ?1 AND stream = ?2 AND seq > ?3 AND seq <= ?4")
+        );
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        for (label, plan, require_exp_seq_index) in [
+            ("bounded_head", plan_head, true),
+            ("bounded_range", plan_range, true),
+            ("bounded_stream", plan_stream, false),
+        ] {
+            let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+            let mut stmt = conn.prepare(&explain_sql)?;
+            let mut rows = stmt.query(params_from_iter(plan.bound_values.iter()))?;
+            let mut details = Vec::new();
+            while let Some(row) = rows.next()? {
+                let detail: String = row.get(3)?;
+                details.push(detail);
+            }
+            let combined = details.join(" | ");
+            assert!(
+                !combined.contains("SCAN log_chunks"),
+                "expected {label} fallback query to avoid full table scan, got: {combined}"
+            );
+            assert!(
+                !combined.contains("TEMP B-TREE"),
+                "expected {label} fallback query to avoid temp B-tree sort, got: {combined}"
+            );
+            if require_exp_seq_index {
+                assert!(
+                    combined.contains("idx_log_chunks_exp_seq"),
+                    "expected {label} fallback query to use idx_log_chunks_exp_seq, got: {combined}"
+                );
+            } else {
+                assert!(
+                    combined.contains("USING INDEX"),
+                    "expected {label} fallback query to use an index, got: {combined}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn early_camelcase_chunk_is_not_skipped_when_fts_fills_limit_and_paginates_cleanly()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::{BTreeMap, HashSet};
+
+        use siftrun_core::{
+            CONFIG_SCHEMA_VERSION, ExecTargetSpec, ExperimentId, ExperimentStore, LogStream,
+            NewExperiment, NewLogChunk, WorkspaceId, WorkspaceRecord,
+        };
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let ws = WorkspaceRecord {
+            workspace_id: WorkspaceId::new("ws_early_camel")?,
+            root_path: "/workspace/early_camel".to_owned(),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        store.ensure_workspace(&ws)?;
+
+        let exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_early_camel")?,
+            workspace_id: ws.workspace_id.clone(),
+            name: "early-camelcase".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1000,
+        })?;
+
+        let early_text = "EARLY_CAMELCASE_HIT torch.cuda.OutOfMemoryError: alloc 16 GiB";
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stderr,
+            seq: 1,
+            raw_bytes: early_text.len(),
+            compacted_bytes: early_text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: true,
+            content_text: early_text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1001,
+        })?;
+
+        for seq in 2..=12u64 {
+            let text = format!("step={seq} standalone OutOfMemory warning");
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp.exp_id.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: false,
+                content_text: text,
+                artifact_ref: None,
+                created_at_ms: 1000 + seq as i64,
+            })?;
+        }
+
+        let page1 = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, None, 5)?;
+        assert_eq!(
+            page1.iter().map(|c| c.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(page1[0].content_text.contains("EARLY_CAMELCASE_HIT"));
+
+        let page2 = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, Some(5), 5)?;
+        assert_eq!(
+            page2.iter().map(|c| c.seq).collect::<Vec<_>>(),
+            vec![6, 7, 8, 9, 10]
+        );
+
+        let page3 = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, Some(10), 5)?;
+        assert_eq!(
+            page3.iter().map(|c| c.seq).collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+
+        let page4 = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, Some(12), 5)?;
+        assert!(page4.is_empty());
+
+        let mut all_seqs = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for chunk in page1.iter().chain(page2.iter()).chain(page3.iter()) {
+            assert!(seen_ids.insert(chunk.chunk_id));
+            all_seqs.push(chunk.seq);
+        }
+        assert_eq!(all_seqs, (1..=12u64).collect::<Vec<_>>());
+
+        let contiguous_exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_contiguous_fts")?,
+            workspace_id: ws.workspace_id.clone(),
+            name: "contiguous-fts".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 2000,
+        })?;
+        for seq in 1..=8u64 {
+            let text = format!("step={seq} OutOfMemory standalone");
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: contiguous_exp.exp_id.clone(),
+                stream: LogStream::Stdout,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: false,
+                content_text: text,
+                artifact_ref: None,
+                created_at_ms: 2000 + seq as i64,
+            })?;
+        }
+        let fast_page =
+            store.search_logs_fts(&contiguous_exp.exp_id, "OutOfMemory", None, None, 5)?;
+        assert_eq!(
+            fast_page.iter().map(|c| c.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        let stream_exp = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new("exp_stream_camel")?,
+            workspace_id: ws.workspace_id,
+            name: "stream-camelcase".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 600,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 3000,
+        })?;
+        let interleaved = [
+            (1u64, LogStream::Stdout, "stdout heartbeat 1", false),
+            (
+                2u64,
+                LogStream::Stderr,
+                "EARLY_STDERR_CAMELCASE torch.cuda.OutOfMemoryError",
+                true,
+            ),
+            (3u64, LogStream::Stdout, "stdout OutOfMemory notice", false),
+            (4u64, LogStream::Stderr, "stderr OutOfMemory hit 4", true),
+            (5u64, LogStream::Stdout, "stdout heartbeat 5", false),
+            (6u64, LogStream::Stderr, "stderr OutOfMemory hit 6", true),
+            (7u64, LogStream::Stdout, "stdout heartbeat 7", false),
+            (8u64, LogStream::Stderr, "stderr OutOfMemory hit 8", true),
+            (9u64, LogStream::Stderr, "stderr OutOfMemory hit 9", true),
+            (10u64, LogStream::Stderr, "stderr OutOfMemory hit 10", true),
+            (11u64, LogStream::Stderr, "stderr OutOfMemory hit 11", true),
+        ];
+        for (seq, stream, text, has_fatal_trace) in interleaved {
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: stream_exp.exp_id.clone(),
+                stream,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace,
+                content_text: text.to_owned(),
+                artifact_ref: None,
+                created_at_ms: 3000 + seq as i64,
+            })?;
+        }
+
+        let stderr_page1 = store.search_logs_fts(
+            &stream_exp.exp_id,
+            "OutOfMemory",
+            Some(LogStream::Stderr),
+            None,
+            5,
+        )?;
+        assert_eq!(
+            stderr_page1.iter().map(|c| c.seq).collect::<Vec<_>>(),
+            vec![2, 4, 6, 8, 9]
+        );
+        assert!(stderr_page1.iter().all(|c| c.stream == LogStream::Stderr));
+        assert!(
+            stderr_page1[0]
+                .content_text
+                .contains("EARLY_STDERR_CAMELCASE")
+        );
+
+        let stderr_page2 = store.search_logs_fts(
+            &stream_exp.exp_id,
+            "OutOfMemory",
+            Some(LogStream::Stderr),
+            Some(9),
+            5,
+        )?;
+        assert_eq!(
+            stderr_page2.iter().map(|c| c.seq).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert!(stderr_page2.iter().all(|c| c.stream == LogStream::Stderr));
         Ok(())
     }
 }
