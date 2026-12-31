@@ -63,6 +63,8 @@ struct LineFeatures {
     has_lbrace: bool,
     has_eq_or_colon: bool,
     has_percent: bool,
+    has_lparen: bool,
+    has_plus: bool,
 }
 
 fn scan_line_features(bytes: &[u8]) -> LineFeatures {
@@ -70,6 +72,8 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
     let mut has_lbrace = false;
     let mut has_eq_or_colon = false;
     let mut has_percent = false;
+    let mut has_lparen = false;
+    let mut has_plus = false;
 
     for &b in bytes {
         match b {
@@ -81,6 +85,8 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
             b'{' => has_lbrace = true,
             b'=' | b':' => has_eq_or_colon = true,
             b'%' => has_percent = true,
+            b'(' => has_lparen = true,
+            b'+' => has_plus = true,
             _ => {}
         }
     }
@@ -90,6 +96,8 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
         has_lbrace,
         has_eq_or_colon,
         has_percent,
+        has_lparen,
+        has_plus,
     }
 }
 
@@ -101,7 +109,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     let mut results = Vec::new();
     let mut seen_coord_metrics: HashSet<MetricDedupKey> = HashSet::new();
     let mut last_uncoord_by_name: HashMap<String, MetricDedupKey> = HashMap::new();
-    let mut active_table_headers: Option<Vec<String>> = None;
+    let mut active_table_headers: Option<Vec<TableHeaderCol>> = None;
     let mut banner_epoch: Option<i64> = None;
     let mut prev_fast_skip_line: Option<&str> = None;
 
@@ -118,6 +126,11 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         }
 
         let feats = scan_line_features(trimmed.as_bytes());
+
+        if feats.has_plus && is_ascii_table_border_line(trimmed) {
+            prev_fast_skip_line = None;
+            continue;
+        }
 
         if feats.pipe_count >= 2
             && let Some(table_metrics) =
@@ -152,6 +165,28 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             }
             prev_fast_skip_line = can_skip.then_some(trimmed);
             continue;
+        }
+
+        if feats.has_lparen
+            && let Some((avg_metrics, line_epoch)) =
+                try_extract_average_meter_line(trimmed, banner_epoch, feats.has_percent)
+        {
+            if !avg_metrics.is_empty() {
+                let can_skip = !has_conflicting_same_name_uncoord(&avg_metrics);
+                for metric in avg_metrics {
+                    push_deduped(
+                        metric,
+                        &mut results,
+                        &mut seen_coord_metrics,
+                        &mut last_uncoord_by_name,
+                    );
+                }
+                prev_fast_skip_line = can_skip.then_some(trimmed);
+                continue;
+            }
+            if let Some(ep) = line_epoch {
+                banner_epoch = Some(ep);
+            }
         }
 
         if !feats.has_eq_or_colon {
@@ -276,13 +311,39 @@ fn is_exploding_metric(name: &str, value: f64) -> bool {
     (name.contains("loss") || name.contains("grad_norm")) && value.abs() >= LOSS_EXPLOSION_THRESHOLD
 }
 
+struct TableHeaderCol {
+    name: String,
+    default_unit: Option<&'static str>,
+}
+
+fn is_ascii_table_border_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'+' || bytes[bytes.len() - 1] != b'+' {
+        return false;
+    }
+    let mut plus_count = 0usize;
+    let mut has_dash = false;
+    for &b in bytes {
+        match b {
+            b'+' => plus_count += 1,
+            b'-' | b'=' => has_dash = true,
+            b':' | b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    plus_count >= 2 && has_dash
+}
+
 fn try_parse_table_line(
     line: &str,
-    active_headers: &mut Option<Vec<String>>,
+    active_headers: &mut Option<Vec<TableHeaderCol>>,
     banner_epoch: Option<i64>,
 ) -> Option<Vec<ExtractedMetric>> {
     let cells = split_pipe_cells(line);
     if cells.len() < 2 {
+        if cells.len() == 1 && cells[0].contains('+') && is_separator_cell(cells[0]) {
+            return Some(Vec::new());
+        }
         return None;
     }
 
@@ -309,11 +370,11 @@ fn try_parse_table_line(
             let mut has_epoch_col = false;
 
             for (header, parsed) in headers.iter().zip(parsed_cells.iter()) {
-                if is_step_key(header) {
+                if is_step_key(&header.name) {
                     if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
                         row_step = float_to_coord(*value);
                     }
-                } else if is_epoch_key(header) {
+                } else if is_epoch_key(&header.name) {
                     has_epoch_col = true;
                     if let Some(ParsedValue::Finite { value, unit: None }) = parsed {
                         row_epoch = float_to_coord(*value);
@@ -327,19 +388,37 @@ fn try_parse_table_line(
 
             let mut out = Vec::new();
             for (header, parsed) in headers.iter().zip(parsed_cells) {
-                if is_step_key(header) || is_epoch_key(header) || is_ignored_key(header) {
+                if is_step_key(&header.name)
+                    || is_epoch_key(&header.name)
+                    || is_ignored_key(&header.name)
+                {
                     continue;
                 }
                 if let Some(val) = parsed {
-                    out.push(build_metric(header.clone(), row_step, row_epoch, val));
+                    let adjusted = match val {
+                        ParsedValue::Finite { value, unit: None }
+                            if header.default_unit.is_some() =>
+                        {
+                            ParsedValue::Finite {
+                                value,
+                                unit: header.default_unit,
+                            }
+                        }
+                        other => other,
+                    };
+                    out.push(build_metric(
+                        header.name.clone(),
+                        row_step,
+                        row_epoch,
+                        adjusted,
+                    ));
                 }
             }
             return Some(out);
         }
     }
 
-    if is_valid_table_header_row(&cells) {
-        let headers = cells.into_iter().map(normalize_table_header).collect();
+    if let Some(headers) = parse_table_header_row(&cells) {
         *active_headers = Some(headers);
         return Some(Vec::new());
     }
@@ -373,37 +452,89 @@ fn is_separator_cell(cell: &str) -> bool {
     has_dash
 }
 
-fn is_valid_table_header_row(cells: &[&str]) -> bool {
+fn parse_table_header_row(cells: &[&str]) -> Option<Vec<TableHeaderCol>> {
     if cells.len() < 2 {
+        return None;
+    }
+    let mut cols = Vec::with_capacity(cells.len());
+    for &cell in cells {
+        cols.push(parse_table_header_cell(cell)?);
+    }
+    Some(cols)
+}
+
+fn parse_table_header_cell(cell: &str) -> Option<TableHeaderCol> {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed.contains('=') || trimmed.contains(':') || parse_metric_value(trimmed).is_some() {
+        return None;
+    }
+
+    let (name, default_unit) = if let Some(without_close) = trimmed.strip_suffix(')') {
+        let open_pos = without_close.find('(')?;
+        let base = without_close[..open_pos].trim();
+        let inner = without_close[open_pos + 1..].trim();
+        if base.is_empty()
+            || inner.is_empty()
+            || base.contains(')')
+            || inner.contains('(')
+            || inner.contains(')')
+            || !is_valid_header_base(base)
+        {
+            return None;
+        }
+        if let Some(unit) = parse_unit_suffix(inner) {
+            (normalize_table_header(base), Some(unit))
+        } else if is_valid_header_qualifier(inner) {
+            let base_norm = normalize_table_header(base);
+            let qual_norm = normalize_table_header(inner);
+            (format!("{base_norm}_{qual_norm}"), None)
+        } else {
+            return None;
+        }
+    } else {
+        if trimmed.contains('(') || trimmed.contains(')') || !is_valid_header_base(trimmed) {
+            return None;
+        }
+        (normalize_table_header(trimmed), None)
+    };
+
+    if name.len() > 64 {
+        return None;
+    }
+    if !is_step_key(&name) && !is_epoch_key(&name) && !is_valid_metric_key(&name) {
+        return None;
+    }
+    Some(TableHeaderCol { name, default_unit })
+}
+
+fn is_valid_header_base(text: &str) -> bool {
+    if text.is_empty() || text.contains('=') || text.contains(':') {
         return false;
     }
-    for &cell in cells {
-        if cell.is_empty() || cell.len() > 48 {
-            return false;
-        }
-        if cell.contains('=') || cell.contains(':') {
-            return false;
-        }
-        if parse_metric_value(cell).is_some() {
-            return false;
-        }
-        if !cell.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-            return false;
-        }
-        if !cell.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@' | b' ')
-        }) {
-            return false;
-        }
-        let normalized = normalize_table_header(cell);
-        if !is_step_key(&normalized)
-            && !is_epoch_key(&normalized)
-            && !is_valid_metric_key(&normalized)
-        {
-            return false;
-        }
+    if parse_metric_value(text).is_some() {
+        return false;
     }
-    true
+    if !text.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'@' | b' '))
+}
+
+fn is_valid_header_qualifier(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
 }
 
 fn normalize_table_header(cell: &str) -> String {
@@ -421,6 +552,224 @@ fn normalize_table_header(cell: &str) -> String {
         }
     }
     out
+}
+
+fn try_extract_average_meter_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+    has_percent: bool,
+) -> Option<(Vec<ExtractedMetric>, Option<i64>)> {
+    if is_system_error_kv_skip_line(line)
+        || starts_with_error_class_prefix(line)
+        || (has_percent && is_incomplete_progress_bar_line(line))
+    {
+        return None;
+    }
+
+    let (mut line_epoch, mut line_step) = parse_bracketed_coords(line);
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
+    let mut key_buf = [0u8; 64];
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() && is_key_boundary(bytes, i) {
+            let key_start = i;
+            let mut k_end = i;
+            while k_end < n && is_key_char(bytes[k_end]) {
+                k_end += 1;
+            }
+            let key_len = k_end - key_start;
+
+            if (2..=64).contains(&key_len) && k_end < n && matches!(bytes[k_end], b' ' | b'\t') {
+                let v_start = skip_ascii_hspaces(bytes, k_end);
+                if v_start < n && bytes[v_start] != b'=' && bytes[v_start] != b':' {
+                    let v_end = scan_average_meter_val_end(bytes, v_start);
+                    let val_raw = line[v_start..v_end].trim_end_matches([',', ';']);
+                    if let Some(parsed_val) = parse_metric_value(val_raw) {
+                        let p_start = skip_ascii_hspaces(bytes, v_end);
+                        if p_start < n
+                            && bytes[p_start] == b'('
+                            && let Some(close_rel) = line[p_start + 1..].find(')')
+                        {
+                            let avg_raw = line[p_start + 1..p_start + 1 + close_rel].trim();
+                            if !avg_raw.is_empty() && parse_metric_value(avg_raw).is_some() {
+                                let key_lower =
+                                    lowercase_ascii_into(&bytes[key_start..k_end], &mut key_buf);
+                                if !is_step_key(key_lower)
+                                    && !is_epoch_key(key_lower)
+                                    && !is_ignored_key(key_lower)
+                                    && is_valid_metric_key(key_lower)
+                                {
+                                    raw_pairs.push((key_lower.to_owned(), parsed_val));
+                                }
+                                i = p_start + 1 + close_rel + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i = k_end;
+            continue;
+        }
+        i += 1;
+    }
+
+    if raw_pairs.is_empty() {
+        return None;
+    }
+
+    if line_epoch.is_none() {
+        line_epoch = extract_bare_coord(line, b"epoch");
+    }
+    if line_step.is_none() {
+        line_step = extract_bare_coord(line, b"step");
+    }
+
+    let effective_epoch = line_epoch.or(banner_epoch);
+    let mut metrics = Vec::with_capacity(raw_pairs.len());
+    for (name, parsed) in raw_pairs {
+        metrics.push(build_metric(name, line_step, effective_epoch, parsed));
+    }
+
+    Some((metrics, line_epoch))
+}
+
+fn parse_bracketed_coords(line: &str) -> (Option<i64>, Option<i64>) {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut line_epoch: Option<i64> = None;
+    let mut line_step: Option<i64> = None;
+    let mut i = 0;
+
+    while i < n {
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !is_key_char(bytes[i - 1])) {
+            let rest = &bytes[i..];
+            if starts_with_ascii_ci(rest, b"epoch") && (i + 5 == n || !is_key_char(bytes[i + 5])) {
+                let j = skip_coord_label_sep(bytes, i + 5);
+                if let Some((ep, after_ep)) = parse_bracket_coord(bytes, j, false) {
+                    line_epoch = Some(ep);
+                    let k = skip_ascii_hspaces(bytes, after_ep);
+                    if let Some((st, after_st)) = parse_bracket_coord(bytes, k, false) {
+                        line_step = Some(st);
+                        i = after_st;
+                        continue;
+                    }
+                    i = after_ep;
+                    continue;
+                }
+            } else if line_step.is_none() {
+                let matched_len = if starts_with_ascii_ci(rest, b"train")
+                    && (i + 5 == n || !is_key_char(bytes[i + 5]))
+                {
+                    Some(5)
+                } else if (starts_with_ascii_ci(rest, b"test")
+                    || starts_with_ascii_ci(rest, b"eval"))
+                    && (i + 4 == n || !is_key_char(bytes[i + 4]))
+                {
+                    Some(4)
+                } else if starts_with_ascii_ci(rest, b"val")
+                    && (i + 3 == n || !is_key_char(bytes[i + 3]))
+                {
+                    Some(3)
+                } else {
+                    None
+                };
+
+                if let Some(kw_len) = matched_len {
+                    let j = skip_coord_label_sep(bytes, i + kw_len);
+                    if let Some((st, after_st)) = parse_bracket_coord(bytes, j, true) {
+                        line_step = Some(st);
+                        i = after_st;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    (line_epoch, line_step)
+}
+
+#[inline]
+fn skip_ascii_hspaces(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_coord_label_sep(bytes: &[u8], i: usize) -> usize {
+    let mut j = skip_ascii_hspaces(bytes, i);
+    if j < bytes.len() && bytes[j] == b':' {
+        j = skip_ascii_hspaces(bytes, j + 1);
+    }
+    j
+}
+
+fn parse_bracket_coord(bytes: &[u8], start: usize, require_slash: bool) -> Option<(i64, usize)> {
+    let n = bytes.len();
+    if start >= n || bytes[start] != b'[' {
+        return None;
+    }
+    let mut i = skip_ascii_hspaces(bytes, start + 1);
+    let d_start = i;
+    let mut coord: i64 = 0;
+    while i < n && bytes[i].is_ascii_digit() {
+        let digit = i64::from(bytes[i] - b'0');
+        coord = coord.checked_mul(10)?.checked_add(digit)?;
+        i += 1;
+    }
+    if i == d_start {
+        return None;
+    }
+    i = skip_ascii_hspaces(bytes, i);
+    let mut has_slash = false;
+    if i < n && bytes[i] == b'/' {
+        has_slash = true;
+        i = skip_ascii_hspaces(bytes, i + 1);
+        let den_start = i;
+        while i < n && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == den_start {
+            return None;
+        }
+        i = skip_ascii_hspaces(bytes, i);
+    }
+    if require_slash && !has_slash {
+        return None;
+    }
+    if i < n && bytes[i] == b']' {
+        Some((coord, i + 1))
+    } else {
+        None
+    }
+}
+
+fn scan_average_meter_val_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'|' | b']' | b'}') {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn starts_with_error_class_prefix(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && is_key_char(bytes[i]) {
+        i += 1;
+    }
+    i > 0 && i < bytes.len() && bytes[i] == b':' && looks_like_error_key(&line[..i])
 }
 
 fn try_extract_json_line(line: &str, banner_epoch: Option<i64>) -> Option<Vec<ExtractedMetric>> {
