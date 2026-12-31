@@ -129,6 +129,10 @@ fn fold_consecutive<S: AsRef<str>>(
                 tmpl_end += 1;
                 continue;
             }
+            if cur_tmpl == "<NN_MODULE_LAYER>" && is_indented_closing_paren(candidate) {
+                tmpl_end += 1;
+                continue;
+            }
             line_template_into(candidate, &mut next_tmpl);
             if templates_match_for_folding(&cur_tmpl, &next_tmpl) {
                 tmpl_end += 1;
@@ -342,25 +346,42 @@ pub(crate) fn line_template_into(line: &str, out: &mut String) {
             if span_start < i {
                 out.push_str(&line[span_start..i]);
             }
+            let run_start = i;
             let first_len = progress_bar_char_len_at(bytes, i);
-            let first_slice = &line[i..i + first_len];
+            let mut has_utf8_bar = first_len == 3;
             let mut run = 1usize;
             i += first_len;
             while i < len {
                 let next_len = progress_bar_char_len_at(bytes, i);
                 if next_len > 0 {
+                    if next_len == 3 {
+                        has_utf8_bar = true;
+                    }
                     run += 1;
                     i += next_len;
                 } else {
                     break;
                 }
             }
-            if run >= 3 {
+            if has_utf8_bar {
+                let ws_start = i;
+                while i < len && bytes[i] == b' ' {
+                    i += 1;
+                }
+                let trailing_spaces = i - ws_start;
+                if run >= 3 || (trailing_spaces >= 1 && run + trailing_spaces >= 3) {
+                    normalize_space_before_inline_bar(out);
+                    out.push_str("<B>");
+                    if trailing_spaces > 0 && i < len {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push_str(&line[run_start..i]);
+                }
+            } else if run >= 3 {
                 out.push_str("<B>");
             } else {
-                for _ in 0..run {
-                    out.push_str(first_slice);
-                }
+                out.push_str(&line[run_start..i]);
             }
             span_start = i;
             continue;
@@ -646,6 +667,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             if is_ray_actor_info_chatter_line(trimmed) {
                 return Some("<RAY_INFO>");
             }
+            if is_nn_module_child_layer_line(line, trimmed) {
+                return Some("<NN_MODULE_LAYER>");
+            }
         }
         b'B' if !contains_build_error_keyword(bytes) => {
             if is_bare_build_object_step(trimmed) {
@@ -752,7 +776,64 @@ fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
             | "<VLLM_INFO>"
             | "<RAY_INFO>"
             | "<LIGHTNING_INIT>"
+            | "<NN_MODULE_LAYER>"
     )
+}
+
+fn is_indented_closing_paren(line: &str) -> bool {
+    line.starts_with("  ") && line.trim() == ")"
+}
+
+fn is_nn_module_child_layer_line(raw_line: &str, trimmed: &str) -> bool {
+    if !raw_line.starts_with("  ") {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 7 || bytes[0] != b'(' {
+        return false;
+    }
+    if contains_nn_module_excluded_keyword(bytes) {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        i += 1;
+    }
+    if i == 1 || i + 3 > bytes.len() || &bytes[i..i + 3] != b"): " {
+        return false;
+    }
+    i += 3;
+    if i < bytes.len() && bytes[i].is_ascii_digit() {
+        let count_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > count_start && i + 3 <= bytes.len() && &bytes[i..i + 3] == b" x " {
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_uppercase() {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i < bytes.len() && bytes[i] == b'('
+}
+
+fn contains_nn_module_excluded_keyword(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"error")
+        || contains_ascii_ci(bytes, b"fatal")
+        || contains_ascii_ci(bytes, b"warn")
+        || contains_ascii_ci(bytes, b"exception")
+        || contains_ascii_ci(bytes, b"traceback")
+        || contains_ascii_ci(bytes, b"failed")
+        || contains_alnum_word_ci(bytes, b"oom")
+        || contains_alnum_word_ci(bytes, b"nan")
+        || contains_alnum_word_ci(bytes, b"inf")
 }
 
 fn is_ray_timestamped_info_line(trimmed: &str) -> bool {
@@ -1829,6 +1910,41 @@ fn normalize_space_before_pct_bar(out: &mut String) {
     }
 }
 
+fn normalize_space_before_inline_bar(out: &mut String) {
+    let bytes = out.as_bytes();
+    let len = bytes.len();
+    let mut ws_start = len;
+    while ws_start > 0 && bytes[ws_start - 1] == b' ' {
+        ws_start -= 1;
+    }
+    let trailing_ws = len - ws_start;
+    if ws_start > 0 && trailing_ws > 1 {
+        out.truncate(ws_start + 1);
+    }
+
+    let suffix = if out.ends_with("<N>/<N> ") {
+        "<N>/<N> "
+    } else if out.ends_with("<N> ") {
+        "<N> "
+    } else {
+        return;
+    };
+    let token_start = out.len() - suffix.len();
+    let mut pre_ws_start = token_start;
+    let updated = out.as_bytes();
+    while pre_ws_start > 0 && updated[pre_ws_start - 1] == b' ' {
+        pre_ws_start -= 1;
+    }
+    let pre_ws_count = token_start - pre_ws_start;
+    if pre_ws_start == 0 && pre_ws_count > 0 {
+        out.clear();
+        out.push_str(suffix);
+    } else if pre_ws_start > 0 && pre_ws_count > 1 {
+        out.truncate(pre_ws_start + 1);
+        out.push_str(suffix);
+    }
+}
+
 #[inline]
 fn is_utf8_progress_bar_at(bytes: &[u8], idx: usize) -> bool {
     if idx + 2 >= bytes.len() || bytes[idx] != 0xE2 {
@@ -1836,7 +1952,9 @@ fn is_utf8_progress_bar_at(bytes: &[u8], idx: usize) -> bool {
     }
     let b1 = bytes[idx + 1];
     let b2 = bytes[idx + 2];
-    (b1 == 0x94 && b2 == 0x81) || (b1 == 0x96 && (0x80..=0x9F).contains(&b2))
+    (b1 == 0x94 && matches!(b2, 0x80 | 0x81))
+        || (b1 == 0x95 && matches!(b2, 0xB8 | 0xBA))
+        || (b1 == 0x96 && (0x80..=0x9F).contains(&b2))
 }
 
 #[inline]
@@ -2615,6 +2733,101 @@ mod tests {
             assert_ne!(
                 tmpl, "<VLLM_INFO>",
                 "must NOT fold vLLM alert or metric line: {vllm_preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_keras3_and_rich_unicode_progress_bars_and_nn_module_layers() {
+        let mut t1 = String::new();
+        let mut t2 = String::new();
+        let mut t3 = String::new();
+        let mut t4 = String::new();
+
+        line_template_into(
+            "50/1000 ━                   0s 10ms/step - accuracy: 0.8100 - loss: 0.4200",
+            &mut t1,
+        );
+        line_template_into(
+            "100/1000 ━━                  0s 10ms/step - accuracy: 0.8300 - loss: 0.3900",
+            &mut t2,
+        );
+        line_template_into(
+            "950/1000 ━━━━━━━━━━━━━━━━━━━ 10s 10ms/step - accuracy: 0.9080 - loss: 0.2500",
+            &mut t3,
+        );
+        line_template_into(
+            "  50/1000 ━─────────────────── 0s 10ms/step - accuracy: 0.8100 - loss: 0.4200",
+            &mut t4,
+        );
+
+        assert_eq!(
+            t1,
+            "<N>/<N> <B> <N>s <N>ms/step - accuracy: <N> - loss: <N>"
+        );
+        assert_eq!(t1, t2);
+        assert_eq!(t1, t3);
+        assert_eq!(t1, t4);
+
+        let mut r1 = String::new();
+        let mut r2 = String::new();
+        let mut r3 = String::new();
+        line_template_into(
+            "Training ━━━╸────────────────────────   6% 0:00:01",
+            &mut r1,
+        );
+        line_template_into(
+            "Training ━━━━━━━━━━━━━━━━━━╺━━━━━━━━━  60% 0:00:12",
+            &mut r2,
+        );
+        line_template_into(
+            "Training ━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100% 0:00:20",
+            &mut r3,
+        );
+        assert_eq!(r1, "Training <B> <N> <N>:<N>:<N>");
+        assert_eq!(r1, r2);
+        assert_eq!(r1, r3);
+
+        let mut dash = String::new();
+        line_template_into("alpha ─ beta", &mut dash);
+        assert_eq!(dash, "alpha ─ beta");
+
+        let mut tmpl = String::new();
+        for layer_line in [
+            "  (model): LlamaModel(",
+            "    (embed_tokens): Embedding(128256, 4096)",
+            "      (0): LlamaDecoderLayer(",
+            "      (0-3): LlamaDecoderLayer(",
+            "      (0-3): 4 x LlamaDecoderLayer(",
+            "          (q_proj): Linear(in_features=4096, out_features=4096, bias=False)",
+            "          (act_fn): SiLU()",
+            "        (input_layernorm): LlamaRMSNorm((4096,), eps=1e-05)",
+        ] {
+            line_template_into(layer_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<NN_MODULE_LAYER>",
+                "expected <NN_MODULE_LAYER> for: {layer_line}"
+            );
+        }
+
+        for preserved in [
+            "LlamaForCausalLM(",
+            "(model): LlamaModel(",
+            "  (0): lowercase_fn(x)",
+            "  )",
+            "  (err): RuntimeError(failed)",
+            "  (loss): Linear(nan)",
+            "  (grad): Norm(inf)",
+            "  (mem): Allocator(OOM)",
+            "  (cfg): Module(warning: deprecated)",
+            "  (exc): ValueException(bad shape)",
+            "  (tb): Traceback(frame)",
+            "  (fatal): FatalLayer(abort)",
+        ] {
+            line_template_into(preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<NN_MODULE_LAYER>",
+                "must NOT fold non-module or error line: {preserved}"
             );
         }
     }
