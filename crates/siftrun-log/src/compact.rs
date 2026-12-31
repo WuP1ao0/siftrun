@@ -462,17 +462,84 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     match bytes[0] {
-        b'R' if trimmed.starts_with("Requirement already satisfied:") => {
-            return Some("<PIP_SATISFIED>");
+        b'R' => {
+            if trimmed.starts_with("Requirement already satisfied:") {
+                return Some("<PIP_SATISFIED>");
+            }
+            if is_git_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<GIT_PROGRESS>");
+            }
         }
-        b'C' if trimmed.starts_with("Collecting ") && !contains_error_or_failed(bytes) => {
-            return Some("<PKG_DOWNLOAD>");
+        b'C' => {
+            if trimmed.starts_with("Collecting ") && !contains_error_or_failed(bytes) {
+                return Some("<PKG_DOWNLOAD>");
+            }
+            if (trimmed.starts_with("Compiling ") || trimmed.starts_with("Checking "))
+                && contains_cargo_version_tag(bytes)
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<CARGO_BUILD>");
+            }
+            if is_git_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<GIT_PROGRESS>");
+            }
         }
-        b'D' if trimmed.starts_with("Downloading ") && !contains_error_or_failed(bytes) => {
-            return Some("<PKG_DOWNLOAD>");
+        b'D' => {
+            if trimmed.starts_with("Downloading ") && !contains_error_or_failed(bytes) {
+                return Some("<PKG_DOWNLOAD>");
+            }
+            if trimmed.starts_with("Downloaded ")
+                && contains_cargo_version_tag(bytes)
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<CARGO_BUILD>");
+            }
         }
-        b'U' if trimmed.starts_with("Using cached ") && !contains_error_or_failed(bytes) => {
-            return Some("<PKG_DOWNLOAD>");
+        b'U' => {
+            if trimmed.starts_with("Using cached ") && !contains_error_or_failed(bytes) {
+                return Some("<PKG_DOWNLOAD>");
+            }
+            if trimmed.starts_with("Unpacking ") && !contains_build_error_keyword(bytes) {
+                return Some("<APT_UNPACK>");
+            }
+            if is_git_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<GIT_PROGRESS>");
+            }
+        }
+        b'P' if trimmed.starts_with("Preparing to unpack ")
+            && !contains_build_error_keyword(bytes) =>
+        {
+            return Some("<APT_UNPACK>");
+        }
+        b'S' => {
+            if trimmed.starts_with("Selecting previously unselected package ")
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<APT_SELECT>");
+            }
+            if trimmed.starts_with("Setting up ") && !contains_build_error_keyword(bytes) {
+                return Some("<APT_SETUP>");
+            }
+            if trimmed.starts_with("Scanning dependencies of target ")
+                && !contains_build_error_keyword(bytes)
+            {
+                return Some("<BUILD_STEP>");
+            }
+        }
+        b'G' if is_apt_get_line(bytes) && !contains_build_error_keyword(bytes) => {
+            return Some("<APT_GET>");
+        }
+        b'[' if is_prefixed_build_step(trimmed) && !contains_build_error_keyword(bytes) => {
+            return Some("<BUILD_STEP>");
+        }
+        b'B' if is_bare_build_object_step(trimmed) && !contains_build_error_keyword(bytes) => {
+            return Some("<BUILD_STEP>");
+        }
+        b'L' if is_bare_link_step(trimmed) && !contains_build_error_keyword(bytes) => {
+            return Some("<BUILD_STEP>");
+        }
+        b'E' if trimmed.starts_with("Extracting ") && !contains_build_error_keyword(bytes) => {
+            return Some("<EXTRACT_PKG>");
         }
         b'w' if trimmed.starts_with("warnings.warn(") => {
             return Some("<LIB_WARNING_CALL>");
@@ -489,6 +556,136 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
 
 fn contains_error_or_failed(bytes: &[u8]) -> bool {
     contains_ascii_ci(bytes, b"error:") || contains_ascii_ci(bytes, b"failed")
+}
+
+fn contains_build_error_keyword(bytes: &[u8]) -> bool {
+    contains_error_or_failed(bytes) || contains_ascii_ci(bytes, b"fatal")
+}
+
+fn is_apt_get_line(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"Get:") {
+        return false;
+    }
+    let mut i = 4;
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start {
+        return false;
+    }
+    let ws_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws_start {
+        return false;
+    }
+    bytes[i..].starts_with(b"http")
+}
+
+fn is_prefixed_build_step(trimmed: &str) -> bool {
+    let Some(rest) = strip_build_progress_prefix(trimmed) else {
+        return false;
+    };
+    rest.starts_with("Building ")
+        || rest.starts_with("Linking ")
+        || rest.starts_with("Scanning dependencies of target ")
+}
+
+fn strip_build_progress_prefix(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    if len < 5 || bytes[0] != b'[' {
+        return None;
+    }
+    let mut i = 1;
+    while i < len && bytes[i] == b' ' {
+        i += 1;
+    }
+    let first_digits_start = i;
+    while i < len && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == first_digits_start || i >= len {
+        return None;
+    }
+    match bytes[i] {
+        b'%' => {
+            i += 1;
+        }
+        b'/' => {
+            i += 1;
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+            }
+            let second_digits_start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == second_digits_start {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if i + 1 >= len || bytes[i] != b']' || bytes[i + 1] != b' ' {
+        return None;
+    }
+    i += 2;
+    while i < len && bytes[i] == b' ' {
+        i += 1;
+    }
+    Some(&trimmed[i..])
+}
+
+fn is_bare_build_object_step(trimmed: &str) -> bool {
+    trimmed.starts_with("Building CXX object ")
+        || trimmed.starts_with("Building CUDA object ")
+        || trimmed.starts_with("Building C object ")
+}
+
+fn is_bare_link_step(trimmed: &str) -> bool {
+    trimmed.starts_with("Linking CXX ")
+        || trimmed.starts_with("Linking CUDA ")
+        || trimmed.starts_with("Linking C ")
+}
+
+fn contains_cargo_version_tag(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b' ' && bytes[i + 1] == b'v' && bytes[i + 2].is_ascii_digit() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_git_progress_line(trimmed: &str) -> bool {
+    let rest = trimmed
+        .strip_prefix("Receiving objects:")
+        .or_else(|| trimmed.strip_prefix("Resolving deltas:"))
+        .or_else(|| trimmed.strip_prefix("Compressing objects:"))
+        .or_else(|| trimmed.strip_prefix("Counting objects:"))
+        .or_else(|| trimmed.strip_prefix("Updating files:"));
+    let Some(after_colon) = rest else {
+        return false;
+    };
+    let bytes = after_colon.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > digits_start
+        && i + 2 < bytes.len()
+        && bytes[i] == b'%'
+        && bytes[i + 1] == b' '
+        && bytes[i + 2] == b'('
 }
 
 fn is_third_party_warning_line(line: &str) -> bool {
@@ -693,5 +890,136 @@ mod tests {
             &mut tmpl,
         );
         assert_ne!(tmpl, "<LIB_WARNING>");
+    }
+
+    #[test]
+    fn buckets_apt_cmake_ninja_cargo_extract_and_git_chatter_without_touching_errors() {
+        let mut tmpl = String::new();
+
+        line_template_into(
+            "Selecting previously unselected package libssl3:amd64.",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<APT_SELECT>");
+
+        line_template_into(
+            "Preparing to unpack .../libssl3_3.0.2-0ubuntu1_amd64.deb ...",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<APT_UNPACK>");
+
+        line_template_into("Unpacking libssl3:amd64 (3.0.2-0ubuntu1) ...", &mut tmpl);
+        assert_eq!(tmpl, "<APT_UNPACK>");
+
+        line_template_into("Setting up libssl3:amd64 (3.0.2-0ubuntu1) ...", &mut tmpl);
+        assert_eq!(tmpl, "<APT_SETUP>");
+
+        line_template_into(
+            "Get:12 https://archive.ubuntu.com/ubuntu jammy/main amd64 libssl3 [1900 kB]",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<APT_GET>");
+
+        line_template_into("Get: http://archive.ubuntu.com/ubuntu", &mut tmpl);
+        assert_ne!(tmpl, "<APT_GET>");
+
+        line_template_into(
+            "[  3%] Building CXX object csrc/CMakeFiles/ext.dir/flash_fwd_hdim32.cu.o",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[14/50] Building CUDA object csrc/CMakeFiles/ext.dir/rotary.cu.o",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[ 1/ 50] Building C object csrc/CMakeFiles/ext.dir/helper.c.o",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[100%] Linking CXX shared library libflash_attn.so",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[ 5%] Scanning dependencies of target flash_attn",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into("Scanning dependencies of target flash_attn", &mut tmpl);
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into("Building CXX object csrc/rotary.cu.o", &mut tmpl);
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into("Linking CXX shared library libext.so", &mut tmpl);
+        assert_eq!(tmpl, "<BUILD_STEP>");
+
+        line_template_into("Building model architecture from checkpoint", &mut tmpl);
+        assert_ne!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[ 12%] Building CXX object csrc/rotary.cu.o: error: unknown type",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[ 12%] Building CXX object csrc/rotary.cu.o FAILED",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<BUILD_STEP>");
+
+        line_template_into(
+            "[ 12%] Building CXX object csrc/rotary.cu.o: fatal: header missing",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<BUILD_STEP>");
+
+        line_template_into("   Compiling serde v1.0.219", &mut tmpl);
+        assert_eq!(tmpl, "<CARGO_BUILD>");
+
+        line_template_into("    Checking tokio v1.40.0 (/workspace/tokio)", &mut tmpl);
+        assert_eq!(tmpl, "<CARGO_BUILD>");
+
+        line_template_into("  Downloaded proc-macro2 v1.0.89", &mut tmpl);
+        assert_eq!(tmpl, "<CARGO_BUILD>");
+
+        line_template_into("Compiling shader graph for inference", &mut tmpl);
+        assert_ne!(tmpl, "<CARGO_BUILD>");
+
+        line_template_into("Compiling serde v1.0.219 failed", &mut tmpl);
+        assert_ne!(tmpl, "<CARGO_BUILD>");
+
+        line_template_into(
+            "Extracting pytorch-2.3.1-py3.11_cuda12.1.conda: 100%",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<EXTRACT_PKG>");
+
+        line_template_into("Extracting archive failed: unexpected EOF", &mut tmpl);
+        assert_ne!(tmpl, "<EXTRACT_PKG>");
+
+        line_template_into(
+            "Receiving objects:  10% (100/1000), 4.00 MiB | 14.20 MiB/s",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<GIT_PROGRESS>");
+
+        line_template_into("Resolving deltas: 100% (500/500)", &mut tmpl);
+        assert_eq!(tmpl, "<GIT_PROGRESS>");
+
+        line_template_into("E: Unable to locate package libfoo-dev", &mut tmpl);
+        assert_eq!(tmpl, "E: Unable to locate package libfoo-dev");
+
+        line_template_into("step=1 loss=2.1", &mut tmpl);
+        assert_eq!(tmpl, "step=<N> loss=<N>");
     }
 }
