@@ -17,6 +17,7 @@ const SUMMARY_MIN_FALLBACK_LINE_BYTES: usize = 96;
 const SUMMARY_FATAL_LINE_MAX_BYTES: usize = 512;
 const SUMMARY_CONTEXT_LINE_MAX_BYTES: usize = 256;
 const SUMMARY_MAX_BENIGN_WARNING_LINES: usize = 2;
+const SUMMARY_STDOUT_FATAL_CONTEXT_RADIUS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryLineTier {
@@ -239,6 +240,33 @@ struct TieredSummaryLines {
     warning_stderr: Vec<LogLineView>,
 }
 
+struct ParsedChunkLine<'a> {
+    text: &'a str,
+    is_fatal: bool,
+    is_benign_warning: bool,
+}
+
+fn compute_stdout_fatal_scope(lines: &[ParsedChunkLine<'_>]) -> Vec<bool> {
+    let n = lines.len();
+    let mut scope = vec![false; n];
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.is_fatal {
+            continue;
+        }
+        scope[idx] = true;
+        let start = idx.saturating_sub(SUMMARY_STDOUT_FATAL_CONTEXT_RADIUS);
+        let end = idx
+            .saturating_add(SUMMARY_STDOUT_FATAL_CONTEXT_RADIUS)
+            .min(n.saturating_sub(1));
+        for (neighbor_idx, slot) in scope.iter_mut().enumerate().take(end + 1).skip(start) {
+            if neighbor_idx == idx || !is_repeated_marker_line(lines[neighbor_idx].text) {
+                *slot = true;
+            }
+        }
+    }
+    scope
+}
+
 fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
     let mut tiered = TieredSummaryLines {
         fatal_stderr: Vec::new(),
@@ -253,6 +281,7 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
         if chunk.content_text.is_empty() {
             continue;
         }
+        let mut parsed_lines: Vec<ParsedChunkLine<'_>> = Vec::new();
         let mut in_traceback = false;
         let mut prev_was_benign_stderr_warning = false;
         for raw_line in chunk.content_text.lines() {
@@ -291,12 +320,37 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
             };
             prev_was_benign_stderr_warning = is_benign_warning;
 
-            let tier = classify_line_tier(
-                chunk.stream,
-                chunk.has_fatal_trace,
+            parsed_lines.push(ParsedChunkLine {
+                text: raw_line,
                 is_fatal,
                 is_benign_warning,
-                raw_line,
+            });
+        }
+
+        if parsed_lines.is_empty() {
+            continue;
+        }
+
+        let stdout_scoped_fatal = if chunk.stream == LogStream::Stdout
+            && chunk.has_fatal_trace
+            && parsed_lines.iter().any(|line| line.is_fatal)
+        {
+            Some(compute_stdout_fatal_scope(&parsed_lines))
+        } else {
+            None
+        };
+
+        for (idx, line) in parsed_lines.iter().enumerate() {
+            let (effective_chunk_fatal, effective_is_fatal) = match stdout_scoped_fatal.as_deref() {
+                Some(scope) => (false, scope[idx]),
+                None => (chunk.has_fatal_trace, line.is_fatal),
+            };
+            let tier = classify_line_tier(
+                chunk.stream,
+                effective_chunk_fatal,
+                effective_is_fatal,
+                line.is_benign_warning,
+                line.text,
             );
             let max_line_bytes = match tier {
                 SummaryLineTier::FatalStderr
@@ -309,7 +363,7 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
             let view = LogLineView {
                 seq: chunk.seq,
                 stream: chunk.stream,
-                text: truncate_utf8_bytes(raw_line, max_line_bytes),
+                text: truncate_utf8_bytes(line.text, max_line_bytes),
             };
             match tier {
                 SummaryLineTier::FatalStderr => tiered.fatal_stderr.push(view),
@@ -842,8 +896,14 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
     if is_traceback_header(trimmed) {
         return true;
     }
+    if trimmed.starts_with("FAILED ") {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let fatal_substrings = [
+        "[siftrun] execution_error:",
+        "[siftrun] execution_timeout:",
+        "ninja: build stopped",
         "cuda out of memory",
         "outofmemoryerror",
         "cuda error:",
@@ -896,7 +956,108 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
     if has_error_or_exception_class(trimmed) {
         return true;
     }
+    if has_compiler_error_diagnostic(&lower) {
+        return true;
+    }
     has_log_level_error_prefix(&lower)
+}
+
+fn has_compiler_error_diagnostic(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = ": error";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let after_idx = pos + needle.len();
+        let after = &bytes[after_idx..];
+        let suffix_ok = after.starts_with(b":")
+            || (after.starts_with(b"[")
+                && after[1..]
+                    .iter()
+                    .take(16)
+                    .position(|&b| b == b']')
+                    .is_some_and(|close| close > 0 && after.get(close + 2) == Some(&b':')));
+        if suffix_ok && has_compiler_location_before(&bytes[..pos]) {
+            return true;
+        }
+        search_from = after_idx;
+    }
+    false
+}
+
+fn has_compiler_location_before(before: &[u8]) -> bool {
+    if before.is_empty() {
+        return false;
+    }
+    let path_end = if before.last() == Some(&b')') {
+        let mut i = before.len() - 1;
+        let digits_end = i;
+        while i > 0 && before[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == digits_end {
+            return false;
+        }
+        if i > 0 && before[i - 1] == b',' {
+            i -= 1;
+            let line_end = i;
+            while i > 0 && before[i - 1].is_ascii_digit() {
+                i -= 1;
+            }
+            if i == line_end {
+                return false;
+            }
+        }
+        if i == 0 || before[i - 1] != b'(' {
+            return false;
+        }
+        i - 1
+    } else if before.last().is_some_and(u8::is_ascii_digit) {
+        let mut i = before.len();
+        while i > 0 && before[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == 0 || before[i - 1] != b':' {
+            return false;
+        }
+        let first_colon = i - 1;
+        let mut j = first_colon;
+        while j > 0 && before[j - 1].is_ascii_digit() {
+            j -= 1;
+        }
+        if j < first_colon && j > 0 && before[j - 1] == b':' {
+            j - 1
+        } else {
+            first_colon
+        }
+    } else {
+        return false;
+    };
+
+    if path_end == 0 {
+        return false;
+    }
+    let last_path_byte = before[path_end - 1];
+    if last_path_byte.is_ascii_whitespace() || last_path_byte == b':' {
+        return false;
+    }
+    let mut start = path_end;
+    while start > 0 && !before[start - 1].is_ascii_whitespace() {
+        start -= 1;
+    }
+    before[start..path_end]
+        .iter()
+        .any(|&b| b.is_ascii_alphabetic() || matches!(b, b'.' | b'/' | b'\\') || b >= 0x80)
+}
+
+fn starts_with_rustc_error_code(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("error[") else {
+        return false;
+    };
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    close > 0 && close <= 16 && rest[close + 1..].starts_with(':')
 }
 
 fn is_anomaly_diagnostic_line(line: &str) -> bool {
@@ -925,6 +1086,7 @@ fn is_anomaly_diagnostic_line(line: &str) -> bool {
 
 fn has_log_level_error_prefix(lower: &str) -> bool {
     lower.starts_with("error:")
+        || starts_with_rustc_error_code(lower)
         || lower.starts_with("[error]")
         || lower.contains(" [error] ")
         || lower.contains(" error: ")

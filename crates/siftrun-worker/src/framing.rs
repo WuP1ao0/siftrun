@@ -107,6 +107,10 @@ impl StreamCoalescer {
         Some(frame)
     }
 
+    pub(crate) fn pending_needs_newline(&self) -> bool {
+        !self.pending.is_empty() && self.pending.last() != Some(&b'\n')
+    }
+
     pub(crate) fn finish(&mut self) -> Option<Vec<u8>> {
         self.pending_since_ms = None;
         if self.pending.is_empty() {

@@ -851,6 +851,17 @@ pub(crate) enum FakeExecBehavior {
     TimedOut {
         os_pid: Option<u32>,
     },
+    SilentTimedOut {
+        os_pid: Option<u32>,
+    },
+    FailWithExecutionError {
+        message: String,
+    },
+    WaitForCancelThenError {
+        started: Arc<Notify>,
+        error_message: String,
+        os_pid: u32,
+    },
 }
 
 pub(crate) struct FakeExecutor {
@@ -966,6 +977,40 @@ impl FakeExecutor {
         Self {
             target_kind: ExecTargetKind::Local,
             behavior: FakeExecBehavior::TimedOut { os_pid },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn silent_timed_out(os_pid: Option<u32>) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::SilentTimedOut { os_pid },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn failing_with_error(message: impl Into<String>) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::FailWithExecutionError {
+                message: message.into(),
+            },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn wait_for_cancel_then_error(
+        started: Arc<Notify>,
+        error_message: impl Into<String>,
+        os_pid: u32,
+    ) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::WaitForCancelThenError {
+                started,
+                error_message: error_message.into(),
+                os_pid,
+            },
             invocations: AtomicU64::new(0),
         }
     }
@@ -1138,6 +1183,31 @@ impl CommandExecutor for FakeExecutor {
                         termination: ExecTermination::TimedOut,
                         duration_ms: 1_000,
                     })
+                }
+                FakeExecBehavior::SilentTimedOut { os_pid } => {
+                    if let Some(pid) = os_pid {
+                        sink.on_pid(pid);
+                    }
+                    Ok(ExecOutcome {
+                        exit_code: None,
+                        os_pid,
+                        termination: ExecTermination::TimedOut,
+                        duration_ms: 1_000,
+                    })
+                }
+                FakeExecBehavior::FailWithExecutionError { message } => {
+                    Err(CoreError::ExecutionFailure(message))
+                }
+                FakeExecBehavior::WaitForCancelThenError {
+                    started,
+                    error_message,
+                    os_pid,
+                } => {
+                    sink.on_pid(os_pid);
+                    sink.on_chunk(LogStream::Stdout, b"running until cancelled\n");
+                    started.notify_waiters();
+                    cancel.cancelled().await;
+                    Err(CoreError::ExecutionFailure(error_message))
                 }
             }
         })

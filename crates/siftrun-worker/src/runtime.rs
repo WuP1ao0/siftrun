@@ -253,6 +253,31 @@ impl StreamingLogSink {
         }
     }
 
+    fn emit_diagnostic_stderr(&self, message: &str) {
+        if message.is_empty() {
+            return;
+        }
+        let needs_leading_newline = {
+            let guard = lock_unpoisoned(&self.stderr_coalescer);
+            guard.pending_needs_newline()
+        };
+        let needs_trailing_newline = !message.ends_with('\n');
+        if !needs_leading_newline && !needs_trailing_newline {
+            self.on_chunk(LogStream::Stderr, message.as_bytes());
+            return;
+        }
+        let extra = usize::from(needs_leading_newline) + usize::from(needs_trailing_newline);
+        let mut line = String::with_capacity(message.len().saturating_add(extra));
+        if needs_leading_newline {
+            line.push('\n');
+        }
+        line.push_str(message);
+        if needs_trailing_newline {
+            line.push('\n');
+        }
+        self.on_chunk(LogStream::Stderr, line.as_bytes());
+    }
+
     fn finish(&self) {
         let now_ms = self.clock.now_epoch_ms();
         for stream in [LogStream::Stdout, LogStream::Stderr] {
@@ -1422,6 +1447,29 @@ impl WorkerRuntime {
                 .await;
 
             flush_ticker.stop().await;
+            match &outcome {
+                Err(CoreError::ExecutionTimeout { timeout_secs }) => {
+                    let diag = format!(
+                        "[siftrun] execution_timeout: exceeded timeout_secs={timeout_secs}\n"
+                    );
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                Err(err) if !cancel_token.is_cancelled() => {
+                    let diag = format!(
+                        "[siftrun] execution_error: {}\n",
+                        truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN)
+                    );
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                Ok(exec_outcome) if exec_outcome.termination == ExecTermination::TimedOut => {
+                    let diag = format!(
+                        "[siftrun] execution_timeout: exceeded timeout_secs={}\n",
+                        record.timeout_secs
+                    );
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                _ => {}
+            }
             streaming_sink.finish();
 
             let (to_status, reason, exit_code, os_pid) = match outcome {

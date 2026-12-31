@@ -4660,3 +4660,561 @@ fn slow_retry_bounded_wait_returns_running_and_heavy_inline_summary_stays_under_
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+#[test]
+fn submit_with_execution_error_emits_synthetic_stderr_into_inline_summary_and_tail()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("exec_err_synthetic_stderr")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::failing_with_error(
+            "failed to spawn command 'torchrun': not found",
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_230_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut input = sample_submit_input("missing_torchrun", None);
+        input.command = vec!["torchrun".to_owned(), "train.py".to_owned()];
+        input.wait_secs = Some(5);
+
+        let submit_json = runtime
+            .submit_experiment_json(RequestId::new("req_exec_err_1")?, input)
+            .await;
+        assert!(submit_json.len() <= MAX_ENVELOPE_BYTES);
+
+        let submit_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_json.as_str())?;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Failed);
+        assert_eq!(submit_data.exit_code, None);
+
+        let summary = submit_data
+            .summary
+            .ok_or("expected inline summary on execution failure")?;
+        assert!(!summary.log_lines.is_empty());
+        assert!(summary.log_lines.iter().any(|line| {
+            line.stream == LogStream::Stderr
+                && line.text.contains("[siftrun] execution_error:")
+                && line.text.contains("torchrun")
+        }));
+
+        let tail_json = runtime.query_log_and_metrics_json(
+            RequestId::new("req_exec_err_tail")?,
+            LogAndMetricsInput {
+                exp_id: submit_data.exp_id.clone(),
+                mode: LogQueryMode::Tail,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(tail_json.len() <= MAX_ENVELOPE_BYTES);
+        let tail_env: ResponseEnvelope<LogAndMetricsData> =
+            serde_json::from_str(tail_json.as_str())?;
+        let tail_data = tail_env.data.ok_or("missing tail data")?;
+        assert!(tail_data.log_lines.iter().any(|line| {
+            line.stream == LogStream::Stderr
+                && line.text.contains("[siftrun] execution_error:")
+                && line.text.contains("torchrun")
+        }));
+
+        let raw_artifact_path = temp
+            .path
+            .join(".siftrun/artifacts")
+            .join(format!("{}.raw.log", submit_data.exp_id.as_str()));
+        let raw_text = std::fs::read_to_string(&raw_artifact_path)?;
+        assert!(raw_text.contains("[siftrun] execution_error:"));
+        assert!(raw_text.contains("torchrun"));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn submit_with_silent_timeout_emits_synthetic_stderr_into_inline_summary()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("silent_timeout_synthetic_stderr")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::silent_timed_out(Some(8101)));
+        let clock = Arc::new(FakeClock::new(1_700_000_235_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut input = sample_submit_input("silent_hang", None);
+        input.timeout_secs = Some(45);
+        input.wait_secs = Some(5);
+
+        let submit_json = runtime
+            .submit_experiment_json(RequestId::new("req_silent_timeout_1")?, input)
+            .await;
+        assert!(submit_json.len() <= MAX_ENVELOPE_BYTES);
+
+        let submit_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_json.as_str())?;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing timeout submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::TimedOut);
+        assert_eq!(submit_data.exit_code, None);
+
+        let summary = submit_data
+            .summary
+            .ok_or("expected inline summary on silent timeout")?;
+        assert!(summary.log_lines.iter().any(|line| {
+            line.stream == LogStream::Stderr
+                && line.text.contains("[siftrun] execution_timeout:")
+                && line.text.contains("timeout_secs=45")
+        }));
+
+        let warn_exp_id = ExperimentId::new("exp_siftrun_diag_priority")?;
+        seed_experiment_for_summary_test(&store, &warn_exp_id, "diag_priority")?;
+        let artifact_ref =
+            ArtifactRef::new(".siftrun/artifacts/exp_siftrun_diag_priority.raw.log")?;
+        let stderr_mix = concat!(
+            "/opt/conda/lib/python3.11/site-packages/torch/nn/init.py:42: UserWarning: deprecated\n",
+            "  warnings.warn(\"deprecated\", UserWarning)\n",
+            "[siftrun] execution_timeout: exceeded timeout_secs=45\n"
+        );
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: warn_exp_id.clone(),
+            stream: LogStream::Stderr,
+            seq: 1,
+            raw_bytes: stderr_mix.len(),
+            compacted_bytes: stderr_mix.len(),
+            raw_line_count: 3,
+            compacted_line_count: 3,
+            has_fatal_trace: false,
+            content_text: stderr_mix.to_owned(),
+            artifact_ref: Some(artifact_ref),
+            created_at_ms: 1_700_000_235_100,
+        })?;
+        let prio_json = runtime.query_log_and_metrics_json(
+            RequestId::new("req_diag_prio")?,
+            LogAndMetricsInput {
+                exp_id: warn_exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(1),
+            },
+        );
+        assert!(prio_json.len() <= MAX_ENVELOPE_BYTES);
+        let prio_env: ResponseEnvelope<LogAndMetricsData> =
+            serde_json::from_str(prio_json.as_str())?;
+        let prio_data = prio_env.data.ok_or("missing diag priority data")?;
+        assert_eq!(prio_data.log_lines.len(), 1);
+        assert!(
+            prio_data.log_lines[0]
+                .text
+                .contains("[siftrun] execution_timeout: exceeded timeout_secs=45")
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn cancelled_experiment_returning_err_does_not_emit_synthetic_execution_error()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("cancel_err_no_diag")?;
+        let store = Arc::new(InMemoryStore::new());
+        let started = Arc::new(Notify::new());
+        let executor = Arc::new(FakeExecutor::wait_for_cancel_then_error(
+            Arc::clone(&started),
+            "process aborted after cancel",
+            8202,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_240_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_cancel_err_submit")?,
+                sample_submit_input("cancel_err_job", None),
+            )
+            .await;
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+
+        let cancel_env = runtime
+            .control_experiment(
+                RequestId::new("req_cancel_err_do")?,
+                ExpControlInput {
+                    action: ControlAction::Cancel,
+                    exp_id: Some(exp_id.clone()),
+                    reason: Some("user_stopped".to_owned()),
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert_eq!(cancel_env.status, EnvelopeStatus::Ok);
+        let cancel_data = cancel_env.data.ok_or("missing cancel data")?;
+        assert_eq!(
+            cancel_data.current_status,
+            Some(ExperimentStatus::Cancelled)
+        );
+
+        let finished = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Cancelled);
+
+        let summary_env = runtime.query_log_and_metrics(
+            RequestId::new("req_cancel_err_summary")?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        let summary_data = summary_env.data.ok_or("missing cancel summary data")?;
+        assert!(
+            !summary_data
+                .log_lines
+                .iter()
+                .any(|line| line.text.contains("execution_error"))
+        );
+
+        let stderr_chunks =
+            store.list_log_chunks(&exp_id, Some(LogStream::Stderr), None, 20, false)?;
+        assert!(stderr_chunks.is_empty());
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn summary_stdout_pytest_fatal_scoped_ahead_of_35_distinct_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_stdout_pytest_scope")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8301)));
+    let clock = Arc::new(FakeClock::new(1_700_000_245_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_pytest_stdout_scope")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "pytest_stdout_scope")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_pytest_stdout_scope.raw.log")?;
+
+    let mut content = String::new();
+    content.push_str(
+        "============================= test session starts ==============================\n",
+    );
+    content.push_str("collected 42 items\n");
+    content.push_str("[repeated 40x]\n");
+    content.push_str("tests/test_rope.py::test_rotary_emb FAILED\n");
+    content.push_str(">       assert torch.allclose(out, ref)\n");
+    content.push_str("E       AssertionError: max diff 0.42\n");
+    content.push_str("FAILED tests/test_rope.py::test_rotary_emb - AssertionError\n");
+    for idx in 1..=35u32 {
+        content.push_str(&format!(
+            "teardown cleanup step {idx:02}: released temporary cache shard_{idx:02}\n"
+        ));
+    }
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content,
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_245_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_pytest_scope_12")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed.data.ok_or("missing pytest scope summary data")?;
+
+    let failed_pos = data
+        .log_lines
+        .iter()
+        .position(|line| {
+            line.text
+                .contains("FAILED tests/test_rope.py::test_rotary_emb - AssertionError")
+        })
+        .ok_or("missing FAILED pytest line in summary")?;
+    let assertion_pos = data
+        .log_lines
+        .iter()
+        .position(|line| line.text.contains("AssertionError: max diff 0.42"))
+        .ok_or("missing AssertionError line in summary")?;
+    let trailing_teardown_pos = data
+        .log_lines
+        .iter()
+        .position(|line| line.text.contains("teardown cleanup step 35"))
+        .ok_or("expected trailing context teardown line after fatal block")?;
+    assert!(assertion_pos < trailing_teardown_pos);
+    assert!(failed_pos < trailing_teardown_pos);
+    assert!(
+        !data
+            .log_lines
+            .iter()
+            .take(trailing_teardown_pos)
+            .any(|line| line.text.trim() == "[repeated 40x]")
+    );
+
+    let tight = runtime.query_log_and_metrics_json(
+        RequestId::new("req_pytest_scope_5")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert!(tight.len() <= MAX_ENVELOPE_BYTES);
+    let tight_parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(tight.as_str())?;
+    let tight_data = tight_parsed
+        .data
+        .ok_or("missing tight pytest summary data")?;
+    assert!(tight_data.log_lines.iter().any(|line| {
+        line.text
+            .contains("FAILED tests/test_rope.py::test_rotary_emb - AssertionError")
+    }));
+    assert!(
+        tight_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("AssertionError: max diff 0.42"))
+    );
+    assert!(
+        !tight_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("teardown cleanup step 10")
+                || line.text.contains("teardown cleanup step 35"))
+    );
+    Ok(())
+}
+
+#[test]
+fn summary_stdout_compiler_and_ninja_fatal_scoped_ahead_of_35_distinct_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_stdout_nvcc_scope")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8302)));
+    let clock = Arc::new(FakeClock::new(1_700_000_250_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_nvcc_stdout_scope")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "nvcc_stdout_scope")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_nvcc_stdout_scope.raw.log")?;
+
+    let mut content = String::new();
+    for idx in 1..=5u32 {
+        content.push_str(&format!("[{idx}/50] Building CUDA object kernel_{idx}.o\n"));
+    }
+    content.push_str("[repeated 25x]\n");
+    content.push_str("csrc/flash_attn.cu:142:21: error: identifier \"__half2\" is undefined\n");
+    content.push_str("csrc/kernel.cu(88): error: expected a \";\"\n");
+    content.push_str("ninja: build stopped: subcommand failed.\n");
+    for idx in 1..=35u32 {
+        content.push_str(&format!(
+            "cleanup build artifact {idx:02}: removed temp object obj_{idx:02}.o\n"
+        ));
+    }
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content,
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_250_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_nvcc_scope_12")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed.data.ok_or("missing nvcc scope summary data")?;
+
+    let nvcc_pos = data
+        .log_lines
+        .iter()
+        .position(|line| {
+            line.text
+                .contains("csrc/flash_attn.cu:142:21: error: identifier \"__half2\" is undefined")
+        })
+        .ok_or("missing nvcc colon compiler error line in summary")?;
+    let paren_pos = data
+        .log_lines
+        .iter()
+        .position(|line| {
+            line.text
+                .contains("csrc/kernel.cu(88): error: expected a \";\"")
+        })
+        .ok_or("missing nvcc paren compiler error line in summary")?;
+    let ninja_pos = data
+        .log_lines
+        .iter()
+        .position(|line| {
+            line.text
+                .contains("ninja: build stopped: subcommand failed.")
+        })
+        .ok_or("missing ninja build stopped line in summary")?;
+    let teardown_pos = data
+        .log_lines
+        .iter()
+        .position(|line| line.text.contains("cleanup build artifact 35"))
+        .ok_or("expected trailing teardown line after fatal block")?;
+
+    assert!(nvcc_pos < teardown_pos);
+    assert!(paren_pos < teardown_pos);
+    assert!(ninja_pos < teardown_pos);
+    assert!(
+        !data
+            .log_lines
+            .iter()
+            .take(teardown_pos)
+            .any(|line| line.text.trim() == "[repeated 25x]")
+    );
+
+    let tight = runtime.query_log_and_metrics_json(
+        RequestId::new("req_nvcc_scope_5")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert!(tight.len() <= MAX_ENVELOPE_BYTES);
+    let tight_parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(tight.as_str())?;
+    let tight_data = tight_parsed.data.ok_or("missing tight nvcc summary data")?;
+    assert!(tight_data.log_lines.iter().any(|line| {
+        line.text
+            .contains("csrc/flash_attn.cu:142:21: error: identifier \"__half2\" is undefined")
+    }));
+    assert!(tight_data.log_lines.iter().any(|line| {
+        line.text
+            .contains("ninja: build stopped: subcommand failed.")
+    }));
+    assert!(
+        !tight_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("cleanup build artifact 10")
+                || line.text.contains("cleanup build artifact 35"))
+    );
+
+    let fallback_exp_id = ExperimentId::new("exp_stdout_fatal_fallback")?;
+    seed_experiment_for_summary_test(&store, &fallback_exp_id, "stdout_fatal_fallback")?;
+    let fallback_chunk = "opaque diagnostic line 1\nopaque diagnostic line 2\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: fallback_exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: fallback_chunk.len(),
+        compacted_bytes: fallback_chunk.len(),
+        raw_line_count: 2,
+        compacted_line_count: 2,
+        has_fatal_trace: true,
+        content_text: fallback_chunk.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_250_002,
+    })?;
+    let fallback_env = runtime.query_log_and_metrics(
+        RequestId::new("req_stdout_fallback")?,
+        LogAndMetricsInput {
+            exp_id: fallback_exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    let fallback_data = fallback_env.data.ok_or("missing fallback summary data")?;
+    assert_eq!(fallback_data.log_lines.len(), 2);
+    assert!(
+        fallback_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("opaque diagnostic line 2"))
+    );
+    Ok(())
+}
