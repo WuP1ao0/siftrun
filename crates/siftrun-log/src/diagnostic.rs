@@ -20,14 +20,34 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
     let mut protected_lines = vec![false; n];
     let mut has_fatal_trace = false;
     let mut in_traceback = false;
+    let mut prev_non_tb: Option<(&str, LineDiagnosticKind)> = None;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line = raw_line.as_ref();
+        if !in_traceback
+            && let Some((prev_line, prev_kind)) = prev_non_tb
+            && line == prev_line
+        {
+            match prev_kind {
+                LineDiagnosticKind::Fatal => {
+                    has_fatal_trace = true;
+                    fatal_lines[idx] = true;
+                    protected_lines[idx] = true;
+                }
+                LineDiagnosticKind::Preserve => {
+                    protected_lines[idx] = true;
+                }
+                LineDiagnosticKind::Normal => {}
+            }
+            continue;
+        }
+
         if is_traceback_header(line) {
             in_traceback = true;
             has_fatal_trace = true;
             fatal_lines[idx] = true;
             protected_lines[idx] = true;
+            prev_non_tb = None;
             continue;
         }
 
@@ -35,9 +55,11 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
             if is_stack_frame_or_continuation(line) {
                 fatal_lines[idx] = true;
                 protected_lines[idx] = true;
+                prev_non_tb = None;
                 continue;
             }
             let kind = classify_non_traceback_line(line);
+            prev_non_tb = Some((line, kind));
             if kind == LineDiagnosticKind::Fatal {
                 has_fatal_trace = true;
                 fatal_lines[idx] = true;
@@ -52,7 +74,9 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
             continue;
         }
 
-        match classify_non_traceback_line(line) {
+        let kind = classify_non_traceback_line(line);
+        prev_non_tb = Some((line, kind));
+        match kind {
             LineDiagnosticKind::Fatal => {
                 has_fatal_trace = true;
                 fatal_lines[idx] = true;

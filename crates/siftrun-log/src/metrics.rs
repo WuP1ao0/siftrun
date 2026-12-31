@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use siftrun_core::{ExtractedMetric, MetricSpecialValue};
 
-use crate::diagnostic::{contains_ascii_ci, find_ascii_ci};
+use crate::diagnostic::{contains_ascii_ci, find_ascii_ci, starts_with_ascii_ci};
 
 const LOSS_EXPLOSION_THRESHOLD: f64 = 1e6;
 
@@ -25,6 +25,36 @@ struct MetricDedupKey {
     special_value: Option<MetricSpecialValue>,
     unit: Option<String>,
     is_anomaly: bool,
+}
+
+impl MetricDedupKey {
+    fn from_metric(metric: &ExtractedMetric) -> Self {
+        Self {
+            name: metric.name.clone(),
+            step: metric.step,
+            epoch: metric.epoch,
+            value_bits: metric.value_f64.map(f64::to_bits),
+            special_value: metric.special_value,
+            unit: metric.unit.clone(),
+            is_anomaly: metric.is_anomaly,
+        }
+    }
+
+    fn matches_uncoord(&self, metric: &ExtractedMetric) -> bool {
+        self.value_bits == metric.value_f64.map(f64::to_bits)
+            && self.special_value == metric.special_value
+            && self.unit.as_deref() == metric.unit.as_deref()
+            && self.is_anomaly == metric.is_anomaly
+    }
+
+    fn update_uncoord(&mut self, metric: &ExtractedMetric) {
+        self.value_bits = metric.value_f64.map(f64::to_bits);
+        self.special_value = metric.special_value;
+        if self.unit.as_deref() != metric.unit.as_deref() {
+            self.unit.clone_from(&metric.unit);
+        }
+        self.is_anomaly = metric.is_anomaly;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -70,14 +100,20 @@ pub fn extract_metrics(lines: &[String]) -> Vec<ExtractedMetric> {
 pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<ExtractedMetric> {
     let mut results = Vec::new();
     let mut seen_coord_metrics: HashSet<MetricDedupKey> = HashSet::new();
-    let mut last_uncoord_key: Option<MetricDedupKey> = None;
+    let mut last_uncoord_by_name: HashMap<String, MetricDedupKey> = HashMap::new();
     let mut active_table_headers: Option<Vec<String>> = None;
     let mut banner_epoch: Option<i64> = None;
+    let mut prev_fast_skip_line: Option<&str> = None;
 
     for (line_idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.as_ref().trim();
         if trimmed.is_empty() {
             active_table_headers = None;
+            prev_fast_skip_line = None;
+            continue;
+        }
+
+        if active_table_headers.is_none() && prev_fast_skip_line == Some(trimmed) {
             continue;
         }
 
@@ -87,12 +123,13 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             && let Some(table_metrics) =
                 try_parse_table_line(trimmed, &mut active_table_headers, banner_epoch)
         {
+            prev_fast_skip_line = None;
             for metric in table_metrics {
                 push_deduped(
                     metric,
                     &mut results,
                     &mut seen_coord_metrics,
-                    &mut last_uncoord_key,
+                    &mut last_uncoord_by_name,
                 );
             }
             continue;
@@ -104,14 +141,16 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             && let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
             && (!json_metrics.is_empty() || trimmed.starts_with('{'))
         {
+            let can_skip = !has_conflicting_same_name_uncoord(&json_metrics);
             for metric in json_metrics {
                 push_deduped(
                     metric,
                     &mut results,
                     &mut seen_coord_metrics,
-                    &mut last_uncoord_key,
+                    &mut last_uncoord_by_name,
                 );
             }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
             continue;
         }
 
@@ -122,6 +161,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             {
                 banner_epoch = Some(ep);
             }
+            prev_fast_skip_line = Some(trimmed);
             continue;
         }
 
@@ -131,41 +171,70 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         if !had_metrics && let Some(ep) = line_epoch {
             banner_epoch = Some(ep);
         }
+        let can_skip = !is_chunk_head_line && !has_conflicting_same_name_uncoord(&kv_metrics);
         for metric in kv_metrics {
             push_deduped(
                 metric,
                 &mut results,
                 &mut seen_coord_metrics,
-                &mut last_uncoord_key,
+                &mut last_uncoord_by_name,
             );
         }
+        prev_fast_skip_line = can_skip.then_some(trimmed);
     }
 
     results
+}
+
+fn has_conflicting_same_name_uncoord(metrics: &[ExtractedMetric]) -> bool {
+    if metrics.len() < 2 {
+        return false;
+    }
+    for i in 0..metrics.len() {
+        let left = &metrics[i];
+        if left.step.is_some() || left.epoch.is_some() {
+            continue;
+        }
+        for right in &metrics[i + 1..] {
+            if right.step.is_some() || right.epoch.is_some() {
+                continue;
+            }
+            if left.name == right.name
+                && (left.value_f64.map(f64::to_bits) != right.value_f64.map(f64::to_bits)
+                    || left.special_value != right.special_value
+                    || left.unit != right.unit
+                    || left.is_anomaly != right.is_anomaly)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn push_deduped(
     metric: ExtractedMetric,
     results: &mut Vec<ExtractedMetric>,
     seen_coord_metrics: &mut HashSet<MetricDedupKey>,
-    last_uncoord_key: &mut Option<MetricDedupKey>,
+    last_uncoord_by_name: &mut HashMap<String, MetricDedupKey>,
 ) {
-    let key = MetricDedupKey {
-        name: metric.name.clone(),
-        step: metric.step,
-        epoch: metric.epoch,
-        value_bits: metric.value_f64.map(f64::to_bits),
-        special_value: metric.special_value,
-        unit: metric.unit.clone(),
-        is_anomaly: metric.is_anomaly,
-    };
-
     if metric.step.is_some() || metric.epoch.is_some() {
+        let key = MetricDedupKey::from_metric(&metric);
         if seen_coord_metrics.insert(key) {
             results.push(metric);
         }
-    } else if last_uncoord_key.as_ref() != Some(&key) {
-        *last_uncoord_key = Some(key);
+        return;
+    }
+
+    if let Some(prev) = last_uncoord_by_name.get_mut(metric.name.as_str()) {
+        if prev.matches_uncoord(&metric) {
+            return;
+        }
+        prev.update_uncoord(&metric);
+        results.push(metric);
+    } else {
+        let key = MetricDedupKey::from_metric(&metric);
+        last_uncoord_by_name.insert(metric.name.clone(), key);
         results.push(metric);
     }
 }
@@ -819,21 +888,18 @@ fn extract_kv_line(
     }
 
     let effective_epoch = line_epoch.or(banner_epoch);
-    let filtered_pairs: Vec<(String, ParsedValue)> = raw_pairs
-        .into_iter()
-        .filter(|(name, _, at_chunk_start)| {
-            !(*at_chunk_start
-                && line_step.is_none()
-                && line_epoch.is_none()
-                && is_truncated_ignored_key_suffix(name))
-        })
-        .map(|(name, parsed, _)| (name, parsed))
-        .collect();
-    let had_metrics = !filtered_pairs.is_empty();
-    let metrics = filtered_pairs
-        .into_iter()
-        .map(|(name, parsed)| build_metric(name, line_step, effective_epoch, parsed))
-        .collect();
+    let mut metrics = Vec::with_capacity(raw_pairs.len());
+    for (name, parsed, at_chunk_start) in raw_pairs {
+        if at_chunk_start
+            && line_step.is_none()
+            && line_epoch.is_none()
+            && is_truncated_ignored_key_suffix(&name)
+        {
+            continue;
+        }
+        metrics.push(build_metric(name, line_step, effective_epoch, parsed));
+    }
+    let had_metrics = !metrics.is_empty();
 
     (metrics, line_epoch, had_metrics)
 }
@@ -983,63 +1049,155 @@ fn looks_like_user_at_host_port(key_lower: &str, delim: u8, sep: usize, v_start:
 
 fn is_system_error_kv_skip_line(line: &str) -> bool {
     let bytes = line.as_bytes();
-    let skip_substrings: [&[u8]; 26] = [
-        b"processgroupnccl",
-        b"worknccl(",
-        b"watchdog caught",
-        b"collective operation timeout",
-        b"nccl communicator",
-        b"nccl error",
-        b"nccl unhandled",
-        b"nccl internal error",
-        b"nccl system error",
-        b"nccl remote error",
-        b"slurmstepd:",
-        b"srun: error",
-        b"due to time limit",
-        b"cancelled at",
-        b"oom_kill",
-        b"oom killed",
-        b"oom-killer",
-        b"out of memory",
-        b"outofmemoryerror",
-        b"torch.distributed.elastic",
-        b"childfailederror",
-        b"traceback (most recent call last):",
-        b"runtimeerror:",
-        b"segmentation fault",
-        b"bus error",
-        b"panicked at",
-    ];
-    if skip_substrings
-        .iter()
-        .any(|needle| contains_ascii_ci(bytes, needle))
-    {
-        return true;
+    let n = bytes.len();
+    if n < 3 {
+        return false;
     }
-    has_cpp_bracket_error_tag(line)
-}
+    let limit = n - 1;
+    let mut i = 0;
 
-fn has_cpp_bracket_error_tag(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'[' && idx + 2 < bytes.len() && matches!(bytes[idx + 1], b'E' | b'F') {
-            let next = bytes[idx + 2];
-            if (next == b' ' || next.is_ascii_digit())
-                && let Some(close_rel) = line[idx..].find(']')
-            {
-                let inner = &bytes[idx + 1..idx + close_rel];
-                if contains_ascii_ci(inner, b".cpp:")
-                    || contains_ascii_ci(inner, b".cc:")
-                    || contains_ascii_ci(inner, b".cu:")
-                    || contains_ascii_ci(inner, b".h:")
-                    || contains_ascii_ci(inner, b".hpp:")
-                    || contains_ascii_ci(inner, b".c:")
+    while i < limit {
+        let b0 = bytes[i];
+        if b0 < b'A' {
+            i += 1;
+            continue;
+        }
+        if b0 == b'[' {
+            if has_cpp_bracket_error_tag_at(line, bytes, i) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+
+        let rest = &bytes[i..];
+        let b1 = bytes[i + 1];
+        match (b0 | 0x20, b1 | 0x20) {
+            (b'b', b'u') => {
+                if starts_with_ascii_ci(rest, b"bus error") {
+                    return true;
+                }
+            }
+            (b'c', b'a') => {
+                if starts_with_ascii_ci(rest, b"cancelled at") {
+                    return true;
+                }
+            }
+            (b'c', b'h') => {
+                if starts_with_ascii_ci(rest, b"childfailederror") {
+                    return true;
+                }
+            }
+            (b'c', b'o') => {
+                if starts_with_ascii_ci(rest, b"collective operation timeout") {
+                    return true;
+                }
+            }
+            (b'd', b'u') => {
+                if starts_with_ascii_ci(rest, b"due to time limit") {
+                    return true;
+                }
+            }
+            (b'n', b'c') => {
+                if starts_with_ascii_ci(rest, b"nccl ") {
+                    let tail = &rest[5..];
+                    if starts_with_ascii_ci(tail, b"communicator")
+                        || starts_with_ascii_ci(tail, b"error")
+                        || starts_with_ascii_ci(tail, b"unhandled")
+                        || starts_with_ascii_ci(tail, b"internal error")
+                        || starts_with_ascii_ci(tail, b"system error")
+                        || starts_with_ascii_ci(tail, b"remote error")
+                    {
+                        return true;
+                    }
+                }
+            }
+            (b'o', b'o') => {
+                if starts_with_ascii_ci(rest, b"oom_kill")
+                    || starts_with_ascii_ci(rest, b"oom killed")
+                    || starts_with_ascii_ci(rest, b"oom-killer")
                 {
                     return true;
                 }
             }
+            (b'o', b'u') => {
+                if starts_with_ascii_ci(rest, b"out of memory")
+                    || starts_with_ascii_ci(rest, b"outofmemoryerror")
+                {
+                    return true;
+                }
+            }
+            (b'p', b'a') => {
+                if starts_with_ascii_ci(rest, b"panicked at") {
+                    return true;
+                }
+            }
+            (b'p', b'r') => {
+                if starts_with_ascii_ci(rest, b"processgroupnccl") {
+                    return true;
+                }
+            }
+            (b'r', b'u') => {
+                if starts_with_ascii_ci(rest, b"runtimeerror:") {
+                    return true;
+                }
+            }
+            (b's', b'e') => {
+                if starts_with_ascii_ci(rest, b"segmentation fault") {
+                    return true;
+                }
+            }
+            (b's', b'l') => {
+                if starts_with_ascii_ci(rest, b"slurmstepd:") {
+                    return true;
+                }
+            }
+            (b's', b'r') => {
+                if starts_with_ascii_ci(rest, b"srun: error") {
+                    return true;
+                }
+            }
+            (b't', b'o') => {
+                if starts_with_ascii_ci(rest, b"torch.distributed.elastic") {
+                    return true;
+                }
+            }
+            (b't', b'r') => {
+                if starts_with_ascii_ci(rest, b"traceback (most recent call last):") {
+                    return true;
+                }
+            }
+            (b'w', b'a') => {
+                if starts_with_ascii_ci(rest, b"watchdog caught") {
+                    return true;
+                }
+            }
+            (b'w', b'o') if starts_with_ascii_ci(rest, b"worknccl(") => {
+                return true;
+            }
+            _ => {}
         }
+        i += 1;
+    }
+
+    false
+}
+
+fn has_cpp_bracket_error_tag_at(line: &str, bytes: &[u8], idx: usize) -> bool {
+    if idx + 2 >= bytes.len() || !matches!(bytes[idx + 1], b'E' | b'F') {
+        return false;
+    }
+    let next = bytes[idx + 2];
+    if (next == b' ' || next.is_ascii_digit())
+        && let Some(close_rel) = line[idx..].find(']')
+    {
+        let inner = &bytes[idx + 1..idx + close_rel];
+        return contains_ascii_ci(inner, b".cpp:")
+            || contains_ascii_ci(inner, b".cc:")
+            || contains_ascii_ci(inner, b".cu:")
+            || contains_ascii_ci(inner, b".h:")
+            || contains_ascii_ci(inner, b".hpp:")
+            || contains_ascii_ci(inner, b".c:");
     }
     false
 }
