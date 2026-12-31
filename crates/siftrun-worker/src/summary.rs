@@ -2281,6 +2281,39 @@ fn is_torchrun_elastic_fatal(lower: &str) -> bool {
         && (lower.contains("local_rank:") || lower.contains("torch/distributed/elastic/"))
 }
 
+fn has_slurmstepd_fatal(lower: &str) -> bool {
+    if !lower.contains("slurmstepd") {
+        return false;
+    }
+    const INDICATORS: [&str; 11] = [
+        "error",
+        "killed",
+        "oom",
+        "cancel",
+        "limit",
+        "signal",
+        "exceeded",
+        "fail",
+        "abort",
+        "terminat",
+        "preemption",
+    ];
+    INDICATORS.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_npm_error_line(trimmed: &str) -> bool {
+    if starts_with_ascii_ci(trimmed, b"npm err!") {
+        return true;
+    }
+    if starts_with_ascii_ci(trimmed, b"npm error") {
+        return trimmed
+            .as_bytes()
+            .get(9)
+            .is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b':' | b'!'));
+    }
+    false
+}
+
 pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     let (body, _) = strip_rank_prefix(line);
     let trimmed = body.trim();
@@ -2304,6 +2337,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     }
     if trimmed.starts_with("ERROR collecting ")
         || is_apt_error_line(trimmed)
+        || is_npm_error_line(trimmed)
         || has_conda_resolve_package_not_found(trimmed)
         || is_cargo_test_fatal_line(trimmed)
         || is_go_test_fatal_line(trimmed)
@@ -2352,6 +2386,11 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "nccl unhandled",
         "slurmstepd: error",
         "due to time limit",
+        "due to preemption",
+        "due to node failure",
+        "[e:onnxruntime:",
+        "temporary failure in name resolution",
+        "read-only file system",
         "cancelled at",
         "killed by signal",
         "exited on signal",
@@ -2412,6 +2451,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         || has_backend_compiler_failed(&lower)
         || is_sanitizer_fatal_line(&lower)
         || is_torchrun_elastic_fatal(&lower)
+        || has_slurmstepd_fatal(&lower)
         || has_standalone_word(&lower, "floating point exception")
         || has_standalone_word(&lower, "sigfpe")
         || has_permission_denied_fatal(&lower)

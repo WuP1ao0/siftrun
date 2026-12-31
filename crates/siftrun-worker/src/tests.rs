@@ -11765,3 +11765,263 @@ fn inmemory_store_search_quoted_phrase_skips_hyphenated_decoys_under_limit()
 
     Ok(())
 }
+
+#[test]
+fn summary_closes_slurmstepd_preemption_splitbrain_and_preserves_slurm_fatals()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 9] = [
+        (
+            "slurmstepd_error_preemption",
+            "slurmstepd: error: *** JOB 482910 ON gpu-04 CANCELLED AT 2026-12-31T16:50:00 DUE TO PREEMPTION ***",
+            "DUE TO PREEMPTION",
+        ),
+        (
+            "slurmstepd_bare_cancelled_preemption",
+            "slurmstepd: *** JOB 482910 ON gpu-04 CANCELLED DUE TO PREEMPTION ***",
+            "CANCELLED DUE TO PREEMPTION",
+        ),
+        (
+            "slurmstepd_host_suffix_preemption",
+            "slurmstepd-gpu04: notice: job 482910 stopped for preemption",
+            "slurmstepd-gpu04: notice: job 482910 stopped for preemption",
+        ),
+        (
+            "slurmstepd_exceeded_memory",
+            "slurmstepd: Job 482910 exceeded job memory limit at some point",
+            "exceeded job memory limit",
+        ),
+        (
+            "slurmstepd_time_limit",
+            "slurmstepd: *** JOB 482910 HIT TIME LIMIT ON gpu-04 ***",
+            "HIT TIME LIMIT",
+        ),
+        (
+            "slurmstepd_oom_event",
+            "slurmstepd: Detected 1 OOM event in step 482910.0",
+            "Detected 1 OOM event",
+        ),
+        (
+            "slurmstepd_cancelled_job",
+            "slurmstepd: *** JOB 482910 ON gpu-04 CANCELLED ***",
+            "JOB 482910 ON gpu-04 CANCELLED",
+        ),
+        (
+            "slurmstepd_task_killed",
+            "slurmstepd: task 0 on gpu-04 killed by cgroup",
+            "task 0 on gpu-04 killed by cgroup",
+        ),
+        (
+            "slurmstepd_node_failure",
+            "slurmstepd: step 482910.0 exited on node failure",
+            "exited on node failure",
+        ),
+    ];
+
+    for (idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "slurmstepd fatal case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            for has_fatal_flag in [false, true] {
+                let exp_id = ExperimentId::new(format!(
+                    "exp_c28_slurm_{name}_{}_{}",
+                    if stream == LogStream::Stderr {
+                        "err"
+                    } else {
+                        "out"
+                    },
+                    usize::from(has_fatal_flag)
+                ))?;
+                let mut lines: Vec<String> = (0..10u32)
+                    .map(|i| format!("INFO warmup_step_{i} ok"))
+                    .collect();
+                lines.push((*fatal_line).to_owned());
+                lines.extend(distinct_teardown_35_lines("INFO teardown"));
+                let chunk = make_chunk_record(
+                    &exp_id,
+                    i64::try_from(idx + 1).unwrap_or(1),
+                    1,
+                    stream,
+                    has_fatal_flag,
+                    format!("{}\n", lines.join("\n")),
+                );
+                let (selected, envelope_bytes) =
+                    assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+                assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+                let joined = selected.join("\n");
+                assert!(
+                    joined.contains(expected_needle),
+                    "slurmstepd case {name} ({stream:?}, has_fatal={has_fatal_flag}) evicted from summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    let benign_slurm_lines = [
+        "slurmstepd: info: job step 12345.0 started on gpu-04",
+        "slurmstepd: debug: task 0 launched pid 9921 on gpu-04",
+        "slurmstepd: info: job 12345 completed cleanly",
+    ];
+    for benign in benign_slurm_lines {
+        assert!(
+            !is_fatal_diagnostic_line(benign),
+            "benign slurmstepd line unexpectedly classified fatal: '{benign}'"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn summary_prioritizes_cycle28_infra_fatals_and_rejects_anti_fp() -> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 9] = [
+        (
+            "slurm_due_to_preemption",
+            "*** JOB 918273 ON gpu-node-02 STOPPED DUE TO PREEMPTION ***",
+            "DUE TO PREEMPTION",
+        ),
+        (
+            "slurm_due_to_node_failure",
+            "*** JOB 918273 ON gpu-node-02 TERMINATED DUE TO NODE FAILURE ***",
+            "DUE TO NODE FAILURE",
+        ),
+        (
+            "onnxruntime_cpp_error",
+            "2026-12-31 16:50:01.123456 [E:onnxruntime:Default, provider_bridge_ort.cc:1548] CUDA provider load status 1",
+            "[E:onnxruntime:Default",
+        ),
+        (
+            "onnxruntime_lowercase_ci",
+            "[e:onnxruntime:, sequential_executor.cc:514] Non-zero status code returned",
+            "[e:onnxruntime:, sequential_executor.cc:514]",
+        ),
+        (
+            "npm_err_code_e404",
+            "npm ERR! code E404",
+            "npm ERR! code E404",
+        ),
+        (
+            "npm_error_code_eresolve",
+            "npm error code ERESOLVE",
+            "npm error code ERESOLVE",
+        ),
+        (
+            "npm_error_colon_and_bare",
+            "npm error: missing script build",
+            "npm error: missing script build",
+        ),
+        (
+            "dns_temporary_failure",
+            "socket.gaierror: [Errno -3] Temporary failure in name resolution",
+            "Temporary failure in name resolution",
+        ),
+        (
+            "read_only_file_system",
+            "touch: cannot touch '/checkpoints/model.pt': Read-only file system",
+            "Read-only file system",
+        ),
+    ];
+
+    assert!(is_fatal_diagnostic_line("npm error"));
+    assert!(is_fatal_diagnostic_line(
+        "npm error! peer dependency conflict"
+    ));
+    assert!(is_fatal_diagnostic_line("NPM ERROR code ENOENT"));
+    assert!(is_fatal_diagnostic_line("[rank0]: npm ERR! code E404"));
+
+    for (idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "Cycle 28 fatal case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c28_v26c_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                .collect();
+            lines.push((*fatal_line).to_owned());
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            assert!(
+                joined.contains(expected_needle),
+                "Cycle 28 case {name} (has_fatal={has_fatal_flag}) missing '{expected_needle}' in summary:\n{joined}"
+            );
+        }
+    }
+
+    let anti_fp_lines = [
+        "0 errors",
+        "read-only mode enabled",
+        "name resolution cached",
+        "[I:onnxruntime:Default] session ready",
+        "preemption policy configured",
+        "node failure monitor initialized",
+        "npm error_count=0",
+        "npm errors: 0",
+        "INFO npm error handling initialized",
+        "INFO npm ERR! parser check passed",
+        "npm error\u{00e9}suffix",
+        "slurmstepd: info: job step 12345.0 started on gpu-04",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "Cycle 28 anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c28_v26c_antifp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "Cycle 28 anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    let adversarial_benign_slurm = format!("{}info step started", "slurmstepd ".repeat(8192));
+    assert!(!is_fatal_diagnostic_line(&adversarial_benign_slurm));
+
+    let adversarial_fatal_slurm = format!("{}preemption", "slurmstepd ".repeat(8192));
+    assert!(is_fatal_diagnostic_line(&adversarial_fatal_slurm));
+
+    let adversarial_npm_midline = format!("{}npm error code ERESOLVE", "info ".repeat(8192));
+    assert!(!is_fatal_diagnostic_line(&adversarial_npm_midline));
+
+    let adversarial_npm_ident = format!("npm error_count={}", "0".repeat(32_768));
+    assert!(!is_fatal_diagnostic_line(&adversarial_npm_ident));
+
+    let adversarial_utf8_long =
+        format!("{}read-only mode enabled", "\u{4e2d}\u{6587} ".repeat(8192));
+    assert!(!is_fatal_diagnostic_line(&adversarial_utf8_long));
+
+    Ok(())
+}
