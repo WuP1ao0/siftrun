@@ -1929,6 +1929,81 @@ fn is_validation_error_detail_line(line: &str) -> bool {
         && (body.contains("[type=") || body.contains("For further information visit"))
 }
 
+fn has_assertion_failed(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("assertion ") {
+        let pos = search_from + rel;
+        let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+        if left_ok {
+            let tail = &lower[pos + "assertion".len()..];
+            let tail_bytes = tail.as_bytes();
+            let mut f_pos = 0usize;
+            while let Some(f_rel) = tail[f_pos..].find(" failed") {
+                let idx = f_pos + f_rel;
+                let end_idx = idx + " failed".len();
+                let right_ok = match tail_bytes.get(end_idx) {
+                    None => true,
+                    Some(&b) => matches!(b, b'.' | b':' | b',') || b.is_ascii_whitespace(),
+                };
+                if right_ok {
+                    return true;
+                }
+                f_pos = end_idx;
+            }
+        }
+        search_from = pos + "assertion ".len();
+    }
+    false
+}
+
+fn is_cpp_terminate_line(lower: &str) -> bool {
+    lower.contains("terminate called after throwing")
+        || lower.contains("terminate called without an active exception")
+}
+
+fn has_backend_compiler_failed(lower: &str) -> bool {
+    let needle = "backendcompilerfailed";
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let left_ok = pos == 0
+            || matches!(bytes[pos - 1], b'.' | b'[')
+            || bytes[pos - 1].is_ascii_whitespace();
+        let end = pos + needle.len();
+        let right_ok = match bytes.get(end) {
+            None => true,
+            Some(&b) => b == b':' || b.is_ascii_whitespace(),
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = end;
+    }
+    false
+}
+
+fn is_sanitizer_fatal_line(lower: &str) -> bool {
+    const SANITIZERS: [&str; 5] = [
+        "addresssanitizer:",
+        "undefinedbehaviorsanitizer:",
+        "threadsanitizer:",
+        "memorysanitizer:",
+        "leaksanitizer:",
+    ];
+    SANITIZERS.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_curl_error_line(trimmed: &str) -> bool {
+    if !starts_with_ascii_ci(trimmed, b"curl: (") {
+        return false;
+    }
+    let rest = &trimmed.as_bytes()[7..];
+    let digits_end = consume_ascii_digits(rest, 0);
+    (1..=3).contains(&digits_end) && rest.get(digits_end) == Some(&b')')
+}
+
 fn fatal_continuation_mode_for_header(trimmed: &str) -> FatalContinuationMode {
     if is_rustc_fatal_header(trimmed) {
         FatalContinuationMode::RustcSpan {
@@ -1940,7 +2015,18 @@ fn fatal_continuation_mode_for_header(trimmed: &str) -> FatalContinuationMode {
             is_validation_error: is_validation_error_header(trimmed),
         }
     } else {
-        FatalContinuationMode::None
+        let lower = trimmed.to_ascii_lowercase();
+        if is_cpp_terminate_line(&lower)
+            || has_backend_compiler_failed(&lower)
+            || is_sanitizer_fatal_line(&lower)
+        {
+            FatalContinuationMode::ExceptionDetail {
+                remaining: MAX_FATAL_CONTINUATION_LINES,
+                is_validation_error: false,
+            }
+        } else {
+            FatalContinuationMode::None
+        }
     }
 }
 
@@ -2022,6 +2108,9 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
     if is_rustc_fatal_header(trimmed) {
         return true;
     }
+    if is_curl_error_line(trimmed) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let fatal_substrings = [
         "[siftrun] execution_error:",
@@ -2096,6 +2185,12 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
         || is_gnu_make_fatal_line(&lower)
         || has_hydra_not_in_struct(&lower)
         || has_hydra_config_load_error(&lower)
+        || has_assertion_failed(&lower)
+        || is_cpp_terminate_line(&lower)
+        || has_backend_compiler_failed(&lower)
+        || is_sanitizer_fatal_line(&lower)
+        || has_standalone_word(&lower, "floating point exception")
+        || has_standalone_word(&lower, "sigfpe")
     {
         return true;
     }

@@ -9348,3 +9348,386 @@ fn in_memory_store_query_metrics_trims_and_skips_blank_metric_names() -> Result<
 
     Ok(())
 }
+
+fn distinct_teardown_35_lines(prefix: &str) -> Vec<String> {
+    const WORDS: [&str; 35] = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu", "amber", "bronze",
+        "cobalt", "emerald", "garnet", "ivory", "jasper", "onyx", "quartz",
+    ];
+    WORDS
+        .iter()
+        .map(|w| format!("{prefix} subsystem_{w} flushed_buffer_{w} cleanly"))
+        .collect()
+}
+
+#[test]
+fn cancel_returns_cobudgeted_inline_summary_with_metrics_and_hang_line()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("c19_cancel_inline_plain")?;
+        let store = Arc::new(InMemoryStore::new());
+        let burst_sent = Arc::new(Notify::new());
+        let burst_stdout = concat!(
+            "step=10 loss=0.8123 acc=71.2\n",
+            "step=20 loss=0.6543 acc=79.5\n",
+            "WAITING_ON_BARRIER_RANK_0\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let executor = Arc::new(FakeExecutor::burst_then_wait_for_cancel(
+            vec![(LogStream::Stdout, burst_stdout)],
+            Arc::clone(&burst_sent),
+            Vec::new(),
+            9191,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_900_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut submit_input = sample_submit_input("c19_cancel_plain_hang", None);
+        submit_input.run_audit = Some(false);
+        let submit_env = runtime
+            .submit_experiment(RequestId::new("req_c19_cancel_plain_submit")?, submit_input)
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+
+        tokio::time::timeout(Duration::from_secs(2), burst_sent.notified()).await?;
+
+        let cancel_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_c19_cancel_plain_do")?,
+                ExpControlInput {
+                    action: ControlAction::Cancel,
+                    exp_id: Some(exp_id),
+                    reason: Some("hung_on_barrier".to_owned()),
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert!(
+            cancel_json.len() <= MAX_ENVELOPE_BYTES,
+            "plain cancel envelope exceeded 4KB: {}",
+            cancel_json.len()
+        );
+        let cancel_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(cancel_json.as_str())?;
+        assert_eq!(cancel_env.status, EnvelopeStatus::Ok);
+        assert!(!cancel_env.truncated);
+        assert!(cancel_env.truncation_meta.is_none());
+
+        let cancel_data = cancel_env.data.ok_or("missing plain cancel data")?;
+        assert_eq!(cancel_data.action, ControlAction::Cancel);
+        assert_eq!(cancel_data.previous_status, Some(ExperimentStatus::Running));
+        assert_eq!(
+            cancel_data.current_status,
+            Some(ExperimentStatus::Cancelled)
+        );
+        assert!(cancel_data.audit_summary.is_none());
+
+        let summary = cancel_data
+            .summary
+            .ok_or("expected inline summary on plain cancel")?;
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .any(|line| line.text.contains("WAITING_ON_BARRIER_RANK_0"))
+        );
+        let loss_latest = summary
+            .metrics
+            .iter()
+            .find(|m| m.name == "loss" && m.step == Some(20))
+            .ok_or("missing latest step=20 loss metric on plain cancel")?;
+        assert!(
+            loss_latest
+                .value_f64
+                .is_some_and(|v| (v - 0.6543).abs() < 1e-6)
+        );
+        let acc_latest = summary
+            .metrics
+            .iter()
+            .find(|m| m.name == "acc" && m.step == Some(20))
+            .ok_or("missing latest step=20 acc metric on plain cancel")?;
+        assert!(
+            acc_latest
+                .value_f64
+                .is_some_and(|v| (v - 79.5).abs() < 1e-6)
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn cancel_with_large_audit_summary_cobudgets_inline_summary_without_truncation()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("c19_cancel_inline_audited")?;
+        let store = Arc::new(InMemoryStore::new());
+        let burst_sent = Arc::new(Notify::new());
+        let burst_stdout = concat!(
+            "step=5 loss=1.421 acc=64.5\n",
+            "STUCK_WAITING_NCCL_CANCEL_SENTINEL\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let executor = Arc::new(FakeExecutor::burst_then_wait_for_cancel(
+            vec![(LogStream::Stdout, burst_stdout)],
+            Arc::clone(&burst_sent),
+            Vec::new(),
+            9192,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_910_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(WarningAuditorStub::new(16)),
+            clock,
+            config,
+        )?;
+
+        let submit_input = sample_submit_input("c19_cancel_audited_hang", None);
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_c19_cancel_audited_submit")?,
+                submit_input,
+            )
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let exp_id = submit_env.data.ok_or("missing audited submit data")?.exp_id;
+
+        tokio::time::timeout(Duration::from_secs(2), burst_sent.notified()).await?;
+
+        let cancel_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_c19_cancel_audited_do")?,
+                ExpControlInput {
+                    action: ControlAction::Cancel,
+                    exp_id: Some(exp_id.clone()),
+                    reason: Some("hung_audited".to_owned()),
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert!(
+            cancel_json.len() <= MAX_ENVELOPE_BYTES,
+            "audited cancel envelope exceeded 4KB: {}",
+            cancel_json.len()
+        );
+        let cancel_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(cancel_json.as_str())?;
+        assert_eq!(cancel_env.status, EnvelopeStatus::Ok);
+        assert!(!cancel_env.truncated);
+        assert!(cancel_env.truncation_meta.is_none());
+
+        let cancel_data = cancel_env.data.ok_or("missing audited cancel data")?;
+        assert_eq!(cancel_data.action, ControlAction::Cancel);
+        assert_eq!(cancel_data.previous_status, Some(ExperimentStatus::Running));
+        assert_eq!(
+            cancel_data.current_status,
+            Some(ExperimentStatus::Cancelled)
+        );
+
+        let audit = cancel_data
+            .audit_summary
+            .as_ref()
+            .ok_or("missing co-budgeted audit_summary on audited cancel")?;
+        assert_eq!(audit.findings_total, 16);
+        assert!(!audit.findings.is_empty() && audit.findings.len() < 16);
+        assert_eq!(audit.findings[0].severity, AuditSeverity::Critical);
+        assert!(serde_json::to_string(audit)?.len() <= 1_200);
+
+        let persisted_audit = store
+            .get_latest_audit(&exp_id)?
+            .ok_or("missing full persisted audit in store")?;
+        assert_eq!(persisted_audit.findings_total, 16);
+        assert_eq!(persisted_audit.findings.len(), 16);
+
+        let summary = cancel_data
+            .summary
+            .ok_or("expected inline summary on audited cancel")?;
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .any(|line| line.text.contains("STUCK_WAITING_NCCL_CANCEL_SENTINEL"))
+        );
+        let loss_metric = summary
+            .metrics
+            .iter()
+            .find(|m| m.name == "loss" && m.step == Some(5))
+            .ok_or("missing step=5 loss metric on audited cancel")?;
+        assert!(
+            loss_metric
+                .value_f64
+                .is_some_and(|v| (v - 1.421).abs() < 1e-6)
+        );
+        let acc_metric = summary
+            .metrics
+            .iter()
+            .find(|m| m.name == "acc" && m.step == Some(5))
+            .ok_or("missing step=5 acc metric on audited cancel")?;
+        assert!(
+            acc_metric
+                .value_f64
+                .is_some_and(|v| (v - 64.5).abs() < 1e-6)
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn summary_prioritizes_cpp_cuda_dynamo_asan_and_curl_fatals_over_35_distinct_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &[&str], &[&str]); 9] = [
+        (
+            "cuda_device_assert",
+            &[
+                "python: aten/src/ATen/native/cuda/Indexing.cu:1289: indexSelectLargeIndex: block: [0,0,0], thread: [0,0,0] Assertion `srcIndex < srcSelectDimSize` failed.",
+            ],
+            &["Assertion `srcIndex < srcSelectDimSize` failed."],
+        ),
+        (
+            "cpp_terminate",
+            &[
+                "terminate called after throwing an instance of 'c10::Error'",
+                "  what():  CUDA allocator failed to reserve 4096 MiB",
+            ],
+            &[
+                "terminate called after throwing",
+                "what():  CUDA allocator failed",
+            ],
+        ),
+        (
+            "cpp_terminate_no_active",
+            &[
+                "terminate called without an active exception",
+                "  what():  background worker aborted",
+            ],
+            &[
+                "terminate called without an active exception",
+                "what():  background worker aborted",
+            ],
+        ),
+        (
+            "torch_dynamo_compile",
+            &[
+                "torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:",
+                "  Lowering failure in custom_flash_op(q, k, v)",
+            ],
+            &[
+                "BackendCompilerFailed",
+                "Lowering failure in custom_flash_op",
+            ],
+        ),
+        (
+            "asan_heap_overflow",
+            &[
+                "==12345==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000014",
+                "    #0 0x7f123456 in flash_fwd_kernel csrc/flash_attn.cu:88",
+            ],
+            &[
+                "AddressSanitizer: heap-buffer-overflow",
+                "flash_fwd_kernel csrc/flash_attn.cu:88",
+            ],
+        ),
+        (
+            "ubsan_and_other_sanitizers",
+            &[
+                "runtime error: UndefinedBehaviorSanitizer: signed integer overflow",
+                "    #0 0x7f999999 in layernorm_fwd csrc/ln.cu:41",
+            ],
+            &[
+                "UndefinedBehaviorSanitizer: signed integer overflow",
+                "layernorm_fwd csrc/ln.cu:41",
+            ],
+        ),
+        (
+            "curl_dns_error",
+            &["curl: (6) Could not resolve host: datasets.example.invalid"],
+            &["curl: (6) Could not resolve host"],
+        ),
+        (
+            "floating_point_exception",
+            &["Floating point exception (core dumped)"],
+            &["Floating point exception (core dumped)"],
+        ),
+        (
+            "sigfpe_signal",
+            &["Program received signal SIGFPE, Arithmetic exception."],
+            &["SIGFPE"],
+        ),
+    ];
+
+    for (case_idx, (name, fatal_lines, expected_needles)) in cases.iter().enumerate() {
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c19_v17b_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..15u32)
+                .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                .collect();
+            for &fl in *fatal_lines {
+                lines.push(fl.to_owned());
+            }
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(case_idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            for &needle in *expected_needles {
+                assert!(
+                    joined.contains(needle),
+                    "case {name} (has_fatal={has_fatal_flag}) missing '{needle}' in summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c19_v17b_anti_fp")?;
+    let mut fp_lines = vec![
+        "test assertion passed for all 64 shards".to_owned(),
+        "registered my_sigfpe_handler for telemetry".to_owned(),
+        "curl: (1234) ignored malformed status code".to_owned(),
+        "BackendCompilerFailedHelper initialized".to_owned(),
+    ];
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    assert!(!fp_joined.contains("test assertion passed"));
+    assert!(!fp_joined.contains("my_sigfpe_handler"));
+    assert!(!fp_joined.contains("curl: (1234)"));
+    assert!(!fp_joined.contains("BackendCompilerFailedHelper"));
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    Ok(())
+}

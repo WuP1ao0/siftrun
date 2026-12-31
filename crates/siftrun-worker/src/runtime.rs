@@ -1065,17 +1065,27 @@ impl WorkerRuntime {
         }
 
         let audit_summary = self.store.get_latest_audit(&exp_id)?;
-        Ok(ExpControlData {
+        let attach_inline = current.status.is_terminal();
+        let mut outer = ExpControlData {
             action: ControlAction::Cancel,
-            exp_id: Some(exp_id),
+            exp_id: Some(exp_id.clone()),
             previous_status: Some(previous_status),
             current_status: Some(current.status),
             new_exp_id: None,
             exit_code: current.exit_code,
             recovered_exp_ids: Vec::new(),
-            audit_summary,
+            audit_summary: if attach_inline {
+                cobudget_audit_summary_for_inline(audit_summary)
+            } else {
+                audit_summary
+            },
             summary: None,
-        })
+        };
+        if attach_inline {
+            let budget = compute_inline_summary_budget(&outer);
+            outer.summary = self.build_inline_summary(&exp_id, Some(budget));
+        }
+        Ok(outer)
     }
 
     async fn retry_experiment_inner(
