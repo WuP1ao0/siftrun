@@ -217,12 +217,15 @@ pub(crate) fn summarize_metrics(
         }
     }
 
+    let anomaly_count = selected.len();
+
+    let mut latest_by_name: HashMap<&str, &MetricRecord> = HashMap::new();
     if selected.len() < cap {
-        let mut seen_latest_names: HashSet<&str> = HashSet::new();
         for record in records.iter().rev() {
-            if !seen_latest_names.insert(record.name.as_str()) {
+            if latest_by_name.contains_key(record.name.as_str()) {
                 continue;
             }
+            latest_by_name.insert(record.name.as_str(), record);
             if selected_ids.contains(&record.metric_id) {
                 continue;
             }
@@ -234,8 +237,48 @@ pub(crate) fn summarize_metrics(
         }
     }
 
+    let latest_end = selected.len();
+    if anomaly_count < latest_end {
+        selected[anomaly_count..latest_end].sort_by_key(|record| record.metric_id);
+    }
+
+    if selected.len() < cap {
+        let mut anchored_names: HashSet<&str> = HashSet::with_capacity(latest_by_name.len());
+        for record in records {
+            if selected.len() >= cap {
+                break;
+            }
+            let Some(&latest) = latest_by_name.get(record.name.as_str()) else {
+                continue;
+            };
+            if anchored_names.contains(record.name.as_str()) {
+                continue;
+            }
+            if selected_ids.contains(&record.metric_id) {
+                anchored_names.insert(record.name.as_str());
+                continue;
+            }
+            if metric_observation_differs(record, latest) {
+                anchored_names.insert(record.name.as_str());
+                selected_ids.insert(record.metric_id);
+                selected.push(record);
+            }
+        }
+    }
+
+    if latest_end < selected.len() {
+        selected[latest_end..].sort_by_key(|record| record.metric_id);
+    }
+
     let views = selected.into_iter().map(metric_record_to_view).collect();
     (views, anomalies_detected)
+}
+
+fn metric_observation_differs(a: &MetricRecord, b: &MetricRecord) -> bool {
+    a.step != b.step
+        || a.epoch != b.epoch
+        || a.special_value != b.special_value
+        || a.value_f64.map(f64::to_bits) != b.value_f64.map(f64::to_bits)
 }
 
 fn metric_record_to_view(record: &MetricRecord) -> MetricPointView {

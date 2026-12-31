@@ -127,6 +127,23 @@ struct PreExecAuditOutcome {
 struct StreamFramingConfig {
     flush_bytes: usize,
     flush_interval_ms: u64,
+    max_raw_artifact_bytes: u64,
+}
+
+struct RawArtifactWriterState {
+    writer: Option<BufWriter<std::fs::File>>,
+    raw_written_bytes: u64,
+    raw_truncated: bool,
+}
+
+impl RawArtifactWriterState {
+    fn new() -> Self {
+        Self {
+            writer: None,
+            raw_written_bytes: 0,
+            raw_truncated: false,
+        }
+    }
 }
 
 struct StreamingLogSink {
@@ -136,7 +153,8 @@ struct StreamingLogSink {
     clock: Arc<dyn Clock>,
     artifact_ref: Option<ArtifactRef>,
     raw_log_path: Option<PathBuf>,
-    raw_file: Mutex<Option<BufWriter<std::fs::File>>>,
+    max_raw_artifact_bytes: u64,
+    raw_file: Mutex<RawArtifactWriterState>,
     stdout_coalescer: Mutex<StreamCoalescer>,
     stderr_coalescer: Mutex<StreamCoalescer>,
     metric_dedup: Mutex<CrossChunkMetricDedup>,
@@ -161,7 +179,8 @@ impl StreamingLogSink {
             clock,
             artifact_ref,
             raw_log_path,
-            raw_file: Mutex::new(None),
+            max_raw_artifact_bytes: framing.max_raw_artifact_bytes,
+            raw_file: Mutex::new(RawArtifactWriterState::new()),
             stdout_coalescer: Mutex::new(StreamCoalescer::new(
                 framing.flush_bytes,
                 framing.flush_interval_ms,
@@ -184,20 +203,49 @@ impl StreamingLogSink {
         let Some(path) = self.raw_log_path.as_ref() else {
             return;
         };
-        let mut guard = lock_unpoisoned(&self.raw_file);
-        if guard.is_none() {
+        let mut state = lock_unpoisoned(&self.raw_file);
+        if state.raw_truncated {
+            return;
+        }
+        if state.writer.is_none() {
             if let Some(parent) = path.parent()
                 && std::fs::create_dir_all(parent).is_err()
             {
                 return;
             }
             match OpenOptions::new().create(true).append(true).open(path) {
-                Ok(file) => *guard = Some(BufWriter::with_capacity(RAW_ARTIFACT_BUF_BYTES, file)),
+                Ok(file) => {
+                    state.writer = Some(BufWriter::with_capacity(RAW_ARTIFACT_BUF_BYTES, file));
+                }
                 Err(_) => return,
             }
         }
-        if let Some(writer) = guard.as_mut() {
-            let _ = writer.write_all(bytes);
+        let remaining = self
+            .max_raw_artifact_bytes
+            .saturating_sub(state.raw_written_bytes);
+        let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if chunk_len <= remaining {
+            if let Some(writer) = state.writer.as_mut() {
+                let _ = writer.write_all(bytes);
+            }
+            state.raw_written_bytes = state.raw_written_bytes.saturating_add(chunk_len);
+        } else {
+            if let Some(writer) = state.writer.as_mut() {
+                let prefix_len = usize::try_from(remaining)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                if prefix_len > 0 {
+                    let _ = writer.write_all(&bytes[..prefix_len]);
+                }
+                let notice = format!(
+                    "\n[siftrun] raw artifact truncated at {} bytes\n",
+                    self.max_raw_artifact_bytes
+                );
+                let _ = writer.write_all(notice.as_bytes());
+                let _ = writer.flush();
+            }
+            state.raw_written_bytes = self.max_raw_artifact_bytes;
+            state.raw_truncated = true;
         }
     }
 
@@ -253,7 +301,7 @@ impl StreamingLogSink {
         }
         if emitted_any {
             let mut raw_guard = lock_unpoisoned(&self.raw_file);
-            if let Some(writer) = raw_guard.as_mut() {
+            if let Some(writer) = raw_guard.writer.as_mut() {
                 let _ = writer.flush();
             }
         }
@@ -293,7 +341,7 @@ impl StreamingLogSink {
             }
         }
         let mut raw_guard = lock_unpoisoned(&self.raw_file);
-        if let Some(writer) = raw_guard.as_mut() {
+        if let Some(writer) = raw_guard.writer.as_mut() {
             let _ = writer.flush();
         }
     }
@@ -1429,6 +1477,7 @@ impl WorkerRuntime {
                 StreamFramingConfig {
                     flush_bytes: config.stream_flush_bytes,
                     flush_interval_ms: config.stream_flush_interval_ms,
+                    max_raw_artifact_bytes: config.max_raw_artifact_bytes,
                 },
             ));
             let sink: Arc<dyn LogStreamSink> =

@@ -705,10 +705,11 @@ impl ExperimentStore for InMemoryStore {
             .unwrap_or_default()
             .into_iter()
             .filter(|metric| {
-                query
-                    .names
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.iter().any(|name| name == &metric.name))
+                query.names.as_ref().is_none_or(|allowed| {
+                    allowed.iter().any(|name| {
+                        name == &metric.name || name.to_ascii_lowercase() == metric.name
+                    })
+                })
             })
             .collect();
         if items.len() > max_items {

@@ -22,7 +22,7 @@ pub use auditor::{
     NOOP_AUDITOR_ID, NoopPaperAuditor,
 };
 pub use config::{
-    DEFAULT_AUDIT_TIMEOUT_MS, DEFAULT_STREAM_FLUSH_BYTES, DEFAULT_STREAM_FLUSH_INTERVAL_MS,
-    WorkerConfig,
+    DEFAULT_AUDIT_TIMEOUT_MS, DEFAULT_MAX_RAW_ARTIFACT_BYTES, DEFAULT_STREAM_FLUSH_BYTES,
+    DEFAULT_STREAM_FLUSH_INTERVAL_MS, WorkerConfig,
 };
 pub use runtime::{WorkerRuntime, executors_from_iter};

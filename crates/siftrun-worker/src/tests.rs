@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siftrun_core::{
-    ArtifactRef, AuditMode, AuditRequest, AuditVerdict, ControlAction, ENVELOPE_VERSION,
+    ArtifactRef, AuditMode, AuditRequest, AuditVerdict, ControlAction, CoreError, ENVELOPE_VERSION,
     EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlData, ExpControlInput, ExpSubmitData,
     ExpSubmitInput, ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric,
     LogAndMetricsData, LogAndMetricsInput, LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE,
@@ -17,7 +17,7 @@ use siftrun_core::{
 use tokio::sync::Notify;
 
 use crate::auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAuditor};
-use crate::config::WorkerConfig;
+use crate::config::{DEFAULT_MAX_RAW_ARTIFACT_BYTES, WorkerConfig};
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
 use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
@@ -6294,4 +6294,465 @@ fn submit_with_nonzero_exit_and_normal_stderr_does_not_emit_silent_exit_line()
         );
         Ok::<(), Box<dyn Error>>(())
     })?
+}
+
+#[test]
+fn summary_spare_slots_anchor_start_to_end_trajectory_and_case_tolerant_metric_filter()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_trajectory_anchor")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8601)));
+    let clock = Arc::new(FakeClock::new(1_700_000_310_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_summary_trajectory_001")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "convergence_20_steps")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_summary_trajectory_001.raw.log")?;
+
+    let mut metrics = Vec::new();
+    for step in 1..=20i64 {
+        let loss = 2.0 - ((step - 1) as f64) * 0.06;
+        let acc = 60.0 + ((step - 1) as f64) * 1.5;
+        let line = format!("step={step} train/loss={loss:.2} val/acc@1={acc:.1}%\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq: u64::try_from(step)?,
+            raw_bytes: line.len(),
+            compacted_bytes: line.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: line,
+            artifact_ref: Some(artifact_ref.clone()),
+            created_at_ms: 1_700_000_310_000 + step,
+        })?;
+        metrics.push(ExtractedMetric::from_f64(
+            "train/loss",
+            Some(step),
+            Some(1),
+            loss,
+            None,
+            false,
+        ));
+        metrics.push(ExtractedMetric::from_f64(
+            "val/acc@1",
+            Some(step),
+            Some(1),
+            acc,
+            Some("%".to_owned()),
+            false,
+        ));
+    }
+    store.record_metrics(&exp_id, 20, 1_700_000_310_100, &metrics)?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_summary_traj_1")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed.data.ok_or("missing trajectory summary data")?;
+    assert_eq!(data.anomalies_detected, 0);
+    assert_eq!(data.metrics.len(), 4);
+
+    let observed: Vec<(&str, Option<i64>)> = data
+        .metrics
+        .iter()
+        .map(|item| (item.name.as_str(), item.step))
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            ("train/loss", Some(20)),
+            ("val/acc@1", Some(20)),
+            ("train/loss", Some(1)),
+            ("val/acc@1", Some(1)),
+        ]
+    );
+    let loss_end = data.metrics[0]
+        .value_f64
+        .ok_or("missing end train/loss value")?;
+    let acc_end = data.metrics[1]
+        .value_f64
+        .ok_or("missing end val/acc@1 value")?;
+    let loss_start = data.metrics[2]
+        .value_f64
+        .ok_or("missing start train/loss value")?;
+    let acc_start = data.metrics[3]
+        .value_f64
+        .ok_or("missing start val/acc@1 value")?;
+    assert!((loss_end - 0.86).abs() < 1e-9);
+    assert!((acc_end - 88.5).abs() < 1e-9);
+    assert!((loss_start - 2.0).abs() < 1e-9);
+    assert!((acc_start - 60.0).abs() < 1e-9);
+
+    let case_tolerant_env = runtime.query_log_and_metrics(
+        RequestId::new("req_case_tolerant_metrics_1")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: Some(vec!["Train/Loss".to_owned(), "Val/Acc@1".to_owned()]),
+            cursor: None,
+            limit: Some(50),
+        },
+    );
+    assert_eq!(case_tolerant_env.status, EnvelopeStatus::Ok);
+    let case_tolerant_data = case_tolerant_env
+        .data
+        .ok_or("missing case-tolerant metrics data")?;
+    assert_eq!(case_tolerant_data.metrics.len(), 40);
+    assert!(
+        case_tolerant_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "train/loss")
+    );
+    assert!(
+        case_tolerant_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "val/acc@1")
+    );
+
+    store.record_metrics(
+        &exp_id,
+        21,
+        1_700_000_310_200,
+        &[ExtractedMetric::from_f64(
+            "CustomScore",
+            Some(21),
+            Some(1),
+            0.91,
+            None,
+            false,
+        )],
+    )?;
+    let exact_custom = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["CustomScore".to_owned()]),
+        limit: 10,
+    })?;
+    assert_eq!(exact_custom.len(), 1);
+    assert_eq!(exact_custom[0].name, "CustomScore");
+
+    let lowered_custom = store.query_metrics(&MetricQuery {
+        exp_id,
+        names: Some(vec!["customscore".to_owned()]),
+        limit: 10,
+    })?;
+    assert!(lowered_custom.is_empty());
+    Ok(())
+}
+
+#[test]
+fn summary_trajectory_preserves_twelve_distinct_latest_metrics_and_anomalies_first()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_traj_invariants")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8602)));
+    let clock = Arc::new(FakeClock::new(1_700_000_315_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let wide_id = ExperimentId::new("exp_summary_wide_14")?;
+    seed_experiment_for_summary_test(&store, &wide_id, "wide_14_metrics")?;
+    let mut wide_metrics = Vec::new();
+    for step in [1i64, 10i64, 20i64] {
+        for idx in 0..14u32 {
+            wide_metrics.push(ExtractedMetric::from_f64(
+                format!("series_{idx:02}"),
+                Some(step),
+                Some(1),
+                (step as f64) + f64::from(idx) * 0.01,
+                None,
+                false,
+            ));
+        }
+    }
+    store.record_metrics(&wide_id, 1, 1_700_000_315_010, &wide_metrics)?;
+
+    let wide_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_wide_14_1")?,
+        LogAndMetricsInput {
+            exp_id: wide_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(wide_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let wide_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(wide_bounded.as_str())?;
+    let wide_data = wide_parsed.data.ok_or("missing wide summary data")?;
+    assert_eq!(wide_data.metrics.len(), 12);
+    let mut wide_names = HashSet::new();
+    for item in &wide_data.metrics {
+        assert!(!item.is_anomaly);
+        assert!(wide_names.insert(item.name.clone()));
+        assert_eq!(item.step, Some(20));
+    }
+
+    let anom_id = ExperimentId::new("exp_summary_anom_traj")?;
+    seed_experiment_for_summary_test(&store, &anom_id, "anom_plus_traj")?;
+    let mut anom_metrics = Vec::new();
+    for step in 1..=19i64 {
+        anom_metrics.push(ExtractedMetric::from_f64(
+            "train/loss",
+            Some(step),
+            Some(1),
+            2.0 - ((step - 1) as f64) * 0.05,
+            None,
+            false,
+        ));
+        anom_metrics.push(ExtractedMetric::from_f64(
+            "val/acc@1",
+            Some(step),
+            Some(1),
+            55.0 + ((step - 1) as f64),
+            Some("%".to_owned()),
+            false,
+        ));
+    }
+    anom_metrics.push(ExtractedMetric::from_f64(
+        "train/loss",
+        Some(20),
+        Some(1),
+        f64::NAN,
+        None,
+        true,
+    ));
+    anom_metrics.push(ExtractedMetric::from_f64(
+        "grad_norm",
+        Some(20),
+        Some(1),
+        f64::INFINITY,
+        None,
+        true,
+    ));
+    anom_metrics.push(ExtractedMetric::from_f64(
+        "val/acc@1",
+        Some(20),
+        Some(1),
+        74.0,
+        Some("%".to_owned()),
+        false,
+    ));
+    store.record_metrics(&anom_id, 1, 1_700_000_315_020, &anom_metrics)?;
+
+    let anom_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_anom_traj_1")?,
+        LogAndMetricsInput {
+            exp_id: anom_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(anom_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let anom_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(anom_bounded.as_str())?;
+    let anom_data = anom_parsed.data.ok_or("missing anomaly trajectory data")?;
+    assert_eq!(anom_data.anomalies_detected, 2);
+    assert_eq!(anom_data.metrics.len(), 5);
+    assert!(anom_data.metrics[0].is_anomaly);
+    assert!(anom_data.metrics[1].is_anomaly);
+    assert_eq!(anom_data.metrics[0].name, "train/loss");
+    assert_eq!(
+        anom_data.metrics[0].special_value,
+        Some(MetricSpecialValue::Nan)
+    );
+    assert_eq!(anom_data.metrics[1].name, "grad_norm");
+    assert_eq!(
+        anom_data.metrics[1].special_value,
+        Some(MetricSpecialValue::PosInf)
+    );
+
+    let non_anomalous_tail: Vec<(&str, Option<i64>)> = anom_data.metrics[2..]
+        .iter()
+        .map(|item| (item.name.as_str(), item.step))
+        .collect();
+    assert_eq!(
+        non_anomalous_tail,
+        vec![
+            ("val/acc@1", Some(20)),
+            ("train/loss", Some(1)),
+            ("val/acc@1", Some(1)),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_artifact_cap_bounds_disk_file_while_preserving_compacted_logs_and_final_metrics()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("raw_artifact_cap")?;
+        let store = Arc::new(InMemoryStore::new());
+
+        let mut chunk1 = String::from("step=1 loss=1.50 acc=0.60\n");
+        let filler_a = "A".repeat(72);
+        for idx in 0..180u32 {
+            chunk1.push_str(&format!("NOISE: burst_head idx={idx:03} pad={filler_a}\n"));
+        }
+        let mut chunk2 = String::new();
+        let filler_b = "B".repeat(72);
+        for idx in 0..70u32 {
+            chunk2.push_str(&format!("NOISE: burst_tail idx={idx:03} pad={filler_b}\n"));
+        }
+        chunk2.push_str("step=999 loss=0.125 acc=0.95\nFINAL_RUN_MARKER_COMPLETE\n");
+        assert!(chunk1.len() + chunk2.len() >= 20 * 1024);
+
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![
+                (LogStream::Stdout, chunk1.into_bytes()),
+                (LogStream::Stdout, chunk2.into_bytes()),
+            ],
+            Some(0),
+            Some(8603),
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_320_000));
+        let config =
+            make_config(temp.path.clone(), false, 1_000)?.with_max_raw_artifact_bytes(2_048);
+
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_raw_cap_1")?,
+                sample_submit_input("raw_cap_burst", None),
+            )
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+        let finished = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+
+        let raw_artifact_path = temp
+            .path
+            .join(".siftrun/artifacts")
+            .join(format!("{}.raw.log", exp_id.as_str()));
+        let persisted_raw = std::fs::read(&raw_artifact_path)?;
+        assert!(persisted_raw.len() <= 2_048 + 128);
+        let raw_text = String::from_utf8_lossy(&persisted_raw);
+        let notice = "[siftrun] raw artifact truncated at 2048 bytes";
+        assert_eq!(raw_text.matches(notice).count(), 1);
+        assert!(!raw_text.contains("FINAL_RUN_MARKER_COMPLETE"));
+
+        let tail_env = runtime.query_log_and_metrics(
+            RequestId::new("req_raw_cap_tail")?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Tail,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(20),
+            },
+        );
+        assert_eq!(tail_env.status, EnvelopeStatus::Ok);
+        let tail_data = tail_env.data.ok_or("missing tail data")?;
+        assert!(
+            tail_data
+                .log_lines
+                .iter()
+                .any(|line| line.text.contains("FINAL_RUN_MARKER_COMPLETE"))
+        );
+
+        let summary_env = runtime.query_log_and_metrics(
+            RequestId::new("req_raw_cap_summary")?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert_eq!(summary_env.status, EnvelopeStatus::Ok);
+        let summary_data = summary_env.data.ok_or("missing summary data")?;
+        let summary_points: Vec<(&str, Option<i64>)> = summary_data
+            .metrics
+            .iter()
+            .map(|m| (m.name.as_str(), m.step))
+            .collect();
+        assert_eq!(
+            summary_points,
+            vec![
+                ("loss", Some(999)),
+                ("acc", Some(999)),
+                ("loss", Some(1)),
+                ("acc", Some(1)),
+            ]
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn worker_config_validate_rejects_raw_artifact_cap_below_1024() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("config_raw_cap_validate")?;
+    let ws = WorkspaceConfig::default_for_workspace(WorkspaceId::new("lab_ws")?);
+    let default_cfg = WorkerConfig::from_workspace(temp.path.clone(), ws);
+    assert_eq!(DEFAULT_MAX_RAW_ARTIFACT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(
+        default_cfg.max_raw_artifact_bytes,
+        DEFAULT_MAX_RAW_ARTIFACT_BYTES
+    );
+    assert!(default_cfg.validate().is_ok());
+
+    let min_ok = default_cfg.clone().with_max_raw_artifact_bytes(1_024);
+    assert!(min_ok.validate().is_ok());
+
+    for invalid_bytes in [0u64, 512u64, 1_023u64] {
+        let invalid_cfg = default_cfg
+            .clone()
+            .with_max_raw_artifact_bytes(invalid_bytes);
+        let err = invalid_cfg.validate();
+        assert!(matches!(err, Err(CoreError::InvalidInput(_))));
+    }
+    Ok(())
 }

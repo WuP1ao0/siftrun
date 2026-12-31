@@ -5,6 +5,8 @@ use siftrun_core::{CoreError, WorkspaceConfig};
 pub const DEFAULT_AUDIT_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_STREAM_FLUSH_BYTES: usize = 65_536;
 pub const DEFAULT_STREAM_FLUSH_INTERVAL_MS: u64 = 200;
+pub const DEFAULT_MAX_RAW_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_MAX_RAW_ARTIFACT_BYTES: u64 = 1_024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
@@ -13,6 +15,7 @@ pub struct WorkerConfig {
     pub audit_timeout_ms: u64,
     pub stream_flush_bytes: usize,
     pub stream_flush_interval_ms: u64,
+    pub max_raw_artifact_bytes: u64,
 }
 
 impl WorkerConfig {
@@ -23,6 +26,7 @@ impl WorkerConfig {
             audit_timeout_ms: DEFAULT_AUDIT_TIMEOUT_MS,
             stream_flush_bytes: DEFAULT_STREAM_FLUSH_BYTES,
             stream_flush_interval_ms: DEFAULT_STREAM_FLUSH_INTERVAL_MS,
+            max_raw_artifact_bytes: DEFAULT_MAX_RAW_ARTIFACT_BYTES,
         }
     }
 
@@ -46,6 +50,11 @@ impl WorkerConfig {
         self
     }
 
+    pub fn with_max_raw_artifact_bytes(mut self, bytes: u64) -> Self {
+        self.max_raw_artifact_bytes = bytes;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         self.workspace.validate()?;
         if self.audit_timeout_ms == 0 {
@@ -62,6 +71,11 @@ impl WorkerConfig {
             return Err(CoreError::InvalidInput(
                 "stream_flush_interval_ms must be greater than zero".to_owned(),
             ));
+        }
+        if self.max_raw_artifact_bytes < MIN_MAX_RAW_ARTIFACT_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "max_raw_artifact_bytes must be at least {MIN_MAX_RAW_ARTIFACT_BYTES}"
+            )));
         }
         Ok(())
     }
