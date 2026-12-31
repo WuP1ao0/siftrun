@@ -250,6 +250,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         || starts_with_ascii_ci(bytes, b"could not override ")
         || starts_with_ascii_ci(bytes, b"cmake error")
         || is_gnu_make_fatal(bytes)
+        || is_curl_error_bytes(bytes)
         || ((starts_with_ascii_ci(bytes, b"in '") || starts_with_ascii_ci(bytes, b"in \""))
             && (contains_ascii_ci(bytes, b"could not find ")
                 || contains_ascii_ci(bytes, b"could not load ")))
@@ -258,6 +259,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     }
 
     let mut preserve = starts_with_ascii_ci(bytes, b"-- could not find ");
+    let mut checked_assertion_failed = false;
     let mut i = 0;
     let limit = n - 1;
 
@@ -296,6 +298,27 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         }
 
         match (b0 | 0x20, b1 | 0x20) {
+            (b'a', b'd') => {
+                if starts_with_ascii_ci(rest, b"addresssanitizer:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'a', b's') => {
+                if !checked_assertion_failed
+                    && starts_with_ascii_ci(rest, b"assertion ")
+                    && (i == 0 || !is_word_byte(bytes[i - 1]))
+                {
+                    if has_failed_after_assertion(&rest[9..]) {
+                        return LineDiagnosticKind::Fatal;
+                    }
+                    checked_assertion_failed = true;
+                }
+            }
+            (b'b', b'a') => {
+                if matches_backend_compiler_failed_at(bytes, i) {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'b', b'u') => {
                 if starts_with_ascii_ci(rest, b"bus error") {
                     return LineDiagnosticKind::Fatal;
@@ -400,6 +423,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     return LineDiagnosticKind::Fatal;
                 }
             }
+            (b'f', b'l') => {
+                if matches_standalone_word_at(bytes, i, b"floating point exception") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'g', b'r') => {
                 if !preserve && starts_with_ascii_ci(rest, b"gradient overflow") {
                     preserve = true;
@@ -444,12 +472,22 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     return LineDiagnosticKind::Fatal;
                 }
             }
+            (b'l', b'e') => {
+                if starts_with_ascii_ci(rest, b"leaksanitizer:") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'l', b'o') => {
                 if !preserve
                     && (starts_with_ascii_ci(rest, b"loss is nan")
                         || starts_with_ascii_ci(rest, b"loss is inf"))
                 {
                     preserve = true;
+                }
+            }
+            (b'm', b'e') => {
+                if starts_with_ascii_ci(rest, b"memorysanitizer:") {
+                    return LineDiagnosticKind::Fatal;
                 }
             }
             (b'm', b'u') => {
@@ -536,6 +574,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     || starts_with_ascii_ci(rest, b"sigabrt")
                     || starts_with_ascii_ci(rest, b"sigkill")
                     || starts_with_ascii_ci(rest, b"sigbus")
+                    || matches_standalone_word_at(bytes, i, b"sigfpe")
                     || matches_fatal_signal_number_at(bytes, i)
                 {
                     return LineDiagnosticKind::Fatal;
@@ -547,7 +586,15 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b't', b'e') => {
-                if starts_with_ascii_ci(rest, b"terminated with signal") {
+                if starts_with_ascii_ci(rest, b"terminated with signal")
+                    || starts_with_ascii_ci(rest, b"terminate called after throwing")
+                    || starts_with_ascii_ci(rest, b"terminate called without an active exception")
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b't', b'h') => {
+                if starts_with_ascii_ci(rest, b"threadsanitizer:") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -566,6 +613,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     || starts_with_ascii_ci(rest, b"unhandled exception")
                     || starts_with_ascii_ci(rest, b"undefined reference to ")
                     || starts_with_ascii_ci(rest, b"unexpected end of file")
+                    || starts_with_ascii_ci(rest, b"undefinedbehaviorsanitizer:")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -590,6 +638,12 @@ fn fatal_continuation_for_line(line: &str) -> FatalContinuation {
     let body = strip_optional_rank_prefix(line);
     let trimmed = body.trim();
     let bytes = trimmed.as_bytes();
+    if contains_cpp_or_compiler_exception_header(bytes) {
+        return FatalContinuation::ExceptionDetail {
+            remaining: MAX_FATAL_CONTINUATION_LINES,
+            is_validation: false,
+        };
+    }
     if is_rustc_error_header(trimmed) {
         return FatalContinuation::RustcSpan {
             remaining: MAX_FATAL_CONTINUATION_LINES,
@@ -603,6 +657,75 @@ fn fatal_continuation_for_line(line: &str) -> FatalContinuation {
         };
     }
     FatalContinuation::None
+}
+
+fn contains_cpp_or_compiler_exception_header(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"terminate called after throwing")
+        || contains_ascii_ci(bytes, b"terminate called without an active exception")
+        || contains_backend_compiler_failed(bytes)
+        || contains_sanitizer_fatal(bytes)
+}
+
+fn contains_sanitizer_fatal(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"addresssanitizer:")
+        || contains_ascii_ci(bytes, b"undefinedbehaviorsanitizer:")
+        || contains_ascii_ci(bytes, b"threadsanitizer:")
+        || contains_ascii_ci(bytes, b"memorysanitizer:")
+        || contains_ascii_ci(bytes, b"leaksanitizer:")
+}
+
+fn has_failed_after_assertion(tail: &[u8]) -> bool {
+    let mut offset = 0;
+    while offset < tail.len() {
+        let Some(rel) = find_ascii_ci(&tail[offset..], b" failed") else {
+            return false;
+        };
+        let end = offset + rel + 7;
+        if end == tail.len()
+            || matches!(tail[end], b'.' | b':' | b',')
+            || tail[end].is_ascii_whitespace()
+        {
+            return true;
+        }
+        offset += rel + 1;
+    }
+    false
+}
+
+fn matches_backend_compiler_failed_at(bytes: &[u8], idx: usize) -> bool {
+    let needle = b"backendcompilerfailed";
+    let end = idx + needle.len();
+    if end > bytes.len() || !bytes[idx..end].eq_ignore_ascii_case(needle) {
+        return false;
+    }
+    let left_ok =
+        idx == 0 || matches!(bytes[idx - 1], b'.' | b'[') || bytes[idx - 1].is_ascii_whitespace();
+    let right_ok = end == bytes.len() || bytes[end] == b':' || bytes[end].is_ascii_whitespace();
+    left_ok && right_ok
+}
+
+fn contains_backend_compiler_failed(bytes: &[u8]) -> bool {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(rel) = find_ascii_ci(&bytes[offset..], b"backendcompilerfailed") else {
+            return false;
+        };
+        let pos = offset + rel;
+        if matches_backend_compiler_failed_at(bytes, pos) {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
+}
+
+pub(crate) fn is_curl_error_bytes(bytes: &[u8]) -> bool {
+    if !starts_with_ascii_ci(bytes, b"curl: (") {
+        return false;
+    }
+    let digits_end = consume_ascii_digits(bytes, 7);
+    let digit_count = digits_end - 7;
+    (1..=3).contains(&digit_count) && bytes.get(digits_end) == Some(&b')')
 }
 
 fn advance_fatal_continuation(
@@ -1385,5 +1508,64 @@ mod unit_tests {
             diag.protected_lines,
             vec![false, true, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn classifies_cpp_cuda_dynamo_sanitizer_curl_and_sigfpe_fatals_with_continuations() {
+        let lines = vec![
+            "INFO warmup batch 0 loss=1.23",
+            "python: aten/src/ATen/native/cuda/Indexing.cu:1289: indexSelectLargeIndex: block: [0,0,0], thread: [0,0,0] Assertion `srcIndex < srcSelectDimSize` failed.",
+            "a.out: main.c:10: main: Assertion 'x > 0' failed.",
+            "Assertion failed: expected non-null buffer",
+            "Assertion 'failed_count == 0' failed.",
+            "terminate called after throwing an instance of 'c10::Error'",
+            "  what():  CUDA allocator failed to reserve 4096 MiB",
+            "terminate called without an active exception",
+            "  aborted inside destructor",
+            "torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:",
+            "  Lowering failure in custom_flash_op(q, k, v)",
+            "==12345==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000014",
+            "    #0 0x7f123456 in flash_fwd_kernel csrc/flash_attn.cu:88",
+            "    #1 0x7f123999 in launch_kernel csrc/launcher.cu:42",
+            "SUMMARY: UndefinedBehaviorSanitizer: signed-integer-overflow main.cpp:12",
+            "WARNING: ThreadSanitizer: data race on address 0x7b0400000010",
+            "==99==WARNING: MemorySanitizer: use-of-uninitialized-value",
+            "ERROR: LeakSanitizer: detected memory leaks",
+            "    #0 0x55aa1122 in alloc_scratch src/mem.cc:19",
+            "curl: (6) Could not resolve host: datasets.example.invalid",
+            "[rank0]: curl: (22) The requested URL returned error: 404",
+            "CURL: (100) upstream gateway timeout",
+            "Floating point exception (core dumped)",
+            "Program received signal SIGFPE, Arithmetic exception.",
+            "INFO normal teardown complete",
+        ];
+
+        let diag = analyze_diagnostics(&lines, 0, 0);
+        assert!(diag.has_fatal_trace);
+        let mut expected = vec![true; lines.len()];
+        expected[0] = false;
+        expected[lines.len() - 1] = false;
+        assert_eq!(diag.protected_lines, expected);
+    }
+
+    #[test]
+    fn avoids_false_positives_on_non_fatal_assertion_compiler_curl_and_sigfpe_lines() {
+        let lines = vec![
+            "INFO test assertion passed for all 64 samples",
+            "INFO my_assertion failed. ignored custom identifier",
+            "INFO assertion 'x' failed_gracefully with fallback",
+            "INFO myBackendCompilerFailed: shadowed symbol",
+            "INFO BackendCompilerFailedHandler: registered hook",
+            "INFO Floating point exceptions are disabled on this target",
+            "INFO registered my_sigfpe_handler for telemetry",
+            "curl: () malformed error code",
+            "curl: (1234) out of range error code",
+            "curl: (22x) non-numeric error code",
+            "Epoch 4: 100%|██████████| 250/250 [00:42<00:00,  5.92it/s, v_num=0, train_loss=0.312, val_acc=0.924]",
+        ];
+
+        let diag = analyze_diagnostics(&lines, 0, 0);
+        assert!(!diag.has_fatal_trace);
+        assert!(diag.protected_lines.iter().all(|&p| !p));
     }
 }

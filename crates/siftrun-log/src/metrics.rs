@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 use siftrun_core::{ExtractedMetric, MetricSpecialValue};
 
-use crate::diagnostic::{contains_ascii_ci, find_ascii_ci, starts_with_ascii_ci};
+use crate::diagnostic::{
+    contains_ascii_ci, find_ascii_ci, is_curl_error_bytes, starts_with_ascii_ci,
+};
 
 const LOSS_EXPLOSION_THRESHOLD: f64 = 1e6;
 
@@ -4113,6 +4115,11 @@ fn is_system_error_kv_skip_line(line: &str) -> bool {
                     return true;
                 }
             }
+            (b'c', b'u') => {
+                if (i == 0 || bytes[i - 1].is_ascii_whitespace()) && is_curl_error_bytes(rest) {
+                    return true;
+                }
+            }
             (b'd', b'u') => {
                 if starts_with_ascii_ci(rest, b"due to time limit") {
                     return true;
@@ -4771,6 +4778,7 @@ const IGNORED_KEYS: &[&str] = &[
     "ts",
     "uid",
     "updated_at",
+    "v_num",
     "warn",
     "warning",
     "worker",
@@ -5173,5 +5181,43 @@ mod unit_tests {
                 .as_ref(),
             "model's eval_loss: 0.2815"
         );
+    }
+
+    #[test]
+    fn excludes_lightning_v_num_and_curl_error_code_from_extracted_metrics()
+    -> Result<(), Box<dyn Error>> {
+        let lines = vec![
+            "curl: (22) The requested URL returned error: 404".to_owned(),
+            "[rank0]: curl: (6) Could not resolve host: datasets.example.invalid".to_owned(),
+            "Epoch 4: 100%|██████████| 250/250 [00:42<00:00,  5.92it/s, v_num=0, train_loss=0.312, val_acc=0.924]".to_owned(),
+        ];
+
+        let metrics = extract_metrics(&lines);
+        assert_eq!(metrics.len(), 2);
+        assert!(!metrics.iter().any(|m| m.name == "v_num"));
+        assert!(!metrics.iter().any(|m| m.name == "curl"));
+
+        let train_loss = metrics
+            .iter()
+            .find(|m| m.name == "train_loss")
+            .ok_or("missing train_loss metric")?;
+        assert_eq!(train_loss.epoch, Some(4));
+        assert!(approx_eq(
+            train_loss.value_f64.ok_or("finite train_loss")?,
+            0.312,
+            1e-6
+        ));
+
+        let val_acc = metrics
+            .iter()
+            .find(|m| m.name == "val_acc")
+            .ok_or("missing val_acc metric")?;
+        assert_eq!(val_acc.epoch, Some(4));
+        assert!(approx_eq(
+            val_acc.value_f64.ok_or("finite val_acc")?,
+            0.924,
+            1e-6
+        ));
+        Ok(())
     }
 }

@@ -462,6 +462,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     match bytes[0] {
+        b'%' if is_curl_progress_header_1(trimmed) && !contains_build_error_keyword(bytes) => {
+            return Some("<PKG_DOWNLOAD>");
+        }
         b'+' if is_uv_install_package_line(trimmed) && !contains_build_error_keyword(bytes) => {
             return Some("<UV_INSTALL>");
         }
@@ -471,6 +474,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
             }
             if is_cmake_configure_chatter_line(trimmed) {
                 return Some("<CMAKE_CONFIGURE>");
+            }
+            if is_curl_progress_row(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<PKG_DOWNLOAD>");
             }
         }
         b'#' if is_docker_buildkit_step_line(trimmed)
@@ -483,6 +489,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
                 return Some("<DOCKER_LAYER>");
             }
             if is_wget_dot_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<PKG_DOWNLOAD>");
+            }
+            if is_curl_progress_row(trimmed) && !contains_build_error_keyword(bytes) {
                 return Some("<PKG_DOWNLOAD>");
             }
         }
@@ -528,6 +537,9 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
                 && !contains_build_error_keyword(bytes)
             {
                 return Some("<CARGO_BUILD>");
+            }
+            if is_curl_progress_header_2(trimmed) && !contains_build_error_keyword(bytes) {
+                return Some("<PKG_DOWNLOAD>");
             }
         }
         b'U' => {
@@ -606,6 +618,10 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         _ => {}
     }
 
+    if is_hf_file_download_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
+        return Some("<PKG_DOWNLOAD>");
+    }
+
     if is_conda_progress_line(trimmed) && !contains_build_error_keyword(bytes) {
         return Some("<CONDA_PKG>");
     }
@@ -619,6 +635,205 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_curl_progress_header_1(trimmed: &str) -> bool {
+    trimmed.starts_with("% Total") && trimmed.contains("% Received") && trimmed.contains("% Xferd")
+}
+
+fn is_curl_progress_header_2(trimmed: &str) -> bool {
+    trimmed.starts_with("Dload")
+        && trimmed.contains("Upload")
+        && trimmed.contains("Spent")
+        && trimmed.contains("Speed")
+}
+
+fn is_curl_progress_row(trimmed: &str) -> bool {
+    let mut fields = trimmed.split_ascii_whitespace();
+    let Some(f0) = fields.next() else {
+        return false;
+    };
+    if !is_curl_pct_token(f0) {
+        return false;
+    }
+    let Some(f1) = fields.next() else {
+        return false;
+    };
+    if !is_curl_size_token(f1) {
+        return false;
+    }
+    let Some(f2) = fields.next() else {
+        return false;
+    };
+    if !is_curl_pct_token(f2) {
+        return false;
+    }
+    for _ in 3..=7 {
+        let Some(tok) = fields.next() else {
+            return false;
+        };
+        if !is_curl_size_token(tok) {
+            return false;
+        }
+    }
+    for _ in 8..=10 {
+        let Some(tok) = fields.next() else {
+            return false;
+        };
+        if !is_curl_time_token(tok) {
+            return false;
+        }
+    }
+    let Some(f11) = fields.next() else {
+        return false;
+    };
+    is_curl_size_token(f11) && fields.next().is_none()
+}
+
+fn is_curl_pct_token(tok: &str) -> bool {
+    if tok == "--" {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 || !bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    tok.parse::<u16>().is_ok_and(|v| v <= 100)
+}
+
+fn is_curl_size_token(tok: &str) -> bool {
+    if tok == "--" {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let num_end = if matches!(
+        bytes[bytes.len() - 1],
+        b'k' | b'K' | b'M' | b'G' | b'T' | b'P'
+    ) {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    if num_end == 0 {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut digits_before_dot = 0usize;
+    let mut digits_after_dot = 0usize;
+    for &b in &bytes[..num_end] {
+        if b.is_ascii_digit() {
+            if seen_dot {
+                digits_after_dot += 1;
+            } else {
+                digits_before_dot += 1;
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    digits_before_dot > 0 && (!seen_dot || digits_after_dot > 0)
+}
+
+fn is_curl_time_token(tok: &str) -> bool {
+    if tok == "--:--:--" {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b'd'
+        && bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    if let Some((hours_part, mins_part)) = tok.split_once("h:")
+        && !hours_part.is_empty()
+        && hours_part.bytes().all(|b| b.is_ascii_digit())
+        && let Some(mins) = mins_part.strip_suffix('m')
+        && mins.len() == 2
+        && mins.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    let mut parts = tok.split(':');
+    let (Some(h), Some(m), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !h.is_empty()
+        && h.bytes().all(|b| b.is_ascii_digit())
+        && m.len() == 2
+        && m.bytes().all(|b| b.is_ascii_digit())
+        && s.len() == 2
+        && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+const HF_DOWNLOAD_EXTENSIONS: &[&str] = &[
+    ".safetensors",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".onnx",
+    ".gguf",
+    ".json",
+    ".txt",
+    ".model",
+    ".tiktoken",
+    ".parquet",
+    ".arrow",
+    ".h5",
+    ".hdf5",
+    ".npz",
+    ".npy",
+    ".pkl",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".xz",
+    ".bz2",
+    ".zip",
+    ".zst",
+    ".whl",
+    ".msgpack",
+    ".spm",
+];
+
+fn is_hf_file_download_progress_line(trimmed: &str) -> bool {
+    if !trimmed.contains("%|") {
+        return false;
+    }
+    let Some((filename, bar_rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if filename.is_empty() || filename.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if !bar_rest
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    if bar_rest.contains('=') {
+        return false;
+    }
+    let Some(pct_bar_idx) = bar_rest.find("%|") else {
+        return false;
+    };
+    if !bar_rest[pct_bar_idx + 2..].contains('|') {
+        return false;
+    }
+    let filename_bytes = filename.as_bytes();
+    HF_DOWNLOAD_EXTENSIONS.iter().any(|ext| {
+        filename_bytes.len() > ext.len() && ends_with_ascii_ci(filename_bytes, ext.as_bytes())
+    })
 }
 
 fn is_tar_extract_line(trimmed: &str) -> bool {
@@ -1553,6 +1768,52 @@ mod tests {
             assert_ne!(
                 tmpl, "<PKG_DOWNLOAD>",
                 "must NOT fold download error/non-matching line: {preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn buckets_hf_file_tqdm_and_curl_progress_tables_without_folding_errors_or_training_bars() {
+        let mut tmpl = String::new();
+
+        for download_line in [
+            "config.json:  45%|████▌     | 2.24G/4.98G [00:12<00:15, 182MB/s]",
+            "model-00001-of-00006.safetensors: 100%|██████████| 4.98G/4.98G [00:27<00:00, 184MB/s]",
+            "MODEL_WEIGHTS.SAFETENSORS:100%|██████████| 4.98G/4.98G [00:27<00:00, 184MB/s]",
+            "tokenizer.model:  80%|████████  | 400k/500k [00:01<00:00, 320kB/s]",
+            "shard_00.parquet:  10%|█         | 10M/100M [00:01<00:09, 10MB/s]",
+            "archive.tar.gz:  50%|█████     | 50M/100M [00:05<00:05, 10MB/s]",
+            "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current",
+            "                                 Dload  Upload   Total   Spent    Left  Speed",
+            "  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0",
+            "  4 4521M   4  3600k    0     0   940k      0  0:00:54  0:00:02  0:00:52   940k",
+            "100 4521M 100  4500M    0     0  82.4M      0  0:00:54  0:00:50  0:00:04  82.4M",
+            " --  123M  --   123M    0     0  12.3M      0       5d  12h:30m --:--:--  12.3M",
+        ] {
+            line_template_into(download_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<PKG_DOWNLOAD>",
+                "expected <PKG_DOWNLOAD> fold for: {download_line}"
+            );
+        }
+
+        for preserved in [
+            "curl: (22) The requested URL returned error: 404",
+            "curl: (6) Could not resolve host: datasets.example.invalid",
+            "Epoch 4: 100%|██████████| 250/250 [00:42<00:00,  5.92it/s, v_num=0, train_loss=0.312, val_acc=0.924]",
+            "eval.json: 100%|██████████| 100/100 [00:02<00:00, val_acc=0.92]",
+            "config.json: 100%|██████████| 1.0K/1.0K [00:00<00:00] error: checksum mismatch",
+            ".json: 100%|██████████| 1.0K/1.0K [00:00<00:00]",
+            "101 4521M 100 4500M 0 0 82.4M 0 0:00:54 0:00:50 0:00:04 82.4M",
+            "100 4521M 100 4500M 0 0 82.4M 0 0:00:54 0:00:50 0:00:04",
+            "100 4521M 100 4500M 0 0 82.4M 0 0:00:54 0:00:50 0:00:04 82.4M extra",
+            "1 2 3 4 5 6 7 8 9 10 11 12",
+            "Fetching 12 files:   5%|█                   | 1/12 [00:02<00:48, 1.42it/s]",
+        ] {
+            line_template_into(preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<PKG_DOWNLOAD>",
+                "must NOT fold preserved/non-matching line: {preserved}"
             );
         }
     }
