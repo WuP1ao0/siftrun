@@ -17,7 +17,7 @@ use siftrun_core::{
     PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, TruncationMeta, WorkspaceRecord,
     WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor, encode_seq_cursor,
     truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
-    validate_timeout_secs,
+    validate_timeout_secs, validate_wait_secs,
 };
 use tokio::sync::Notify;
 
@@ -35,6 +35,10 @@ const TOOL_EXP_CONTROL: &str = "exp_control";
 const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
 const DEFAULT_SUBMIT_NEXT_HINT: &str =
     "poll via exp_control(action=status) or inspect via log_and_metrics";
+const STILL_RUNNING_NEXT_HINT: &str = "still running; wait via exp_control(action=status, wait_secs=...) or inspect via log_and_metrics";
+const TERMINAL_NEXT_HINT: &str =
+    "completed; inline summary included (or query log_and_metrics for full logs/metrics)";
+const INLINE_SUMMARY_LIMIT: u32 = 12;
 const AUDIT_TIMEOUT_REASON: &str = "audit_timeout";
 const CANCEL_WAIT_TIMEOUT_MS: u64 = 1_500;
 const MAX_LINE_VIEW_BYTES: usize = 1_024;
@@ -367,6 +371,41 @@ impl WorkerRuntime {
             .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))
     }
 
+    pub async fn wait_for_experiment_bounded(
+        &self,
+        exp_id: &ExperimentId,
+        wait_secs: u64,
+    ) -> Result<ExperimentRecord, CoreError> {
+        if wait_secs > 0 {
+            let maybe_entry = {
+                let guard = lock_unpoisoned(&self.active_tasks);
+                guard.get(exp_id).cloned()
+            };
+            if let Some(entry) = maybe_entry {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(wait_secs), wait_for_entry(&entry))
+                        .await;
+            }
+        }
+        self.store
+            .get_experiment(exp_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))
+    }
+
+    fn build_inline_summary(&self, exp_id: &ExperimentId) -> Option<LogAndMetricsData> {
+        self.query_log_and_metrics_inner(LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(INLINE_SUMMARY_LIMIT),
+        })
+        .ok()
+        .map(|(data, _)| data)
+    }
+
     pub async fn shutdown(&self) {
         let entries: Vec<ActiveTaskEntry> = {
             let guard = lock_unpoisoned(&self.active_tasks);
@@ -490,6 +529,7 @@ impl WorkerRuntime {
                 .timeout_secs
                 .unwrap_or(self.config.workspace.default_timeout_secs),
         )?;
+        let wait_secs = validate_wait_secs(input.wait_secs)?;
         let idempotency_key = validate_optional_idempotency_key(input.idempotency_key)?;
         validate_target_spec(&input.target)?;
         let executor = self.executor_for_target(&input.target)?;
@@ -499,19 +539,9 @@ impl WorkerRuntime {
                 .store
                 .find_by_idempotency_key(&self.config.workspace.workspace_id, key)?
         {
-            let audit_summary = self.store.get_latest_audit(&existing.exp_id)?;
-            return Ok((
-                ExpSubmitData {
-                    exp_id: existing.exp_id,
-                    status: existing.status,
-                    deduplicated: true,
-                    audit_summary,
-                    exit_code: None,
-                    summary: None,
-                    next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
-                },
-                false,
-            ));
+            return self
+                .build_deduplicated_submit_response(existing, wait_secs)
+                .await;
         }
 
         let run_audit = input.run_audit.unwrap_or(true);
@@ -551,19 +581,9 @@ impl WorkerRuntime {
                         .store
                         .find_by_idempotency_key(&self.config.workspace.workspace_id, key)?
                 {
-                    let existing_audit = self.store.get_latest_audit(&existing.exp_id)?;
-                    return Ok((
-                        ExpSubmitData {
-                            exp_id: existing.exp_id,
-                            status: existing.status,
-                            deduplicated: true,
-                            audit_summary: existing_audit,
-                            exit_code: None,
-                            summary: None,
-                            next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
-                        },
-                        false,
-                    ));
+                    return self
+                        .build_deduplicated_submit_response(existing, wait_secs)
+                        .await;
                 }
                 return Err(err);
             }
@@ -600,17 +620,93 @@ impl WorkerRuntime {
 
         self.spawn_experiment_task(record.clone(), executor);
 
+        if wait_secs == 0 {
+            return Ok((
+                ExpSubmitData {
+                    exp_id: record.exp_id,
+                    status: record.status,
+                    deduplicated: false,
+                    audit_summary,
+                    exit_code: None,
+                    summary: None,
+                    next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+                },
+                degraded,
+            ));
+        }
+
+        let final_rec = self
+            .wait_for_experiment_bounded(&record.exp_id, wait_secs)
+            .await?;
+        let (exit_code, summary, next_hint) = if final_rec.status.is_terminal() {
+            (
+                final_rec.exit_code,
+                self.build_inline_summary(&final_rec.exp_id),
+                TERMINAL_NEXT_HINT.to_owned(),
+            )
+        } else {
+            (None, None, STILL_RUNNING_NEXT_HINT.to_owned())
+        };
+
         Ok((
             ExpSubmitData {
-                exp_id: record.exp_id,
-                status: record.status,
+                exp_id: final_rec.exp_id,
+                status: final_rec.status,
                 deduplicated: false,
                 audit_summary,
-                exit_code: None,
-                summary: None,
-                next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+                exit_code,
+                summary,
+                next_hint,
             },
             degraded,
+        ))
+    }
+
+    async fn build_deduplicated_submit_response(
+        &self,
+        existing: ExperimentRecord,
+        wait_secs: u64,
+    ) -> Result<(ExpSubmitData, bool), CoreError> {
+        if wait_secs == 0 {
+            let audit_summary = self.store.get_latest_audit(&existing.exp_id)?;
+            return Ok((
+                ExpSubmitData {
+                    exp_id: existing.exp_id,
+                    status: existing.status,
+                    deduplicated: true,
+                    audit_summary,
+                    exit_code: None,
+                    summary: None,
+                    next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+                },
+                false,
+            ));
+        }
+
+        let final_rec = self
+            .wait_for_experiment_bounded(&existing.exp_id, wait_secs)
+            .await?;
+        let audit_summary = self.store.get_latest_audit(&final_rec.exp_id)?;
+        let (exit_code, summary, next_hint) = if final_rec.status.is_terminal() {
+            (
+                final_rec.exit_code,
+                self.build_inline_summary(&final_rec.exp_id),
+                TERMINAL_NEXT_HINT.to_owned(),
+            )
+        } else {
+            (None, None, STILL_RUNNING_NEXT_HINT.to_owned())
+        };
+        Ok((
+            ExpSubmitData {
+                exp_id: final_rec.exp_id,
+                status: final_rec.status,
+                deduplicated: true,
+                audit_summary,
+                exit_code,
+                summary,
+                next_hint,
+            },
+            false,
         ))
     }
 
@@ -713,24 +809,36 @@ impl WorkerRuntime {
         input: ExpControlInput,
     ) -> Result<(ExpControlData, bool), CoreError> {
         let reason = validate_optional_reason(input.reason)?;
+        let wait_secs = validate_wait_secs(input.wait_secs)?;
         match input.action {
             ControlAction::Status => {
                 let exp_id = require_exp_id(input.exp_id, "status")?;
-                let record = self.store.get_experiment(&exp_id)?.ok_or_else(|| {
+                let initial = self.store.get_experiment(&exp_id)?.ok_or_else(|| {
                     CoreError::NotFound(format!("experiment not found: {exp_id}"))
                 })?;
+                let (record, summary) = if wait_secs > 0 {
+                    let waited = self.wait_for_experiment_bounded(&exp_id, wait_secs).await?;
+                    let inline_summary = if waited.status.is_terminal() {
+                        self.build_inline_summary(&exp_id)
+                    } else {
+                        None
+                    };
+                    (waited, inline_summary)
+                } else {
+                    (initial.clone(), None)
+                };
                 let audit_summary = self.store.get_latest_audit(&exp_id)?;
                 Ok((
                     ExpControlData {
                         action: ControlAction::Status,
                         exp_id: Some(record.exp_id),
-                        previous_status: Some(record.status),
+                        previous_status: Some(initial.status),
                         current_status: Some(record.status),
                         new_exp_id: None,
                         exit_code: record.exit_code,
                         recovered_exp_ids: Vec::new(),
                         audit_summary,
-                        summary: None,
+                        summary,
                     },
                     false,
                 ))
@@ -743,7 +851,7 @@ impl WorkerRuntime {
             }
             ControlAction::Retry => {
                 let exp_id = require_exp_id(input.exp_id, "retry")?;
-                self.retry_experiment_inner(exp_id).await
+                self.retry_experiment_inner(exp_id, wait_secs).await
             }
             ControlAction::RecoverOrphans => {
                 let recover_reason =
@@ -867,6 +975,7 @@ impl WorkerRuntime {
     async fn retry_experiment_inner(
         &self,
         exp_id: ExperimentId,
+        wait_secs: u64,
     ) -> Result<(ExpControlData, bool), CoreError> {
         let original = self
             .store
@@ -949,17 +1058,43 @@ impl WorkerRuntime {
 
         self.spawn_experiment_task(created.clone(), executor);
 
+        if wait_secs == 0 {
+            return Ok((
+                ExpControlData {
+                    action: ControlAction::Retry,
+                    exp_id: Some(original.exp_id),
+                    previous_status: Some(original.status),
+                    current_status: Some(created.status),
+                    new_exp_id: Some(created.exp_id),
+                    exit_code: None,
+                    recovered_exp_ids: Vec::new(),
+                    audit_summary,
+                    summary: None,
+                },
+                degraded,
+            ));
+        }
+
+        let final_rec = self
+            .wait_for_experiment_bounded(&created.exp_id, wait_secs)
+            .await?;
+        let summary = if final_rec.status.is_terminal() {
+            self.build_inline_summary(&final_rec.exp_id)
+        } else {
+            None
+        };
+
         Ok((
             ExpControlData {
                 action: ControlAction::Retry,
                 exp_id: Some(original.exp_id),
                 previous_status: Some(original.status),
-                current_status: Some(created.status),
-                new_exp_id: Some(created.exp_id),
-                exit_code: None,
+                current_status: Some(final_rec.status),
+                new_exp_id: Some(final_rec.exp_id),
+                exit_code: final_rec.exit_code,
                 recovered_exp_ids: Vec::new(),
                 audit_summary,
-                summary: None,
+                summary,
             },
             degraded,
         ))

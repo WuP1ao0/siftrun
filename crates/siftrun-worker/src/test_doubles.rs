@@ -845,6 +845,9 @@ pub(crate) enum FakeExecBehavior {
         env_key: String,
         routes: HashMap<String, FakeRouteOutcome>,
     },
+    Sequential {
+        outcomes: Vec<FakeRouteOutcome>,
+    },
     TimedOut {
         os_pid: Option<u32>,
     },
@@ -951,6 +954,14 @@ impl FakeExecutor {
         }
     }
 
+    pub(crate) fn sequential(outcomes: Vec<FakeRouteOutcome>) -> Self {
+        Self {
+            target_kind: ExecTargetKind::Local,
+            behavior: FakeExecBehavior::Sequential { outcomes },
+            invocations: AtomicU64::new(0),
+        }
+    }
+
     pub(crate) fn timed_out(os_pid: Option<u32>) -> Self {
         Self {
             target_kind: ExecTargetKind::Local,
@@ -975,7 +986,7 @@ impl CommandExecutor for FakeExecutor {
         cancel: CancelToken,
         sink: Arc<dyn LogStreamSink>,
     ) -> Pin<Box<dyn Future<Output = Result<ExecOutcome, CoreError>> + Send + 'a>> {
-        self.invocations.fetch_add(1, Ordering::Relaxed);
+        let call_idx = self.invocations.fetch_add(1, Ordering::Relaxed);
         let behavior = self.behavior.clone();
         let request_env = request.env.clone();
         Box::pin(async move {
@@ -1092,6 +1103,28 @@ impl CommandExecutor for FakeExecutor {
                         os_pid: outcome.os_pid,
                         termination: ExecTermination::Completed,
                         duration_ms: 15,
+                    })
+                }
+                FakeExecBehavior::Sequential { outcomes } => {
+                    let idx = usize::try_from(call_idx)
+                        .unwrap_or(usize::MAX)
+                        .min(outcomes.len().saturating_sub(1));
+                    let Some(outcome) = outcomes.get(idx) else {
+                        return Err(CoreError::InternalError(
+                            "sequential fake executor has no outcomes".to_owned(),
+                        ));
+                    };
+                    if let Some(pid) = outcome.os_pid {
+                        sink.on_pid(pid);
+                    }
+                    for (stream, bytes) in &outcome.chunks {
+                        sink.on_chunk(*stream, bytes);
+                    }
+                    Ok(ExecOutcome {
+                        exit_code: outcome.exit_code,
+                        os_pid: outcome.os_pid,
+                        termination: ExecTermination::Completed,
+                        duration_ms: 12,
                     })
                 }
                 FakeExecBehavior::TimedOut { os_pid } => {

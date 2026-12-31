@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use siftrun_core::{
     ArtifactRef, AuditMode, AuditRequest, AuditVerdict, ControlAction, ENVELOPE_VERSION,
-    EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlInput, ExpSubmitInput, ExperimentId,
-    ExperimentStatus, ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput,
-    LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MetricQuery,
-    MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope,
-    StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId, WorkspaceStatusData,
-    WorkspaceStatusInput,
+    EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlData, ExpControlInput, ExpSubmitData,
+    ExpSubmitInput, ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric,
+    LogAndMetricsData, LogAndMetricsInput, LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE,
+    MAX_ENVELOPE_BYTES, MAX_WAIT_SECS, MetricQuery, MetricSpecialValue, NewExperiment, NewLogChunk,
+    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig,
+    WorkspaceId, WorkspaceStatusData, WorkspaceStatusInput,
 };
 use tokio::sync::Notify;
 
@@ -3954,4 +3954,709 @@ fn summary_demotes_benign_stderr_warnings_below_anomalies_and_context_stdout()
         assert!(ctx_pos < warn_idx);
     }
     Ok(())
+}
+
+#[test]
+fn submit_with_bounded_wait_returns_terminal_status_and_inline_summary_for_success_and_failure()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("bounded_wait_submit_terminal")?;
+        let store = Arc::new(InMemoryStore::new());
+
+        let mut deep_tb = vec![
+            "Traceback (most recent call last):".to_owned(),
+            "  File \"/workspace/paper_repro/train.py\", line 142, in main".to_owned(),
+            "    outputs = model(batch_ids, attention_mask=mask)".to_owned(),
+            "  File \"/workspace/paper_repro/models/attention.py\", line 87, in forward".to_owned(),
+            "    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)".to_owned(),
+        ];
+        for idx in 1..=15u32 {
+            deep_tb.push(format!(
+                "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/modules/layer_{idx}.py\", line {}, in _call_impl",
+                100 + idx * 7
+            ));
+            deep_tb.push(format!("    return forward_call_{idx}(*args, **kwargs)"));
+        }
+        deep_tb.push(
+            "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/functional.py\", line 5512, in scaled_dot_product_attention"
+                .to_owned(),
+        );
+        deep_tb.push(
+            "    return torch._C._nn.scaled_dot_product_attention(query, key, value, attn_mask)"
+                .to_owned(),
+        );
+        deep_tb.push("RuntimeError: Expected attn_mask dtype bool or float, got int64".to_owned());
+        let deep_tb_bytes = format!("{}\n", deep_tb.join("\n")).into_bytes();
+
+        let executor = Arc::new(FakeExecutor::sequential(vec![
+            FakeRouteOutcome {
+                chunks: vec![(
+                    LogStream::Stdout,
+                    b"NOISE: warmup\nstep=10 loss=0.85 acc=0.72\nstep=20 loss=0.31 acc=0.91\n"
+                        .to_vec(),
+                )],
+                exit_code: Some(0),
+                os_pid: Some(7101),
+            },
+            FakeRouteOutcome {
+                chunks: vec![
+                    (LogStream::Stdout, b"step=1 loss=2.40\n".to_vec()),
+                    (LogStream::Stderr, deep_tb_bytes),
+                ],
+                exit_code: Some(1),
+                os_pid: Some(7102),
+            },
+        ]));
+        let clock = Arc::new(FakeClock::new(1_700_000_200_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut ok_input = sample_submit_input("fast_success", None);
+        ok_input.wait_secs = Some(MAX_WAIT_SECS);
+        let ok_json = runtime
+            .submit_experiment_json(RequestId::new("req_bw_ok")?, ok_input)
+            .await;
+        assert!(ok_json.len() <= MAX_ENVELOPE_BYTES);
+        let ok_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(ok_json.as_str())?;
+        assert_eq!(ok_env.status, EnvelopeStatus::Ok);
+        assert!(!ok_env.truncated);
+        let ok_data = ok_env.data.ok_or("missing bounded success submit data")?;
+        assert_eq!(ok_data.status, ExperimentStatus::Succeeded);
+        assert_eq!(ok_data.exit_code, Some(0));
+        assert!(!ok_data.deduplicated);
+        assert!(ok_data.next_hint.contains("completed"));
+        let ok_summary = ok_data.summary.ok_or("missing inline summary on success")?;
+        assert_eq!(ok_summary.mode, LogQueryMode::Summary);
+        assert!(ok_summary.log_lines.len() <= 12);
+        assert!(
+            ok_summary
+                .metrics
+                .iter()
+                .any(|m| m.name == "loss" && m.value_f64 == Some(0.31))
+        );
+        assert!(
+            ok_summary
+                .metrics
+                .iter()
+                .any(|m| m.name == "acc" && m.value_f64 == Some(0.91))
+        );
+
+        let mut fail_input = sample_submit_input("fast_fail_tb", None);
+        fail_input.wait_secs = Some(5);
+        let fail_json = runtime
+            .submit_experiment_json(RequestId::new("req_bw_fail")?, fail_input)
+            .await;
+        assert!(fail_json.len() <= MAX_ENVELOPE_BYTES);
+        let fail_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(fail_json.as_str())?;
+        assert_eq!(fail_env.status, EnvelopeStatus::Ok);
+        assert!(!fail_env.truncated);
+        let fail_data = fail_env.data.ok_or("missing bounded failure submit data")?;
+        assert_eq!(fail_data.status, ExperimentStatus::Failed);
+        assert_eq!(fail_data.exit_code, Some(1));
+        assert!(fail_data.next_hint.contains("completed"));
+        let fail_summary = fail_data
+            .summary
+            .ok_or("missing inline summary on failure")?;
+        assert_eq!(fail_summary.mode, LogQueryMode::Summary);
+        assert!(fail_summary.compression.has_fatal_trace);
+        assert!(fail_summary.log_lines.len() <= 12);
+        let joined = fail_summary
+            .log_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("train.py\", line 142"));
+        assert!(joined.contains("attention.py\", line 87"));
+        assert!(joined.contains("[... 15 library frames omitted ...]"));
+        assert!(joined.contains("Expected attn_mask dtype bool or float, got int64"));
+        assert!(!joined.contains("layer_7.py"));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn slow_submit_bounded_wait_returns_running_then_status_wait_returns_terminal_summary()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("bounded_wait_slow_then_status")?;
+        let store = Arc::new(InMemoryStore::new());
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executor = Arc::new(FakeExecutor::emit_then_wait_for_release(
+            vec![(LogStream::Stdout, b"step=5 loss=0.64 acc=0.80\n".to_vec())],
+            Arc::clone(&emitted),
+            Arc::clone(&release),
+            Some(0),
+            7201,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_205_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut slow_input = sample_submit_input("slow_job", None);
+        slow_input.wait_secs = Some(1);
+        let submit_json = runtime
+            .submit_experiment_json(RequestId::new("req_bw_slow_submit")?, slow_input)
+            .await;
+        assert!(submit_json.len() <= MAX_ENVELOPE_BYTES);
+        assert!(!submit_json.as_str().contains("\"summary\""));
+        assert!(!submit_json.as_str().contains("\"exit_code\""));
+        let submit_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_json.as_str())?;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing slow submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Running);
+        assert_eq!(submit_data.exit_code, None);
+        assert!(submit_data.summary.is_none());
+        assert!(submit_data.next_hint.contains("still running"));
+
+        let exp_id = submit_data.exp_id;
+
+        let status_still_running_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_bw_status_still_running")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(1),
+                },
+            )
+            .await;
+        assert!(status_still_running_json.len() <= MAX_ENVELOPE_BYTES);
+        let status_still_running_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(status_still_running_json.as_str())?;
+        let status_still_running = status_still_running_env
+            .data
+            .ok_or("missing still-running status wait data")?;
+        assert_eq!(
+            status_still_running.current_status,
+            Some(ExperimentStatus::Running)
+        );
+        assert_eq!(status_still_running.exit_code, None);
+        assert!(status_still_running.summary.is_none());
+
+        let release_for_task = Arc::clone(&release);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            release_for_task.notify_waiters();
+        });
+
+        let status_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_bw_status_wait")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(5),
+                },
+            )
+            .await;
+        assert!(status_json.len() <= MAX_ENVELOPE_BYTES);
+        let status_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(status_json.as_str())?;
+        assert_eq!(status_env.status, EnvelopeStatus::Ok);
+        let status_data = status_env.data.ok_or("missing status wait data")?;
+        assert_eq!(status_data.previous_status, Some(ExperimentStatus::Running));
+        assert_eq!(
+            status_data.current_status,
+            Some(ExperimentStatus::Succeeded)
+        );
+        assert_eq!(status_data.exit_code, Some(0));
+        let summary = status_data
+            .summary
+            .ok_or("missing inline summary from status wait")?;
+        assert_eq!(summary.mode, LogQueryMode::Summary);
+        assert!(
+            summary
+                .metrics
+                .iter()
+                .any(|m| m.name == "loss" && m.value_f64 == Some(0.64))
+        );
+
+        let already_done_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_bw_status_terminal")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id),
+                    reason: None,
+                    wait_secs: Some(5),
+                },
+            )
+            .await;
+        assert!(already_done_json.len() <= MAX_ENVELOPE_BYTES);
+        let already_done_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(already_done_json.as_str())?;
+        let already_done = already_done_env
+            .data
+            .ok_or("missing terminal status wait data")?;
+        assert_eq!(
+            already_done.previous_status,
+            Some(ExperimentStatus::Succeeded)
+        );
+        assert_eq!(
+            already_done.current_status,
+            Some(ExperimentStatus::Succeeded)
+        );
+        assert_eq!(already_done.exit_code, Some(0));
+        assert!(already_done.summary.is_some());
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn deduplicated_submit_with_bounded_wait_awaits_inflight_and_returns_inline_summary()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("bounded_wait_dedup")?;
+        let store = Arc::new(InMemoryStore::new());
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executor = Arc::new(FakeExecutor::emit_then_wait_for_release(
+            vec![(LogStream::Stdout, b"step=3 loss=0.45 acc=0.88\n".to_vec())],
+            Arc::clone(&emitted),
+            Arc::clone(&release),
+            Some(0),
+            7301,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_210_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let first_env = runtime
+            .submit_experiment(
+                RequestId::new("req_dedup_bw_1")?,
+                sample_submit_input("dedup_wait_job", Some("idem_bw_01")),
+            )
+            .await;
+        let first_data = first_env.data.ok_or("missing first submit data")?;
+        assert!(!first_data.deduplicated);
+        tokio::time::timeout(Duration::from_secs(2), emitted.notified()).await?;
+
+        let release_for_task = Arc::clone(&release);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            release_for_task.notify_waiters();
+        });
+
+        let mut dedup_wait_input = sample_submit_input("dedup_wait_job", Some("idem_bw_01"));
+        dedup_wait_input.wait_secs = Some(5);
+        let dedup_json = runtime
+            .submit_experiment_json(RequestId::new("req_dedup_bw_2")?, dedup_wait_input)
+            .await;
+        assert!(dedup_json.len() <= MAX_ENVELOPE_BYTES);
+        let dedup_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(dedup_json.as_str())?;
+        assert_eq!(dedup_env.status, EnvelopeStatus::Ok);
+        let dedup_data = dedup_env.data.ok_or("missing dedup wait data")?;
+        assert!(dedup_data.deduplicated);
+        assert_eq!(dedup_data.exp_id, first_data.exp_id);
+        assert_eq!(dedup_data.status, ExperimentStatus::Succeeded);
+        assert_eq!(dedup_data.exit_code, Some(0));
+        assert!(dedup_data.next_hint.contains("completed"));
+        let summary = dedup_data
+            .summary
+            .ok_or("missing inline summary on deduplicated bounded wait")?;
+        assert!(
+            summary
+                .metrics
+                .iter()
+                .any(|m| m.name == "acc" && m.value_f64 == Some(0.88))
+        );
+        assert_eq!(executor.invocation_count(), 1);
+
+        let mut dedup_zero_input = sample_submit_input("dedup_wait_job", Some("idem_bw_01"));
+        dedup_zero_input.wait_secs = Some(0);
+        let dedup_zero_env = runtime
+            .submit_experiment(RequestId::new("req_dedup_bw_0")?, dedup_zero_input)
+            .await;
+        let dedup_zero_data = dedup_zero_env.data.ok_or("missing dedup zero data")?;
+        assert!(dedup_zero_data.deduplicated);
+        assert_eq!(dedup_zero_data.status, ExperimentStatus::Succeeded);
+        assert_eq!(dedup_zero_data.exit_code, None);
+        assert!(dedup_zero_data.summary.is_none());
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn control_retry_with_bounded_wait_returns_terminal_status_and_inline_summary()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("bounded_wait_retry")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::sequential(vec![
+            FakeRouteOutcome {
+                chunks: vec![(
+                    LogStream::Stderr,
+                    b"Traceback (most recent call last):\n  File \"/workspace/train.py\", line 18, in main\n    step()\nRuntimeError: shape mismatch\n"
+                        .to_vec(),
+                )],
+                exit_code: Some(1),
+                os_pid: Some(7401),
+            },
+            FakeRouteOutcome {
+                chunks: vec![(
+                    LogStream::Stdout,
+                    b"step=10 loss=0.52 acc=0.81\nstep=20 loss=0.19 acc=0.94\n".to_vec(),
+                )],
+                exit_code: Some(0),
+                os_pid: Some(7402),
+            },
+        ]));
+        let clock = Arc::new(FakeClock::new(1_700_000_215_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let mut first_input = sample_submit_input("repro_loop", None);
+        first_input.wait_secs = Some(5);
+        let first_json = runtime
+            .submit_experiment_json(RequestId::new("req_retry_bw_submit")?, first_input)
+            .await;
+        assert!(first_json.len() <= MAX_ENVELOPE_BYTES);
+        let first_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(first_json.as_str())?;
+        let first_data = first_env.data.ok_or("missing initial failing submit")?;
+        assert_eq!(first_data.status, ExperimentStatus::Failed);
+        assert_eq!(first_data.exit_code, Some(1));
+        let first_summary = first_data
+            .summary
+            .ok_or("missing initial failure inline summary")?;
+        assert!(
+            first_summary
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("RuntimeError: shape mismatch"))
+        );
+
+        clock.advance(250);
+        let retry_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_retry_bw_retry")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(first_data.exp_id.clone()),
+                    reason: Some("fixed_tensor_shape".to_owned()),
+                    wait_secs: Some(5),
+                },
+            )
+            .await;
+        assert!(retry_json.len() <= MAX_ENVELOPE_BYTES);
+        let retry_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(retry_json.as_str())?;
+        assert_eq!(retry_env.status, EnvelopeStatus::Ok);
+        assert!(!retry_env.truncated);
+        let retry_data = retry_env.data.ok_or("missing retry bounded wait data")?;
+        assert_eq!(retry_data.exp_id, Some(first_data.exp_id));
+        assert_eq!(retry_data.previous_status, Some(ExperimentStatus::Failed));
+        assert_eq!(retry_data.current_status, Some(ExperimentStatus::Succeeded));
+        assert_eq!(retry_data.exit_code, Some(0));
+        let new_exp_id = retry_data.new_exp_id.ok_or("missing retry new_exp_id")?;
+        let retry_summary = retry_data
+            .summary
+            .ok_or("missing inline summary from retry bounded wait")?;
+        assert_eq!(retry_summary.exp_id, new_exp_id);
+        assert_eq!(retry_summary.mode, LogQueryMode::Summary);
+        assert!(
+            retry_summary
+                .metrics
+                .iter()
+                .any(|m| m.name == "loss" && m.value_f64 == Some(0.19))
+        );
+        assert!(
+            retry_summary
+                .metrics
+                .iter()
+                .any(|m| m.name == "acc" && m.value_f64 == Some(0.94))
+        );
+        assert_eq!(executor.invocation_count(), 2);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn wait_secs_validation_and_zero_or_none_instant_async_non_regression() -> Result<(), Box<dyn Error>>
+{
+    run_async(async {
+        let temp = TempWorkspace::new("bounded_wait_validation_and_async")?;
+        let store = Arc::new(InMemoryStore::new());
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executor = Arc::new(FakeExecutor::emit_then_wait_for_release(
+            vec![(LogStream::Stdout, b"step=1 loss=0.9\n".to_vec())],
+            Arc::clone(&emitted),
+            Arc::clone(&release),
+            Some(0),
+            7501,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_220_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let mut invalid_submit = sample_submit_input("too_long_wait", None);
+        invalid_submit.wait_secs = Some(MAX_WAIT_SECS + 1);
+        let invalid_submit_env = runtime
+            .submit_experiment(RequestId::new("req_bw_inv_sub")?, invalid_submit)
+            .await;
+        assert_eq!(invalid_submit_env.status, EnvelopeStatus::Error);
+        assert_eq!(
+            invalid_submit_env.error.map(|e| e.code),
+            Some(ErrorCode::InvalidInput)
+        );
+        assert_eq!(executor.invocation_count(), 0);
+
+        for action in [
+            ControlAction::Status,
+            ControlAction::Retry,
+            ControlAction::Cancel,
+            ControlAction::RecoverOrphans,
+        ] {
+            let invalid_ctl_env = runtime
+                .control_experiment(
+                    RequestId::new("req_bw_inv_ctl")?,
+                    ExpControlInput {
+                        action,
+                        exp_id: Some(ExperimentId::new("exp_any_001")?),
+                        reason: None,
+                        wait_secs: Some(MAX_WAIT_SECS + 1),
+                    },
+                )
+                .await;
+            assert_eq!(invalid_ctl_env.status, EnvelopeStatus::Error);
+            assert_eq!(
+                invalid_ctl_env.error.map(|e| e.code),
+                Some(ErrorCode::InvalidInput)
+            );
+        }
+
+        let started_none = std::time::Instant::now();
+        let none_env = runtime
+            .submit_experiment(
+                RequestId::new("req_bw_none")?,
+                sample_submit_input("async_none", None),
+            )
+            .await;
+        assert!(started_none.elapsed() < Duration::from_millis(500));
+        let none_data = none_env.data.ok_or("missing wait_secs=None submit data")?;
+        assert_eq!(none_data.status, ExperimentStatus::Queued);
+        assert_eq!(none_data.exit_code, None);
+        assert!(none_data.summary.is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), emitted.notified()).await?;
+
+        let started_status_zero = std::time::Instant::now();
+        let status_zero_env = runtime
+            .control_experiment(
+                RequestId::new("req_bw_status_zero")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(none_data.exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        assert!(started_status_zero.elapsed() < Duration::from_millis(500));
+        let status_zero_data = status_zero_env
+            .data
+            .ok_or("missing wait_secs=0 status data")?;
+        assert_eq!(
+            status_zero_data.current_status,
+            Some(ExperimentStatus::Running)
+        );
+        assert!(status_zero_data.summary.is_none());
+
+        release.notify_waiters();
+        let _ = runtime.wait_for_experiment(&none_data.exp_id).await?;
+
+        let status_after_none = runtime
+            .control_experiment(
+                RequestId::new("req_bw_status_after_none")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(none_data.exp_id),
+                    reason: None,
+                    wait_secs: None,
+                },
+            )
+            .await;
+        let status_after_data = status_after_none
+            .data
+            .ok_or("missing wait_secs=None terminal status data")?;
+        assert_eq!(
+            status_after_data.current_status,
+            Some(ExperimentStatus::Succeeded)
+        );
+        assert_eq!(status_after_data.exit_code, Some(0));
+        assert!(status_after_data.summary.is_none());
+
+        let mut zero_input = sample_submit_input("async_zero", None);
+        zero_input.wait_secs = Some(0);
+        let started_zero = std::time::Instant::now();
+        let zero_env = runtime
+            .submit_experiment(RequestId::new("req_bw_zero")?, zero_input)
+            .await;
+        assert!(started_zero.elapsed() < Duration::from_millis(500));
+        let zero_data = zero_env.data.ok_or("missing wait_secs=0 submit data")?;
+        assert_eq!(zero_data.status, ExperimentStatus::Queued);
+        assert_eq!(zero_data.exit_code, None);
+        assert!(zero_data.summary.is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), emitted.notified()).await?;
+        release.notify_waiters();
+        let _ = runtime.wait_for_experiment(&zero_data.exp_id).await?;
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn slow_retry_bounded_wait_returns_running_and_heavy_inline_summary_stays_under_4kb()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("bounded_wait_slow_retry_and_4kb")?;
+        let store = Arc::new(InMemoryStore::new());
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executor = Arc::new(FakeExecutor::emit_then_wait_for_release(
+            vec![(LogStream::Stdout, b"step=1 loss=0.77\n".to_vec())],
+            Arc::clone(&emitted),
+            Arc::clone(&release),
+            Some(0),
+            7601,
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_000_225_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let failed_id = ExperimentId::new("exp_failed_seed_retry")?;
+        store.create_experiment(&NewExperiment {
+            exp_id: failed_id.clone(),
+            workspace_id: WorkspaceId::new("lab_ws")?,
+            name: "seeded_fail".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 60,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1_700_000_224_000,
+        })?;
+        store.transition_status(&StatusTransition {
+            exp_id: failed_id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Failed,
+            reason: "seeded_failure".to_owned(),
+            exit_code: Some(1),
+            os_pid: None,
+            now_ms: 1_700_000_224_100,
+        })?;
+
+        let slow_retry_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_bw_slow_retry")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(failed_id),
+                    reason: Some("retry_slow_run".to_owned()),
+                    wait_secs: Some(1),
+                },
+            )
+            .await;
+        assert!(slow_retry_json.len() <= MAX_ENVELOPE_BYTES);
+        let slow_retry_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(slow_retry_json.as_str())?;
+        assert_eq!(slow_retry_env.status, EnvelopeStatus::Ok);
+        let slow_retry = slow_retry_env
+            .data
+            .ok_or("missing slow retry bounded wait data")?;
+        assert_eq!(slow_retry.previous_status, Some(ExperimentStatus::Failed));
+        assert_eq!(slow_retry.current_status, Some(ExperimentStatus::Running));
+        assert_eq!(slow_retry.exit_code, None);
+        assert!(slow_retry.summary.is_none());
+        let retry_new_id = slow_retry.new_exp_id.ok_or("missing slow retry exp_id")?;
+
+        release.notify_waiters();
+        let finished_retry = runtime.wait_for_experiment(&retry_new_id).await?;
+        assert_eq!(finished_retry.status, ExperimentStatus::Succeeded);
+
+        let heavy_temp = TempWorkspace::new("bounded_wait_heavy_4kb")?;
+        let heavy_store = Arc::new(InMemoryStore::new());
+        let mut huge_stderr = String::new();
+        for idx in 0..40u32 {
+            huge_stderr.push_str(&format!("RuntimeError frame_{idx}: {}\n", "E".repeat(420)));
+        }
+        let heavy_exec = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stderr, huge_stderr.into_bytes())],
+            Some(1),
+            Some(7602),
+        ));
+        let heavy_runtime = WorkerRuntime::new(
+            Arc::clone(&heavy_store) as Arc<dyn ExperimentStore>,
+            executors_from_iter(
+                [Arc::clone(&heavy_exec) as Arc<dyn siftrun_core::CommandExecutor>],
+            ),
+            Arc::new(FakeLogProcessor),
+            Arc::new(WarningAuditorStub::new(64)),
+            Arc::new(FakeClock::new(1_700_000_226_000)),
+            make_config(heavy_temp.path.clone(), false, 1_000)?,
+        )?;
+
+        let mut heavy_input = sample_submit_input("heavy_inline", None);
+        heavy_input.wait_secs = Some(5);
+        let heavy_json = heavy_runtime
+            .submit_experiment_json(RequestId::new("req_bw_heavy")?, heavy_input)
+            .await;
+        assert!(heavy_json.len() <= MAX_ENVELOPE_BYTES);
+        let heavy_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(heavy_json.as_str())?;
+        assert_eq!(heavy_env.status, EnvelopeStatus::Ok);
+        let heavy_data = heavy_env.data.ok_or("missing heavy inline submit data")?;
+        assert_eq!(heavy_data.status, ExperimentStatus::Failed);
+        assert_eq!(heavy_data.exit_code, Some(1));
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }
