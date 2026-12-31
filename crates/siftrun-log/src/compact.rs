@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::diagnostic::analyze_diagnostics;
+use crate::diagnostic::{analyze_diagnostics, contains_ascii_ci};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompactionConfig {
@@ -307,6 +307,10 @@ fn fold_interleaved(items: Vec<PassItem>, min_occurrences: usize) -> Vec<String>
 
 pub(crate) fn line_template_into(line: &str, out: &mut String) {
     out.clear();
+    if let Some(canonical) = canonical_boilerplate_template(line) {
+        out.push_str(canonical);
+        return;
+    }
     if out.capacity() < line.len() {
         out.reserve(line.len() - out.capacity());
     }
@@ -318,6 +322,21 @@ pub(crate) fn line_template_into(line: &str, out: &mut String) {
 
     while i < len {
         let b = bytes[i];
+
+        if b == b'%'
+            && i + 1 < len
+            && bytes[i + 1] == b'|'
+            && let Some(close_idx) = find_progress_bar_close(bytes, i + 2)
+        {
+            if span_start < i {
+                out.push_str(&line[span_start..i]);
+            }
+            normalize_space_before_pct_bar(out);
+            out.push_str("%|<B>|");
+            i = close_idx + 1;
+            span_start = i;
+            continue;
+        }
 
         if b == b'=' || b == b'#' || (b == 0xE2 && is_utf8_progress_bar_at(bytes, i)) {
             if span_start < i {
@@ -428,11 +447,118 @@ fn scan_number_token_bytes(bytes: &[u8], mut i: usize) -> usize {
         }
     }
 
-    if i < len && bytes[i] == b'%' {
+    if i < len && bytes[i] == b'%' && !(i + 1 < len && bytes[i + 1] == b'|') {
         i += 1;
     }
 
     i
+}
+
+fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    match bytes[0] {
+        b'R' if trimmed.starts_with("Requirement already satisfied:") => {
+            return Some("<PIP_SATISFIED>");
+        }
+        b'C' if trimmed.starts_with("Collecting ") && !contains_error_or_failed(bytes) => {
+            return Some("<PKG_DOWNLOAD>");
+        }
+        b'D' if trimmed.starts_with("Downloading ") && !contains_error_or_failed(bytes) => {
+            return Some("<PKG_DOWNLOAD>");
+        }
+        b'U' if trimmed.starts_with("Using cached ") && !contains_error_or_failed(bytes) => {
+            return Some("<PKG_DOWNLOAD>");
+        }
+        b'w' if trimmed.starts_with("warnings.warn(") => {
+            return Some("<LIB_WARNING_CALL>");
+        }
+        _ => {}
+    }
+
+    if is_third_party_warning_line(trimmed) {
+        return Some("<LIB_WARNING>");
+    }
+
+    None
+}
+
+fn contains_error_or_failed(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"error:") || contains_ascii_ci(bytes, b"failed")
+}
+
+fn is_third_party_warning_line(line: &str) -> bool {
+    if !line.contains("Warning:") {
+        return false;
+    }
+    let has_warning_kind = line.contains(": UserWarning:")
+        || line.contains(": FutureWarning:")
+        || line.contains(": DeprecationWarning:")
+        || line.contains(": PendingDeprecationWarning:")
+        || line.contains(": RuntimeWarning:");
+    if !has_warning_kind {
+        return false;
+    }
+    line.contains("site-packages/")
+        || line.contains("site-packages\\")
+        || line.contains("dist-packages/")
+        || line.contains("dist-packages\\")
+        || line.contains("/lib/python")
+        || line.contains("\\Lib\\")
+}
+
+fn find_progress_bar_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = start;
+    let mut char_count = 0usize;
+    let mut has_bar_glyph = false;
+
+    while j < len {
+        let b = bytes[j];
+        if b == b'|' {
+            return (has_bar_glyph || char_count >= 3).then_some(j);
+        }
+        if b == b' ' {
+            char_count += 1;
+            j += 1;
+        } else if matches!(b, b'=' | b'#' | b'-' | b'>' | b'_' | b'.') {
+            has_bar_glyph = true;
+            char_count += 1;
+            j += 1;
+        } else if b == 0xE2 && is_utf8_progress_bar_at(bytes, j) {
+            has_bar_glyph = true;
+            char_count += 1;
+            j += 3;
+        } else {
+            return None;
+        }
+    }
+
+    None
+}
+
+fn normalize_space_before_pct_bar(out: &mut String) {
+    if !out.ends_with("<N>") {
+        return;
+    }
+    let n_start = out.len() - 3;
+    let bytes = out.as_bytes();
+    let mut ws_start = n_start;
+    while ws_start > 0 && bytes[ws_start - 1] == b' ' {
+        ws_start -= 1;
+    }
+    let ws_count = n_start - ws_start;
+    if ws_start == 0 && ws_count > 0 {
+        out.clear();
+        out.push_str("<N>");
+    } else if ws_start > 0 && ws_count > 1 {
+        out.truncate(ws_start + 1);
+        out.push_str("<N>");
+    }
 }
 
 #[inline]
@@ -454,5 +580,118 @@ fn progress_bar_char_len_at(bytes: &[u8], idx: usize) -> usize {
         3
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_template_into;
+
+    #[test]
+    fn normalizes_variable_width_progress_bar_interiors_to_identical_template() {
+        let mut t1 = String::new();
+        let mut t2 = String::new();
+        let mut t3 = String::new();
+        let mut t4 = String::new();
+        let mut t5 = String::new();
+
+        line_template_into(
+            "Fetching 12 files:   5%|█                   | 1/12 [00:02<00:48, 1.42it/s]",
+            &mut t1,
+        );
+        line_template_into(
+            "Fetching 12 files:  35%|███████             | 4/12 [00:17<00:33, 1.42it/s]",
+            &mut t2,
+        );
+        line_template_into(
+            "Fetching 12 files:  95%|███████████████████ | 11/12 [00:47<00:03, 1.42it/s]",
+            &mut t3,
+        );
+        line_template_into(
+            "Fetching 12 files: 100%|████████████████████| 12/12 [00:50<00:00, 1.42it/s]",
+            &mut t4,
+        );
+        line_template_into(
+            "Fetching 12 files:   0%|                    | 0/12 [00:00<00:50, 1.42it/s]",
+            &mut t5,
+        );
+
+        assert_eq!(
+            t1,
+            "Fetching <N> files: <N>%|<B>| <N>/<N> [<N>:<N><<N>:<N>, <N>it/s]"
+        );
+        assert_eq!(t1, t2);
+        assert_eq!(t1, t3);
+        assert_eq!(t1, t4);
+        assert_eq!(t1, t5);
+
+        let mut bare_low = String::new();
+        let mut bare_high = String::new();
+        line_template_into("  5%|=>        | 5/100", &mut bare_low);
+        line_template_into("100%|##########| 100/100", &mut bare_high);
+        assert_eq!(bare_low, "<N>%|<B>| <N>/<N>");
+        assert_eq!(bare_low, bare_high);
+    }
+
+    #[test]
+    fn buckets_setup_and_third_party_warning_boilerplate_without_touching_user_warnings() {
+        let mut tmpl = String::new();
+
+        line_template_into(
+            "Requirement already satisfied: torch>=2.2 in /opt/conda/lib/python3.11/site-packages (2.2.1)",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PIP_SATISFIED>");
+
+        line_template_into("Collecting transformers==4.40.0", &mut tmpl);
+        assert_eq!(tmpl, "<PKG_DOWNLOAD>");
+
+        line_template_into(
+            "  Downloading transformers-4.40.0-py3-none-any.whl (9.0 MB)",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PKG_DOWNLOAD>");
+
+        line_template_into(
+            "  Using cached numpy-1.26.4-cp311-manylinux_2_17_x86_64.whl (18.3 MB)",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<PKG_DOWNLOAD>");
+
+        line_template_into(
+            "Collecting flash-attn failed during wheel resolution",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<PKG_DOWNLOAD>");
+
+        line_template_into(
+            "/opt/conda/lib/python3.11/site-packages/transformers/models/mod_0.py:200: FutureWarning: deprecated flag",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<LIB_WARNING>");
+
+        line_template_into(
+            "C:\\venv\\Lib\\site-packages\\pydantic\\config.py:12: UserWarning: config changed",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<LIB_WARNING>");
+
+        line_template_into(
+            "/usr/local/lib/python3.10/dist-packages/timm/layers.py:48: DeprecationWarning: old api",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<LIB_WARNING>");
+
+        line_template_into(
+            "  warnings.warn(\"legacy_flag_0 is deprecated\", FutureWarning)",
+            &mut tmpl,
+        );
+        assert_eq!(tmpl, "<LIB_WARNING_CALL>");
+
+        line_template_into(
+            "/workspace/train.py:42: UserWarning: user checkpoint path is empty",
+            &mut tmpl,
+        );
+        assert_ne!(tmpl, "<LIB_WARNING>");
     }
 }
