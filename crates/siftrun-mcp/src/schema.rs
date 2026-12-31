@@ -16,7 +16,7 @@ pub const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 pub const TOOL_EXP_SUBMIT: &str = "exp_submit";
 pub const TOOL_EXP_CONTROL: &str = "exp_control";
 pub const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
-pub const MAX_TOOLS_LIST_BYTES: usize = 3400;
+pub const MAX_TOOLS_LIST_BYTES: usize = 3600;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
@@ -76,6 +76,9 @@ pub struct ExpSubmitArgs {
     #[serde(default)]
     #[schemars(description = "Dedup key for existing run.")]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Bounded wait sec (0..=60) for completion + inline summary.")]
+    pub wait_secs: Option<u64>,
 }
 
 impl From<ExpSubmitArgs> for ExpSubmitInput {
@@ -89,7 +92,7 @@ impl From<ExpSubmitArgs> for ExpSubmitInput {
             timeout_secs: args.timeout_secs,
             run_audit: args.run_audit,
             idempotency_key: args.idempotency_key,
-            wait_secs: None,
+            wait_secs: args.wait_secs,
         }
     }
 }
@@ -125,6 +128,9 @@ pub struct ExpControlArgs {
     #[serde(default)]
     #[schemars(description = "Audit reason (<=256 chars).")]
     pub reason: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Bounded wait sec (0..=60) on status/retry for inline summary.")]
+    pub wait_secs: Option<u64>,
 }
 
 impl TryFrom<ExpControlArgs> for ExpControlInput {
@@ -139,7 +145,7 @@ impl TryFrom<ExpControlArgs> for ExpControlInput {
             action: args.action.into(),
             exp_id,
             reason: args.reason,
-            wait_secs: None,
+            wait_secs: args.wait_secs,
         })
     }
 }
@@ -417,6 +423,25 @@ mod tests {
             Some(&json!(["status", "cancel", "retry", "recover_orphans"]))
         );
         assert!(action_prop.get("oneOf").is_none());
+        let control_wait_prop = &exp_control.input_schema["properties"]["wait_secs"];
+        assert_eq!(control_wait_prop.get("minimum"), Some(&json!(0)));
+        assert!(
+            control_wait_prop
+                .get("description")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d.contains("60"))
+        );
+        assert!(
+            control_wait_prop
+                .get("type")
+                .and_then(Value::as_array)
+                .is_some_and(|types| types.contains(&json!("integer")))
+        );
+        let control_required = exp_control
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array);
+        assert!(control_required.is_none_or(|req| !req.contains(&json!("wait_secs"))));
 
         let log_and_metrics = tools
             .iter()
@@ -446,6 +471,25 @@ mod tests {
             .as_array()
             .ok_or("exp_submit target missing oneOf variants")?;
         assert_eq!(target_variants.len(), 2);
+        let submit_wait_prop = &exp_submit.input_schema["properties"]["wait_secs"];
+        assert_eq!(submit_wait_prop.get("minimum"), Some(&json!(0)));
+        assert!(
+            submit_wait_prop
+                .get("description")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d.contains("60"))
+        );
+        assert!(
+            submit_wait_prop
+                .get("type")
+                .and_then(Value::as_array)
+                .is_some_and(|types| types.contains(&json!("integer")))
+        );
+        let submit_required = exp_submit
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array);
+        assert!(submit_required.is_none_or(|req| !req.contains(&json!("wait_secs"))));
 
         let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
         assert!(
@@ -538,12 +582,36 @@ mod tests {
             submit.target,
             ExecTargetSpecArgs::Ssh { ref profile } if profile == "gpu0"
         ));
+        assert_eq!(submit.wait_secs, None);
+        assert_eq!(ExpSubmitInput::from(submit).wait_secs, None);
+
+        let submit_with_wait: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "train_wait",
+            "command": ["python", "train.py"],
+            "target": { "kind": "local" },
+            "wait_secs": 15
+        }))?;
+        assert_eq!(submit_with_wait.wait_secs, Some(15));
+        assert_eq!(ExpSubmitInput::from(submit_with_wait).wait_secs, Some(15));
 
         let control: ExpControlArgs = serde_json::from_value(json!({
             "action": "recover_orphans"
         }))?;
         assert!(matches!(control.action, ControlActionArgs::RecoverOrphans));
         assert_eq!(control.exp_id, None);
+        assert_eq!(control.wait_secs, None);
+        assert_eq!(ExpControlInput::try_from(control)?.wait_secs, None);
+
+        let control_with_wait: ExpControlArgs = serde_json::from_value(json!({
+            "action": "status",
+            "exp_id": "exp_01",
+            "wait_secs": 30
+        }))?;
+        assert_eq!(control_with_wait.wait_secs, Some(30));
+        assert_eq!(
+            ExpControlInput::try_from(control_with_wait)?.wait_secs,
+            Some(30)
+        );
 
         let log_default: LogAndMetricsArgs = serde_json::from_value(json!({
             "exp_id": "exp_01",
@@ -567,6 +635,7 @@ mod tests {
             action: ControlActionArgs::Status,
             exp_id: Some("../secret".to_owned()),
             reason: None,
+            wait_secs: None,
         };
         let err = ExpControlInput::try_from(args).err();
         assert_eq!(

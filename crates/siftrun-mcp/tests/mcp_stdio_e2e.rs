@@ -12,6 +12,8 @@ use siftrun_core::{
     ExperimentStatus, ExperimentStore, LogStream, MAX_ENVELOPE_BYTES, NewExperiment, NewLogChunk,
     SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord,
 };
+use siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES;
+use siftrun_mcp::server::MAX_SERVER_INSTRUCTIONS_BYTES;
 use siftrun_store::SqliteExperimentStore;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -410,19 +412,22 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
         .ok_or("missing initialize.result.instructions")?;
     assert!(!instructions.is_empty());
     assert!(
-        instructions.len() <= 220,
-        "instructions length {} exceeded 220B",
-        instructions.len()
+        instructions.len() <= MAX_SERVER_INSTRUCTIONS_BYTES,
+        "instructions length {} exceeded {}B",
+        instructions.len(),
+        MAX_SERVER_INSTRUCTIONS_BYTES
     );
     assert!(instructions.contains("summary"));
+    assert!(instructions.contains("wait_secs"));
 
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
     assert!(
-        list_result_json.len() <= 3400,
-        "tools/list serialized bytes {} exceeded 3400B",
-        list_result_json.len()
+        list_result_json.len() <= MAX_TOOLS_LIST_BYTES,
+        "tools/list serialized bytes {} exceeded {}B",
+        list_result_json.len(),
+        MAX_TOOLS_LIST_BYTES
     );
     let tools = list_result["tools"]
         .as_array()
@@ -451,6 +456,29 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
         assert_no_schema_or_title_keys(input_schema);
     }
 
+    let exp_submit_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("exp_submit"))
+        .ok_or("missing exp_submit in tools/list")?;
+    let submit_wait_prop = &exp_submit_tool["inputSchema"]["properties"]["wait_secs"];
+    assert_eq!(submit_wait_prop["minimum"], json!(0));
+    assert!(
+        submit_wait_prop["type"]
+            .as_array()
+            .is_some_and(|types| types.contains(&json!("integer")))
+    );
+    assert!(
+        submit_wait_prop["description"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("60"))
+    );
+    assert!(
+        exp_submit_tool["inputSchema"]
+            .get("required")
+            .and_then(Value::as_array)
+            .is_none_or(|req| !req.contains(&json!("wait_secs")))
+    );
+
     let exp_control_tool = tools
         .iter()
         .find(|t| t["name"] == json!("exp_control"))
@@ -461,6 +489,24 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
         json!(["status", "cancel", "retry", "recover_orphans"])
     );
     assert!(action_prop.get("oneOf").is_none());
+    let control_wait_prop = &exp_control_tool["inputSchema"]["properties"]["wait_secs"];
+    assert_eq!(control_wait_prop["minimum"], json!(0));
+    assert!(
+        control_wait_prop["type"]
+            .as_array()
+            .is_some_and(|types| types.contains(&json!("integer")))
+    );
+    assert!(
+        control_wait_prop["description"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("60"))
+    );
+    assert!(
+        exp_control_tool["inputSchema"]
+            .get("required")
+            .and_then(Value::as_array)
+            .is_none_or(|req| !req.contains(&json!("wait_secs")))
+    );
 
     let log_tool = tools
         .iter()
@@ -1021,6 +1067,189 @@ fn mcp_stdio_require_audit_true_blocks_submit_with_noop_auditor() -> Result<(), 
     assert!(submit_err);
     assert_eq!(submit_env["status"], json!("error"));
     assert_eq!(submit_env["error"]["code"], json!("AUDITOR_UNAVAILABLE"));
+
+    let (exit_status, _, _, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+fn build_compact_metrics_command() -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        let script = concat!(
+            "import sys;",
+            "sys.stdout.write('eval_loss=0.412 acc=89.5%\\n');",
+            "sys.stdout.write('step=200 epoch=2 loss=nan\\n');",
+            "sys.stdout.flush()"
+        );
+        return vec![python, "-c".to_owned(), script.to_owned()];
+    }
+
+    #[cfg(unix)]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'eval_loss=0.412 acc=89.5%%\\nstep=200 epoch=2 loss=nan\\n'".to_owned(),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "[Console]::Out.WriteLine('eval_loss=0.412 acc=89.5%'); [Console]::Out.WriteLine('step=200 epoch=2 loss=nan')".to_owned(),
+        ]
+    }
+}
+
+#[test]
+fn mcp_stdio_wait_secs_contract_and_compact_json_metrics() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("wait_secs_compact_json")?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let (bad_submit_env, bad_submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "invalid_wait_run",
+            "command": build_compact_metrics_command(),
+            "target": { "kind": "local" },
+            "run_audit": false,
+            "wait_secs": 61
+        }),
+    )?;
+    assert!(bad_submit_err);
+    assert_eq!(bad_submit_env["status"], json!("error"));
+    assert_eq!(bad_submit_env["error"]["code"], json!("INVALID_INPUT"));
+
+    let (submit_env, submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "compact_metrics_run",
+            "command": build_compact_metrics_command(),
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 0
+        }),
+    )?;
+    assert!(!submit_err, "exp_submit(wait_secs=0) failed: {submit_env}");
+    assert_eq!(submit_env["status"], json!("ok"));
+    let submit_data = submit_env["data"]
+        .as_object()
+        .ok_or("missing exp_submit data object")?;
+    assert_eq!(submit_data.get("deduplicated"), Some(&json!(false)));
+    assert!(!submit_data.contains_key("audit_summary"));
+    assert!(!submit_data.contains_key("exit_code"));
+    assert!(!submit_data.contains_key("summary"));
+    let exp_id = submit_data
+        .get("exp_id")
+        .and_then(Value::as_str)
+        .ok_or("missing exp_id")?
+        .to_owned();
+
+    let (bad_ctrl_env, bad_ctrl_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": exp_id,
+            "wait_secs": 61
+        }),
+    )?;
+    assert!(bad_ctrl_err);
+    assert_eq!(bad_ctrl_env["status"], json!("error"));
+    assert_eq!(bad_ctrl_env["error"]["code"], json!("INVALID_INPUT"));
+
+    let (ok_ctrl_env, ok_ctrl_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": exp_id,
+            "wait_secs": 0
+        }),
+    )?;
+    assert!(
+        !ok_ctrl_err,
+        "exp_control(wait_secs=0) failed: {ok_ctrl_env}"
+    );
+    let ctrl_data = ok_ctrl_env["data"]
+        .as_object()
+        .ok_or("missing exp_control data object")?;
+    assert!(!ctrl_data.contains_key("new_exp_id"));
+    assert!(!ctrl_data.contains_key("recovered_exp_ids"));
+    assert!(!ctrl_data.contains_key("audit_summary"));
+    assert!(!ctrl_data.contains_key("summary"));
+
+    let final_status = wait_for_terminal_status(&mut client, &exp_id, Duration::from_secs(15))?;
+    assert_eq!(final_status["data"]["current_status"], json!("succeeded"));
+    assert_eq!(final_status["data"]["exit_code"], json!(0));
+
+    let (metrics_env, metrics_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "metrics",
+            "metric_names": ["eval_loss", "acc", "loss"]
+        }),
+    )?;
+    assert!(
+        !metrics_err,
+        "log_and_metrics(metrics) failed: {metrics_env}"
+    );
+    let metrics_data = metrics_env["data"]
+        .as_object()
+        .ok_or("missing log_and_metrics data object")?;
+    assert!(metrics_data.get("log_lines").is_some_and(Value::is_array));
+    let metrics = metrics_data
+        .get("metrics")
+        .and_then(Value::as_array)
+        .ok_or("missing metrics array")?;
+
+    let eval_loss = metrics
+        .iter()
+        .find(|m| m["name"] == json!("eval_loss"))
+        .and_then(Value::as_object)
+        .ok_or("missing eval_loss metric")?;
+    let eval_loss_val = eval_loss
+        .get("value_f64")
+        .and_then(Value::as_f64)
+        .ok_or("missing eval_loss value_f64")?;
+    assert!((eval_loss_val - 0.412).abs() <= 1e-6);
+    assert!(!eval_loss.contains_key("step"));
+    assert!(!eval_loss.contains_key("epoch"));
+    assert!(!eval_loss.contains_key("special_value"));
+    assert!(!eval_loss.contains_key("unit"));
+    assert!(!eval_loss.contains_key("is_anomaly"));
+
+    let acc = metrics
+        .iter()
+        .find(|m| m["name"] == json!("acc"))
+        .and_then(Value::as_object)
+        .ok_or("missing acc metric")?;
+    let acc_val = acc
+        .get("value_f64")
+        .and_then(Value::as_f64)
+        .ok_or("missing acc value_f64")?;
+    assert!((acc_val - 89.5).abs() <= 1e-6);
+    assert_eq!(acc.get("unit"), Some(&json!("%")));
+    assert!(!acc.contains_key("special_value"));
+    assert!(!acc.contains_key("is_anomaly"));
+
+    let nan_loss = metrics
+        .iter()
+        .find(|m| m["name"] == json!("loss"))
+        .and_then(Value::as_object)
+        .ok_or("missing loss NaN metric")?;
+    assert_eq!(nan_loss.get("step"), Some(&json!(200)));
+    assert_eq!(nan_loss.get("epoch"), Some(&json!(2)));
+    assert_eq!(nan_loss.get("special_value"), Some(&json!("nan")));
+    assert_eq!(nan_loss.get("is_anomaly"), Some(&json!(true)));
+    assert!(!nan_loss.contains_key("value_f64"));
+    assert!(!nan_loss.contains_key("unit"));
 
     let (exit_status, _, _, max_bytes) = client.finish()?;
     assert!(exit_status.success());

@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use siftrun_core::{
     BoundedJson, CoreError, EnvelopeShrinkable, EnvelopeStatus, ExpControlInput, ExpSubmitInput,
     LogAndMetricsInput, MAX_ID_LEN, RequestId, ResponseEnvelope, WorkspaceStatusInput,
+    validate_wait_secs,
 };
 use siftrun_worker::WorkerRuntime;
 
@@ -23,9 +24,9 @@ use crate::schema::{
 };
 use crate::{CRATE_NAME, CRATE_VERSION, McpAppError};
 
-pub const MAX_SERVER_INSTRUCTIONS_BYTES: usize = 220;
+pub const MAX_SERVER_INSTRUCTIONS_BYTES: usize = 240;
 
-const SERVER_INSTRUCTIONS: &str = "siftrun offloads execution, log distillation, and metric extraction (all responses <=4096B). Prefer log_and_metrics(mode=\"summary\") first for distilled tracebacks and latest metrics to minimize tokens and turns.";
+const SERVER_INSTRUCTIONS: &str = "siftrun offloads execution, log distillation, and metrics (all responses <=4096B). Pass wait_secs (<=60) on exp_submit/exp_control to avoid polling and get terminal summary inline; use log_and_metrics(mode=\"summary\") first.";
 
 #[derive(Clone)]
 pub struct SiftrunMcpServer {
@@ -95,6 +96,9 @@ impl SiftrunMcpServer {
                     }
                 };
                 let input: ExpSubmitInput = args.into();
+                if let Err(err) = validate_wait_secs(input.wait_secs) {
+                    return Ok(bounded_error_response(TOOL_EXP_SUBMIT, request_id, err));
+                }
                 let envelope = self.runtime.submit_experiment(request_id, input).await;
                 Ok(envelope_to_call_response(envelope))
             }
@@ -111,6 +115,9 @@ impl SiftrunMcpServer {
                         return Ok(bounded_error_response(TOOL_EXP_CONTROL, request_id, err));
                     }
                 };
+                if let Err(err) = validate_wait_secs(input.wait_secs) {
+                    return Ok(bounded_error_response(TOOL_EXP_CONTROL, request_id, err));
+                }
                 let envelope = self.runtime.control_experiment(request_id, input).await;
                 Ok(envelope_to_call_response(envelope))
             }
@@ -294,6 +301,11 @@ mod tests {
         );
         assert!(SERVER_INSTRUCTIONS.contains("summary"));
         assert!(SERVER_INSTRUCTIONS.contains("4096"));
+        assert!(SERVER_INSTRUCTIONS.contains("wait_secs"));
+        assert!(SERVER_INSTRUCTIONS.contains("60"));
+        assert!(SERVER_INSTRUCTIONS.contains("exp_submit"));
+        assert!(SERVER_INSTRUCTIONS.contains("exp_control"));
+        assert!(SERVER_INSTRUCTIONS.contains("polling"));
     }
 
     #[test]
