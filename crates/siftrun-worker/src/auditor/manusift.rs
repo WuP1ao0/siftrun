@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::future::Future;
@@ -31,6 +31,7 @@ pub const DEGRADED_TERMINATED_BY_SIGNAL: &str = "terminated_by_signal";
 const STDERR_DRAIN_GRACE_MS: u64 = 1_000;
 const STREAM_CHUNK_BYTES: usize = 8_192;
 const MAX_WORKER_ERROR_BYTES: usize = 120;
+const MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES: usize = 180;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManuSiftAdapterConfig {
@@ -662,6 +663,108 @@ const fn severity_rank(severity: AuditSeverity) -> u8 {
     }
 }
 
+fn dedup_sorted_undeclared_imports(raw_imports: Vec<String>) -> Vec<String> {
+    let mut by_lower: BTreeMap<String, String> = BTreeMap::new();
+    for pkg in raw_imports {
+        let trimmed = pkg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        match by_lower.get_mut(&lower) {
+            Some(existing) => {
+                if trimmed == lower && *existing != lower {
+                    *existing = trimmed.to_owned();
+                }
+            }
+            None => {
+                by_lower.insert(lower, trimmed.to_owned());
+            }
+        }
+    }
+    by_lower.into_values().collect()
+}
+
+fn format_consolidated_undeclared_imports(pkgs: &[String]) -> String {
+    let total = pkgs.len();
+    let prefix = format!("undeclared imports ({total}): ");
+    let full_joined = pkgs.join(", ");
+    if prefix.len().saturating_add(full_joined.len()) <= MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES {
+        return format!("{prefix}{full_joined}");
+    }
+
+    let mut included = 0usize;
+    let mut body = String::new();
+    for (idx, pkg) in pkgs.iter().enumerate() {
+        let next_included = idx + 1;
+        let remaining_after = total.saturating_sub(next_included);
+        let suffix = if remaining_after > 0 {
+            format!(", +{remaining_after} more")
+        } else {
+            String::new()
+        };
+        let sep = if idx == 0 { "" } else { ", " };
+        let candidate_len = prefix
+            .len()
+            .saturating_add(body.len())
+            .saturating_add(sep.len())
+            .saturating_add(pkg.len())
+            .saturating_add(suffix.len());
+        if candidate_len <= MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES {
+            body.push_str(sep);
+            body.push_str(pkg);
+            included = next_included;
+        } else {
+            break;
+        }
+    }
+
+    if included > 0 {
+        let remaining = total.saturating_sub(included);
+        return format!("{prefix}{body}, +{remaining} more");
+    }
+
+    let remaining = total.saturating_sub(1);
+    let suffix = format!(", +{remaining} more");
+    let available = MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES
+        .saturating_sub(prefix.len().saturating_add(suffix.len()));
+    if let Some(first_pkg) = pkgs.first()
+        && available > 0
+    {
+        let clipped = truncate_utf8_bytes(first_pkg, available);
+        if !clipped.is_empty() {
+            return format!("{prefix}{clipped}{suffix}");
+        }
+    }
+
+    let fallback = format!("{prefix}+{total} more");
+    truncate_utf8_bytes(&fallback, MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES).to_owned()
+}
+
+fn deduplicate_findings(findings: Vec<AuditFinding>) -> Vec<AuditFinding> {
+    let mut deduped: Vec<AuditFinding> = Vec::with_capacity(findings.len());
+    let mut seen: HashMap<(String, Option<String>, String), usize> =
+        HashMap::with_capacity(findings.len());
+    for finding in findings {
+        let key = (
+            finding.rule_id.clone(),
+            finding.location.clone(),
+            finding.summary.clone(),
+        );
+        if let Some(&existing_idx) = seen.get(&key) {
+            if let Some(existing) = deduped.get_mut(existing_idx)
+                && severity_rank(finding.severity) < severity_rank(existing.severity)
+            {
+                existing.severity = finding.severity;
+            }
+        } else {
+            seen.insert(key, deduped.len());
+            deduped.push(finding);
+        }
+    }
+    deduped
+}
+
 fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSummary, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?.trim();
     if text.is_empty() {
@@ -729,23 +832,28 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         });
     }
 
-    let undeclared_imports = audit_result.undeclared_imports.unwrap_or_default();
-    let mut has_undeclared_imports = false;
-    for pkg in undeclared_imports {
-        let trimmed = pkg.trim();
-        if trimmed.is_empty() {
-            continue;
+    let unique_pkgs =
+        dedup_sorted_undeclared_imports(audit_result.undeclared_imports.unwrap_or_default());
+    match unique_pkgs.as_slice() {
+        [] => {}
+        [single] => {
+            record_covered_flag(&mut covered_flags, "undeclared_import");
+            findings.push(AuditFinding {
+                rule_id: "dependency.undeclared_import".to_owned(),
+                severity: AuditSeverity::Warning,
+                location: None,
+                summary: format!("undeclared import: {single}"),
+            });
         }
-        has_undeclared_imports = true;
-        findings.push(AuditFinding {
-            rule_id: "dependency.undeclared_import".to_owned(),
-            severity: AuditSeverity::Warning,
-            location: None,
-            summary: format!("undeclared import: {trimmed}"),
-        });
-    }
-    if has_undeclared_imports {
-        record_covered_flag(&mut covered_flags, "undeclared_import");
+        many => {
+            record_covered_flag(&mut covered_flags, "undeclared_import");
+            findings.push(AuditFinding {
+                rule_id: "dependency.undeclared_import".to_owned(),
+                severity: AuditSeverity::Warning,
+                location: None,
+                summary: format_consolidated_undeclared_imports(many),
+            });
+        }
     }
 
     let mut has_notebook_hazard = false;
@@ -792,6 +900,7 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         });
     }
 
+    let mut findings = deduplicate_findings(findings);
     findings.sort_by_key(|finding| severity_rank(finding.severity));
 
     let verdict = if findings
@@ -1128,6 +1237,39 @@ mod tests {
         assert!(missing.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn consolidated_undeclared_imports_and_finding_dedup_handle_edge_cases()
+    -> Result<(), Box<dyn Error>> {
+        let small = vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()];
+        assert_eq!(
+            format_consolidated_undeclared_imports(&small),
+            "undeclared imports (3): alpha, beta, gamma"
+        );
+
+        let utf8_huge = vec!["包".repeat(80), "依赖".repeat(60)];
+        let utf8_summary = format_consolidated_undeclared_imports(&utf8_huge);
+        assert!(utf8_summary.len() <= MAX_CONSOLIDATED_IMPORTS_SUMMARY_BYTES);
+        assert!(utf8_summary.starts_with("undeclared imports (2): "));
+        assert!(utf8_summary.ends_with(", +1 more"));
+
+        let dup_severity_payload = br#"{
+            "ok": true,
+            "result": {
+                "escalations": [
+                    {"code": "SAME_CODE", "blocking": false, "gate": "integrity", "question": "duplicate gate"},
+                    {"code": "SAME_CODE", "blocking": true, "gate": "integrity", "question": "duplicate gate"}
+                ]
+            }
+        }"#;
+        let summary = parse_worker_entry_response(dup_severity_payload, 5)
+            .map_err(|()| "expected valid escalated dedup response")?;
+        assert_eq!(summary.verdict, AuditVerdict::Fail);
+        assert_eq!(summary.findings_total, 1);
+        assert_eq!(summary.findings.len(), 1);
+        assert_eq!(summary.findings[0].severity, AuditSeverity::Critical);
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use crate::auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAuditor};
 use crate::config::{DEFAULT_MAX_RAW_ARTIFACT_BYTES, WorkerConfig};
 use crate::dedup::CrossChunkMetricDedup;
-use crate::framing::StreamCoalescer;
+use crate::framing::{StreamCoalescer, find_frame_split};
 use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
 use crate::summary::{
     SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views, parse_search_terms,
@@ -7344,6 +7344,283 @@ fn search_unicode_case_folding_parity_and_safe_truncation_around_match()
             let truncated = truncate_line_around_match(&mixed_long, &terms, max_bytes);
             assert!(truncated.len() <= max_bytes);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_coalescer_cr_only_tqdm_200kb_splits_on_cr_boundaries_and_preserves_utf8()
+-> Result<(), Box<dyn Error>> {
+    let mut raw_stream = Vec::with_capacity(225_000);
+    for step in 1..=3_000u32 {
+        let pct = (step * 100) / 3_000;
+        let line = format!(
+            "Epoch 2: {pct:>3}%|####################| {step:>4}/3000 [00:01<00:01, 1200.0it/s]\r"
+        );
+        raw_stream.extend_from_slice(line.as_bytes());
+    }
+    assert!(raw_stream.len() > 200_000);
+    assert!(!raw_stream.contains(&b'\n'));
+
+    let mut coalescer = StreamCoalescer::new(65_536, 200);
+    let mut flushed_chunks = Vec::new();
+    let mut now_ms = 1_000i64;
+    for piece in raw_stream.chunks(4_097) {
+        now_ms += 1;
+        flushed_chunks.extend(coalescer.push(piece, now_ms));
+    }
+    assert!(flushed_chunks.len() >= 3);
+    for chunk in &flushed_chunks {
+        assert!(!chunk.is_empty());
+        assert_eq!(chunk.last(), Some(&b'\r'));
+        let decoded = std::str::from_utf8(chunk)?;
+        for segment in decoded.split('\r').filter(|seg| !seg.is_empty()) {
+            assert!(segment.starts_with("Epoch 2: "));
+            assert!(segment.ends_with("1200.0it/s]"));
+        }
+    }
+    let tail = coalescer.finish();
+    if let Some(ref last_chunk) = tail {
+        assert_eq!(last_chunk.last(), Some(&b'\r'));
+    }
+
+    let mut reconstructed = Vec::with_capacity(raw_stream.len());
+    for chunk in flushed_chunks.into_iter().chain(tail) {
+        reconstructed.extend_from_slice(&chunk);
+    }
+    assert_eq!(reconstructed, raw_stream);
+
+    assert_eq!(find_frame_split(b"line1\nprog\rpartial"), 6);
+    assert_eq!(find_frame_split(b"prog1\rprog2\rpartial"), 12);
+
+    let mut live_cr = StreamCoalescer::new(65_536, 200);
+    assert!(
+        live_cr
+            .push(b"Epoch 1:  10%|#         |\rEpoch 1:  20%|##", 1_000)
+            .is_empty()
+    );
+    let elapsed_frames = live_cr.push(b"|", 1_250);
+    assert_eq!(elapsed_frames.len(), 1);
+    assert_eq!(elapsed_frames[0], b"Epoch 1:  10%|#         |\r");
+    let remaining_due = live_cr
+        .flush_if_due(1_500)
+        .ok_or("expected partial CR tail flush on flush_if_due")?;
+    assert_eq!(remaining_due, b"Epoch 1:  20%|##|");
+
+    let mut due_cr = StreamCoalescer::new(65_536, 200);
+    assert!(due_cr.push(b"step=1\rstep=2\rpartial", 2_000).is_empty());
+    let first_due = due_cr
+        .flush_if_due(2_200)
+        .ok_or("expected CR-aligned flush_if_due")?;
+    assert_eq!(first_due, b"step=1\rstep=2\r");
+    let second_due = due_cr
+        .flush_if_due(2_400)
+        .ok_or("expected trailing partial flush_if_due")?;
+    assert_eq!(second_due, b"partial");
+
+    let utf8_no_breaks = "训练进度██±μ完成🚀".repeat(25);
+    assert!(!utf8_no_breaks.contains('\n'));
+    assert!(!utf8_no_breaks.contains('\r'));
+    let mut utf8_coalescer = StreamCoalescer::new(16, 200);
+    let mut utf8_parts = Vec::new();
+    for piece in utf8_no_breaks.as_bytes().chunks(7) {
+        for frame in utf8_coalescer.push(piece, 3_000) {
+            let text = std::str::from_utf8(&frame)?;
+            assert!(!text.contains('\u{FFFD}'));
+            utf8_parts.push(text.to_owned());
+        }
+    }
+    if let Some(tail_utf8) = utf8_coalescer.finish() {
+        let text = std::str::from_utf8(&tail_utf8)?;
+        assert!(!text.contains('\u{FFFD}'));
+        utf8_parts.push(text.to_owned());
+    }
+    assert_eq!(utf8_parts.concat(), utf8_no_breaks);
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_query_metrics_parity_filtered_rare_series_and_long_run_anchors()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    store.ensure_workspace(&siftrun_core::WorkspaceRecord {
+        workspace_id: WorkspaceId::new("lab_ws")?,
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_700_000_500_000,
+        updated_at_ms: 1_700_000_500_000,
+    })?;
+    let exp_id = ExperimentId::new("exp_c14_metrics_parity")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "c14_metrics_parity")?;
+
+    let mut batch = Vec::with_capacity(5_003);
+    for step in 1..=5_000i64 {
+        if step == 250 {
+            batch.push(ExtractedMetric::from_f64(
+                "train/loss",
+                Some(step),
+                Some(1),
+                f64::NAN,
+                None,
+                true,
+            ));
+        } else {
+            batch.push(ExtractedMetric::from_f64(
+                "train/loss",
+                Some(step),
+                Some(1),
+                2.0 / (step as f64),
+                None,
+                false,
+            ));
+        }
+        if step == 100 || step == 500 {
+            batch.push(ExtractedMetric::from_f64(
+                "val/acc@1",
+                Some(step),
+                Some(1),
+                70.0 + (step as f64) * 0.04,
+                Some("%".to_owned()),
+                false,
+            ));
+        }
+    }
+    store.record_metrics(&exp_id, 1, 1_700_000_500_000, &batch)?;
+
+    let filtered_20 = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(filtered_20.len(), 20);
+    for pair in filtered_20.windows(2) {
+        assert!(pair[0].metric_id < pair[1].metric_id);
+    }
+    assert!(
+        filtered_20
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(500))
+    );
+    assert!(
+        filtered_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(5_000))
+    );
+    assert!(
+        filtered_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(250) && m.is_anomaly)
+    );
+    assert!(
+        !filtered_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(1))
+    );
+
+    let filtered_case_tolerant = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["Train/Loss".to_owned(), "Val/Acc@1".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(filtered_case_tolerant, filtered_20);
+
+    let long_unfiltered = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: None,
+        limit: 4_096,
+    })?;
+    assert_eq!(long_unfiltered.len(), 4_096);
+    for pair in long_unfiltered.windows(2) {
+        assert!(pair[0].metric_id < pair[1].metric_id);
+    }
+    assert!(
+        long_unfiltered
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(1))
+    );
+    assert!(
+        long_unfiltered
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(5_000))
+    );
+    assert!(
+        long_unfiltered
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(250) && m.is_anomaly)
+    );
+    assert!(
+        long_unfiltered
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(100))
+    );
+    assert!(
+        long_unfiltered
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(500))
+    );
+
+    let long_filtered = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
+        limit: 4_096,
+    })?;
+    assert_eq!(long_filtered, long_unfiltered);
+
+    let single_exp = ExperimentId::new("exp_c14_tight_tail_500")?;
+    seed_experiment_for_summary_test(&store, &single_exp, "c14_tight_tail_500")?;
+    let single_batch: Vec<ExtractedMetric> = (1..=500i64)
+        .map(|step| ExtractedMetric::from_f64("train/loss", Some(step), Some(1), 1.0, None, false))
+        .collect();
+    store.record_metrics(&single_exp, 1, 1_700_000_500_001, &single_batch)?;
+    let tight_tail = store.query_metrics(&MetricQuery {
+        exp_id: single_exp,
+        names: None,
+        limit: 20,
+    })?;
+    let tight_steps: Vec<Option<i64>> = tight_tail.iter().map(|m| m.step).collect();
+    let expected_steps: Vec<Option<i64>> = (481..=500i64).map(Some).collect();
+    assert_eq!(tight_steps, expected_steps);
+
+    let prio_exp = ExperimentId::new("exp_c14_anchor_priority")?;
+    seed_experiment_for_summary_test(&store, &prio_exp, "c14_anchor_priority")?;
+    let mut prio_batch = Vec::with_capacity(180);
+    for idx in 0..60u32 {
+        let name = format!("metric_{idx:02}");
+        prio_batch.push(ExtractedMetric::from_f64(
+            &name,
+            Some(1),
+            Some(1),
+            0.5,
+            None,
+            false,
+        ));
+        prio_batch.push(ExtractedMetric::from_f64(
+            &name,
+            Some(2),
+            Some(1),
+            f64::NAN,
+            None,
+            true,
+        ));
+        prio_batch.push(ExtractedMetric::from_f64(
+            &name,
+            Some(3),
+            Some(1),
+            0.25,
+            None,
+            false,
+        ));
+    }
+    store.record_metrics(&prio_exp, 1, 1_700_000_500_002, &prio_batch)?;
+    let prio_result = store.query_metrics(&MetricQuery {
+        exp_id: prio_exp,
+        names: None,
+        limit: 101,
+    })?;
+    assert_eq!(prio_result.len(), 101);
+    assert!(prio_result.iter().all(|m| m.step != Some(1)));
+    for pair in prio_result.windows(2) {
+        assert!(pair[0].metric_id < pair[1].metric_id);
     }
     Ok(())
 }

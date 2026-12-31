@@ -32,11 +32,7 @@ impl StreamCoalescer {
 
         while self.pending.len() >= self.flush_bytes {
             let window = &self.pending[..self.flush_bytes];
-            let split_at = if let Some(nl_idx) = window.iter().rposition(|&b| b == b'\n') {
-                nl_idx + 1
-            } else {
-                utf8_safe_prefix_len(window)
-            };
+            let split_at = find_frame_split(window);
             if split_at == 0 {
                 break;
             }
@@ -61,9 +57,9 @@ impl StreamCoalescer {
             } else {
                 let elapsed_ms = u64::try_from(now_ms.saturating_sub(since)).unwrap_or(u64::MAX);
                 if elapsed_ms >= self.flush_interval_ms
-                    && let Some(nl_idx) = self.pending.iter().rposition(|&b| b == b'\n')
+                    && let Some(split_at) = find_line_boundary(&self.pending)
                 {
-                    let frame: Vec<u8> = self.pending.drain(..=nl_idx).collect();
+                    let frame: Vec<u8> = self.pending.drain(..split_at).collect();
                     frames.push(frame);
                     self.pending_since_ms = if self.pending.is_empty() {
                         None
@@ -90,11 +86,7 @@ impl StreamCoalescer {
         if elapsed_ms < self.flush_interval_ms {
             return None;
         }
-        let split_at = if let Some(nl_idx) = self.pending.iter().rposition(|&b| b == b'\n') {
-            nl_idx + 1
-        } else {
-            utf8_safe_prefix_len(&self.pending)
-        };
+        let split_at = find_frame_split(&self.pending);
         if split_at == 0 {
             return None;
         }
@@ -119,6 +111,18 @@ impl StreamCoalescer {
             Some(std::mem::take(&mut self.pending))
         }
     }
+}
+
+fn find_line_boundary(window: &[u8]) -> Option<usize> {
+    window
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .or_else(|| window.iter().rposition(|&b| b == b'\r'))
+        .map(|idx| idx + 1)
+}
+
+pub(crate) fn find_frame_split(window: &[u8]) -> usize {
+    find_line_boundary(window).unwrap_or_else(|| utf8_safe_prefix_len(window))
 }
 
 pub(crate) fn utf8_safe_prefix_len(bytes: &[u8]) -> usize {

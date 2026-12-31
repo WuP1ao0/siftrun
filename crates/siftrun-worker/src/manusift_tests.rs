@@ -907,3 +907,139 @@ fn manusift_deduplicates_singular_plural_risk_flags_and_sorts_severity_before_cl
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+#[test]
+fn manusift_consolidates_multi_imports_preserves_single_import_and_deduplicates_hazards()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempDirGuard::new("import_consolidation")?;
+        let audit_tmp = temp.path.join("audit_tmp");
+        std::fs::create_dir_all(&audit_tmp)?;
+        let request = AuditRequest {
+            workspace_root: temp.path.clone(),
+            target_paths: vec![temp.path.clone()],
+            mode: AuditMode::DeterministicStatic,
+            timeout_ms: 5_000,
+        };
+
+        let single_json = r#"{
+            "ok": true,
+            "result": {
+                "undeclared_imports": ["  einops ", "EINOPS", "einops"],
+                "risk_flags": ["undeclared_imports"]
+            }
+        }"#;
+        let single_fixture = temp.path.join("single_import.json");
+        std::fs::write(&single_fixture, single_json)?;
+        let single_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_single_import",
+            Some(&single_fixture),
+            None,
+            None,
+            0,
+        )?;
+        let single_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&single_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let single_summary = single_adapter.audit(&request).await?;
+        assert_eq!(single_summary.verdict, AuditVerdict::Warn);
+        assert_eq!(single_summary.findings_total, 1);
+        assert_eq!(single_summary.findings.len(), 1);
+        assert_eq!(
+            single_summary.findings[0].rule_id,
+            "dependency.undeclared_import"
+        );
+        assert_eq!(single_summary.findings[0].location, None);
+        assert_eq!(
+            single_summary.findings[0].summary,
+            "undeclared import: einops"
+        );
+
+        let multi_json = r#"{
+            "ok": true,
+            "result": {
+                "portability_hazards": [
+                    {"kind": "hardcoded_path", "file": "train.py", "line": 17, "detail": "hardcoded /mnt/cluster/imagenet"},
+                    {"kind": "hardcoded_path", "file": "train.py", "line": 17, "detail": "hardcoded /mnt/cluster/imagenet"},
+                    {"kind": "hardcoded_path", "file": "train.py", "line": 17, "detail": "hardcoded /mnt/cluster/imagenet"}
+                ],
+                "undeclared_imports": [
+                    "wandb", "accelerate", "albumentations", "bitsandbytes",
+                    "datasets", "deepspeed", "diffusers", "einops",
+                    "faiss", "hydra", "lightning", "omegaconf",
+                    "optuna", "peft", "safetensors", "scipy",
+                    "timm", "torchvision",
+                    "  EINOPS  ", "TorchVision", "wandb", ""
+                ],
+                "notebook_audit": [
+                    {"file": "exp.ipynb", "has_hazards": true},
+                    {"file": "exp.ipynb", "has_hazards": true}
+                ],
+                "risk_flags": ["no_lockfile", "undeclared_imports", "hardcoded_paths"]
+            }
+        }"#;
+        let multi_fixture = temp.path.join("multi_import.json");
+        std::fs::write(&multi_fixture, multi_json)?;
+        let multi_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_multi_import",
+            Some(&multi_fixture),
+            None,
+            None,
+            0,
+        )?;
+        let multi_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&multi_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let multi_summary = multi_adapter.audit(&request).await?;
+        assert_eq!(multi_summary.verdict, AuditVerdict::Warn);
+        assert!(multi_summary.findings.len() <= 5);
+        assert_eq!(multi_summary.findings.len(), 4);
+        assert_eq!(multi_summary.findings_total, 4);
+
+        let import_findings: Vec<_> = multi_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "dependency.undeclared_import")
+            .collect();
+        assert_eq!(import_findings.len(), 1);
+        let consolidated = import_findings[0];
+        assert!(consolidated.location.is_none());
+        assert!(consolidated.summary.len() <= 180);
+        assert!(
+            consolidated
+                .summary
+                .starts_with("undeclared imports (18): ")
+        );
+        assert!(consolidated.summary.contains("more"));
+
+        let portability_findings: Vec<_> = multi_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "portability.hardcoded_path")
+            .collect();
+        assert_eq!(portability_findings.len(), 1);
+        assert_eq!(
+            portability_findings[0].location.as_deref(),
+            Some("train.py:17")
+        );
+
+        let notebook_findings: Vec<_> = multi_summary
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "notebook.state_hazard")
+            .collect();
+        assert_eq!(notebook_findings.len(), 1);
+        assert_eq!(notebook_findings[0].location.as_deref(), Some("exp.ipynb"));
+
+        assert!(
+            multi_summary
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "risk_flag.no_lockfile")
+        );
+        assert_eq!(count_dir_entries(&audit_tmp)?, 0);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}

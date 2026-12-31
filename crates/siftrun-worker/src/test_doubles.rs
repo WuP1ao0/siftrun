@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -11,9 +11,9 @@ use siftrun_core::{
     AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError, ExecOutcome,
     ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief, ExperimentEventRecord,
     ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore, ExtractedMetric,
-    LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MetricQuery, MetricRecord,
-    NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, StatusCounts, StatusTransition,
-    WorkspaceId, WorkspaceRecord,
+    LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MAX_LOG_LIMIT, MetricQuery,
+    MetricRecord, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, StatusCounts,
+    StatusTransition, WorkspaceId, WorkspaceRecord,
 };
 use tokio::sync::Notify;
 
@@ -24,6 +24,79 @@ fn lock_guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+fn retain_saturated_metrics(
+    items: Vec<MetricRecord>,
+    max_items: usize,
+    include_earliest: bool,
+) -> Vec<MetricRecord> {
+    let mut latest_by_name: HashMap<&str, usize> = HashMap::new();
+    let mut anomaly_by_name: HashMap<&str, usize> = HashMap::new();
+    let mut earliest_by_name: HashMap<&str, usize> = HashMap::new();
+
+    for (idx, rec) in items.iter().enumerate() {
+        earliest_by_name.entry(rec.name.as_str()).or_insert(idx);
+        latest_by_name.insert(rec.name.as_str(), idx);
+        if rec.is_anomaly {
+            anomaly_by_name.insert(rec.name.as_str(), idx);
+        }
+    }
+
+    let mut required_indices: Vec<usize> = latest_by_name
+        .into_values()
+        .chain(anomaly_by_name.into_values())
+        .collect();
+    required_indices.sort_unstable_by(|a, b| b.cmp(a));
+    required_indices.dedup();
+
+    let earliest_indices: Vec<usize> = if include_earliest {
+        let mut indices: Vec<usize> = earliest_by_name.into_values().collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        indices
+    } else {
+        Vec::new()
+    };
+
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(max_items);
+    let mut included: HashSet<usize> = HashSet::with_capacity(max_items);
+
+    for idx in required_indices {
+        if selected_indices.len() >= max_items {
+            break;
+        }
+        if included.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    for idx in earliest_indices {
+        if selected_indices.len() >= max_items {
+            break;
+        }
+        if included.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    for idx in (0..items.len()).rev() {
+        if selected_indices.len() >= max_items {
+            break;
+        }
+        if included.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    selected_indices.sort_unstable();
+    let selected_set: HashSet<usize> = selected_indices.into_iter().collect();
+    let mut out = Vec::with_capacity(selected_set.len());
+    for (idx, rec) in items.into_iter().enumerate() {
+        if selected_set.contains(&idx) {
+            out.push(rec);
+        }
+    }
+    out
 }
 
 pub(crate) struct FakeClock {
@@ -701,9 +774,12 @@ impl ExperimentStore for InMemoryStore {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
+        if query.names.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
         let guard = lock_guard(&self.state);
         let max_items = usize::try_from(query.limit).unwrap_or(usize::MAX);
-        let mut items: Vec<MetricRecord> = guard
+        let items: Vec<MetricRecord> = guard
             .metrics
             .get(&query.exp_id)
             .cloned()
@@ -718,8 +794,11 @@ impl ExperimentStore for InMemoryStore {
             })
             .collect();
         if items.len() > max_items {
-            let start = items.len().saturating_sub(max_items);
-            items = items.split_off(start);
+            return Ok(retain_saturated_metrics(
+                items,
+                max_items,
+                query.limit > MAX_LOG_LIMIT,
+            ));
         }
         Ok(items)
     }
