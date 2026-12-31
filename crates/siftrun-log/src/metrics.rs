@@ -250,6 +250,24 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
+        if feats.has_lbracket
+            && feats.has_eq_or_colon
+            && let Some(coco_metrics) = try_extract_coco_eval_line(trimmed, banner_epoch)
+        {
+            active_table = None;
+            active_csv_headers = None;
+            for metric in coco_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = Some(trimmed);
+            continue;
+        }
+
         if feats.has_table_bar
             && let Some(table_metrics) =
                 try_parse_table_line(trimmed, &mut active_table, banner_epoch)
@@ -402,6 +420,179 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     }
 
     results
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CocoMetricKind {
+    Ap,
+    Ar,
+}
+
+fn try_extract_coco_eval_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    let at_bracket = line.find("@[")?;
+    let prefix = &line[..at_bracket];
+    let avg_pos = find_ascii_ci(prefix.as_bytes(), b"average ")?;
+    let after_avg = prefix[avg_pos + 8..].trim_start();
+
+    let (kind, after_kind) = if starts_with_ascii_ci(after_avg.as_bytes(), b"precision") {
+        (CocoMetricKind::Ap, &after_avg[9..])
+    } else if starts_with_ascii_ci(after_avg.as_bytes(), b"recall") {
+        (CocoMetricKind::Ar, &after_avg[6..])
+    } else {
+        return None;
+    };
+
+    if !is_valid_coco_kind_suffix(after_kind, kind) {
+        return None;
+    }
+
+    let after_open = &line[at_bracket + 2..];
+    let close_rel = after_open.find(']')?;
+    let spec_str = &after_open[..close_rel];
+    let after_close = after_open[close_rel + 1..].trim_start();
+    let val_part = after_close.strip_prefix('=')?.trim();
+
+    let mut iou: Option<String> = None;
+    let mut area: Option<String> = None;
+    let mut max_dets: Option<String> = None;
+
+    for seg in spec_str.split('|') {
+        let seg_trimmed = seg.trim();
+        if seg_trimmed.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = seg_trimmed.split_once('=')?;
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("iou") {
+            iou = Some(val.to_ascii_lowercase());
+        } else if key.eq_ignore_ascii_case("area") {
+            area = Some(val.to_ascii_lowercase());
+        } else if key.eq_ignore_ascii_case("maxdets") {
+            max_dets = Some(val.to_ascii_lowercase());
+        }
+    }
+
+    let iou_str = iou.as_deref()?;
+    let area_str = area.as_deref()?;
+
+    let val_token = val_part.split_ascii_whitespace().next().unwrap_or("");
+    let Some(parsed) = parse_metric_value(trim_value_punctuation(val_token)) else {
+        return Some(Vec::new());
+    };
+    if let ParsedValue::Finite { value, .. } = parsed
+        && value < 0.0
+    {
+        return Some(Vec::new());
+    }
+
+    let metric_name = format_coco_metric_name(kind, iou_str, area_str, max_dets.as_deref());
+    Some(vec![build_metric(metric_name, None, banner_epoch, parsed)])
+}
+
+fn is_valid_coco_kind_suffix(after_kind: &str, kind: CocoMetricKind) -> bool {
+    let trimmed = after_kind.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let tag = inner.trim();
+        return match kind {
+            CocoMetricKind::Ap => tag.eq_ignore_ascii_case("ap"),
+            CocoMetricKind::Ar => tag.eq_ignore_ascii_case("ar"),
+        };
+    }
+    false
+}
+
+fn format_coco_metric_name(
+    kind: CocoMetricKind,
+    iou: &str,
+    area: &str,
+    max_dets: Option<&str>,
+) -> String {
+    match kind {
+        CocoMetricKind::Ap => {
+            if iou == "0.50:0.95" && area == "all" && matches!(max_dets, None | Some("100")) {
+                return "coco/ap".to_owned();
+            }
+            if (iou == "0.50" || iou == "0.5") && area == "all" {
+                return "coco/ap50".to_owned();
+            }
+            if iou == "0.75" && area == "all" {
+                return "coco/ap75".to_owned();
+            }
+            if iou == "0.50:0.95" {
+                match area {
+                    "small" => return "coco/aps".to_owned(),
+                    "medium" => return "coco/apm".to_owned(),
+                    "large" => return "coco/apl".to_owned(),
+                    _ => {}
+                }
+            }
+            format_coco_fallback_name("ap", iou, area, max_dets)
+        }
+        CocoMetricKind::Ar => {
+            if iou == "0.50:0.95" {
+                match area {
+                    "all" => {
+                        if let Some(md) = max_dets
+                            && !md.is_empty()
+                            && md.bytes().all(|b| b.is_ascii_alphanumeric())
+                        {
+                            return format!("coco/ar{md}");
+                        }
+                        return "coco/ar".to_owned();
+                    }
+                    "small" => return "coco/ars".to_owned(),
+                    "medium" => return "coco/arm".to_owned(),
+                    "large" => return "coco/arl".to_owned(),
+                    _ => {}
+                }
+            }
+            format_coco_fallback_name("ar", iou, area, max_dets)
+        }
+    }
+}
+
+fn format_coco_fallback_name(
+    prefix: &str,
+    iou: &str,
+    area: &str,
+    max_dets: Option<&str>,
+) -> String {
+    let iou_norm = normalize_coco_token(iou);
+    let area_norm = normalize_coco_token(area);
+    match max_dets.map(normalize_coco_token) {
+        Some(md_norm) if !md_norm.is_empty() => {
+            format!("coco/{prefix}_{iou_norm}_{area_norm}_{md_norm}")
+        }
+        _ => format!("coco/{prefix}_{iou_norm}_{area_norm}"),
+    }
+}
+
+fn normalize_coco_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_underscore = true;
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') {
+            out.push(b.to_ascii_lowercase() as char);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
 }
 
 fn strip_wandb_prefix(trimmed: &str) -> Option<&str> {
@@ -2651,7 +2842,9 @@ fn is_system_error_kv_skip_line(line: &str) -> bool {
             continue;
         }
         if b0 == b'[' {
-            if has_cpp_bracket_error_tag_at(line, bytes, i) {
+            if has_cpp_bracket_error_tag_at(line, bytes, i)
+                || starts_with_ascii_ci(&bytes[i..], b"[siftrun]")
+            {
                 return true;
             }
             i += 1;
@@ -2676,6 +2869,11 @@ fn is_system_error_kv_skip_line(line: &str) -> bool {
                     return true;
                 }
             }
+            (b'c', b'm') => {
+                if starts_with_ascii_ci(rest, b"cmake error") {
+                    return true;
+                }
+            }
             (b'c', b'o') => {
                 if starts_with_ascii_ci(rest, b"collective operation timeout") {
                     return true;
@@ -2683,6 +2881,17 @@ fn is_system_error_kv_skip_line(line: &str) -> bool {
             }
             (b'd', b'u') => {
                 if starts_with_ascii_ci(rest, b"due to time limit") {
+                    return true;
+                }
+            }
+            (b'h', b'y') => {
+                if starts_with_ascii_ci(rest, b"hydra_full_error=1") {
+                    return true;
+                }
+            }
+            (b'm', b'a') => {
+                if (i == 0 || bytes[i - 1].is_ascii_whitespace()) && is_gnu_make_fatal_prefix(rest)
+                {
                     return true;
                 }
             }
@@ -2769,6 +2978,24 @@ fn is_system_error_kv_skip_line(line: &str) -> bool {
     }
 
     false
+}
+
+fn is_gnu_make_fatal_prefix(rest: &[u8]) -> bool {
+    if !starts_with_ascii_ci(rest, b"make") {
+        return false;
+    }
+    let tail = &rest[4..];
+    if tail.starts_with(b": *** ") {
+        return true;
+    }
+    if tail.first() != Some(&b'[') {
+        return false;
+    }
+    let mut j = 1;
+    while j < tail.len() && tail[j].is_ascii_digit() {
+        j += 1;
+    }
+    j > 1 && tail[j..].starts_with(b"]: *** ")
 }
 
 fn has_cpp_bracket_error_tag_at(line: &str, bytes: &[u8], idx: usize) -> bool {

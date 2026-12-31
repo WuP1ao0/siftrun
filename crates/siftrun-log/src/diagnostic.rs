@@ -20,6 +20,7 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
     let mut protected_lines = vec![false; n];
     let mut has_fatal_trace = false;
     let mut in_traceback = false;
+    let mut bare_tb_until: Option<usize> = None;
     let mut prev_non_tb: Option<(&str, LineDiagnosticKind)> = None;
 
     for (idx, raw_line) in lines.iter().enumerate() {
@@ -44,6 +45,7 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
 
         if is_traceback_header(line) {
             in_traceback = true;
+            bare_tb_until = None;
             has_fatal_trace = true;
             fatal_lines[idx] = true;
             protected_lines[idx] = true;
@@ -52,6 +54,17 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
         }
 
         if in_traceback {
+            if let Some(end_idx) = bare_tb_until {
+                fatal_lines[idx] = true;
+                protected_lines[idx] = true;
+                prev_non_tb = None;
+                if idx >= end_idx {
+                    has_fatal_trace = true;
+                    in_traceback = false;
+                    bare_tb_until = None;
+                }
+                continue;
+            }
             if is_stack_frame_or_continuation(line) {
                 fatal_lines[idx] = true;
                 protected_lines[idx] = true;
@@ -74,8 +87,19 @@ pub(crate) fn analyze_diagnostics<S: AsRef<str>>(
             continue;
         }
 
+        let is_file_header = is_python_file_line_header(line);
+        if is_file_header && let Some(end_idx) = find_bare_syntax_error_end(lines, idx) {
+            in_traceback = true;
+            bare_tb_until = Some(end_idx);
+            has_fatal_trace = true;
+            fatal_lines[idx] = true;
+            protected_lines[idx] = true;
+            prev_non_tb = None;
+            continue;
+        }
+
         let kind = classify_non_traceback_line(line);
-        prev_non_tb = Some((line, kind));
+        prev_non_tb = (!is_file_header).then_some((line, kind));
         match kind {
             LineDiagnosticKind::Fatal => {
                 has_fatal_trace = true;
@@ -170,14 +194,26 @@ pub(crate) fn is_stack_frame_or_continuation(line: &str) -> bool {
 }
 
 fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
-    let trimmed = line.trim();
+    let body = strip_optional_rank_prefix(line);
+    if is_pytest_assertion_diff_body(body) {
+        return LineDiagnosticKind::Fatal;
+    }
+
+    let trimmed = body.trim();
     let bytes = trimmed.as_bytes();
     let n = bytes.len();
     if n < 3 {
         return LineDiagnosticKind::Normal;
     }
 
-    if trimmed.starts_with("FAILED ") {
+    if trimmed.starts_with("FAILED ")
+        || starts_with_ascii_ci(bytes, b"could not override ")
+        || starts_with_ascii_ci(bytes, b"cmake error")
+        || is_gnu_make_fatal(bytes)
+        || ((starts_with_ascii_ci(bytes, b"in '") || starts_with_ascii_ci(bytes, b"in \""))
+            && (contains_ascii_ci(bytes, b"could not find ")
+                || contains_ascii_ci(bytes, b"could not load ")))
+    {
         return LineDiagnosticKind::Fatal;
     }
 
@@ -202,6 +238,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 || (b1_lo == b'e'
                     && starts_with_ascii_ci(rest, b"[error]")
                     && (i == 0 || (bytes[i - 1] == b' ' && i + 7 < n && bytes[i + 7] == b' ')))
+                || (b1_lo == b's' && matches_siftrun_fatal_tag(rest))
             {
                 return LineDiagnosticKind::Fatal;
             }
@@ -236,6 +273,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'c', b'o') => {
                 if starts_with_ascii_ci(rest, b"collective operation timeout")
                     || starts_with_ascii_ci(rest, b"core dumped")
+                    || (starts_with_ascii_ci(rest, b"command not found")
+                        && i >= 2
+                        && bytes[i - 2] == b':'
+                        && bytes[i - 1] == b' ')
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -243,6 +284,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'c', b'a') => {
                 if starts_with_ascii_ci(rest, b"cancelled at")
                     || starts_with_ascii_ci(rest, b"caused by:")
+                    || starts_with_ascii_ci(rest, b"cannot find -l")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -310,6 +352,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     preserve = true;
                 }
             }
+            (b'h', b'y') => {
+                if starts_with_ascii_ci(rest, b"hydra_full_error=1") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'i', b'n') => {
                 if !preserve
                     && (starts_with_ascii_ci(rest, b"inf detected")
@@ -317,6 +364,17 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                         || matches_standalone_word_at(bytes, i, b"infinity"))
                 {
                     preserve = true;
+                }
+            }
+            (b'i', b's') => {
+                if (starts_with_ascii_ci(rest, b"is not in struct")
+                    && has_struct_key_guard(&bytes[..i]))
+                    || starts_with_ascii_ci(
+                        rest,
+                        b"is not recognized as an internal or external command",
+                    )
+                {
+                    return LineDiagnosticKind::Fatal;
                 }
             }
             (b'k', b'i') => {
@@ -328,12 +386,22 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     return LineDiagnosticKind::Fatal;
                 }
             }
+            (b'l', b'd') => {
+                if starts_with_ascii_ci(rest, b"ld returned 1 exit status") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'l', b'o') => {
                 if !preserve
                     && (starts_with_ascii_ci(rest, b"loss is nan")
                         || starts_with_ascii_ci(rest, b"loss is inf"))
                 {
                     preserve = true;
+                }
+            }
+            (b'm', b'u') => {
+                if starts_with_ascii_ci(rest, b"multiple definition of ") {
+                    return LineDiagnosticKind::Fatal;
                 }
             }
             (b'n', b'c') => {
@@ -345,6 +413,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'n', b'i') => {
                 if starts_with_ascii_ci(rest, b"ninja: build stopped") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'n', b'o') => {
+                if starts_with_ascii_ci(rest, b"no module named ") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -433,6 +506,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'u', b'n') => {
                 if starts_with_ascii_ci(rest, b"uncaught exception")
                     || starts_with_ascii_ci(rest, b"unhandled exception")
+                    || starts_with_ascii_ci(rest, b"undefined reference to ")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -451,6 +525,203 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     } else {
         LineDiagnosticKind::Normal
     }
+}
+
+fn strip_optional_rank_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return line;
+    };
+    if first == b'[' {
+        if bytes.len() >= 7 && bytes[1..5].eq_ignore_ascii_case(b"rank") {
+            let digits_end = consume_ascii_digits(bytes, 5);
+            if digits_end > 5 && bytes.get(digits_end) == Some(&b']') {
+                let mut end = digits_end + 1;
+                if bytes.get(end) == Some(&b':') {
+                    end += 1;
+                }
+                return line[end..].strip_prefix(' ').unwrap_or(&line[end..]);
+            }
+        }
+        let first_end = consume_ascii_digits(bytes, 1);
+        if first_end > 1 && bytes.get(first_end) == Some(&b',') {
+            let second_end = consume_ascii_digits(bytes, first_end + 1);
+            if second_end > first_end + 1 && bytes.get(second_end) == Some(&b']') {
+                let stream_start = second_end + 1;
+                let stream_end = stream_start + 9;
+                if let Some(stream_tag) = bytes.get(stream_start..stream_end)
+                    && (stream_tag.eq_ignore_ascii_case(b"<stderr>:")
+                        || stream_tag.eq_ignore_ascii_case(b"<stdout>:"))
+                {
+                    return line[stream_end..]
+                        .strip_prefix(' ')
+                        .unwrap_or(&line[stream_end..]);
+                }
+            }
+        }
+        return line;
+    }
+    if matches!(first, b'r' | b'R') && bytes.len() >= 6 && bytes[..4].eq_ignore_ascii_case(b"rank")
+    {
+        let mut idx = 4;
+        if bytes.get(idx) == Some(&b' ') {
+            idx += 1;
+        }
+        let digits_end = consume_ascii_digits(bytes, idx);
+        if digits_end > idx && bytes.get(digits_end) == Some(&b':') {
+            let end = digits_end + 1;
+            return line[end..].strip_prefix(' ').unwrap_or(&line[end..]);
+        }
+    }
+    line
+}
+
+fn consume_ascii_digits(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn is_pytest_assertion_diff_body(body: &str) -> bool {
+    let remainder = body
+        .strip_prefix("E   ")
+        .or_else(|| body.strip_prefix("E\t"));
+    remainder.is_some_and(|tail| !tail.trim().is_empty())
+}
+
+fn is_gnu_make_fatal(bytes: &[u8]) -> bool {
+    if !starts_with_ascii_ci(bytes, b"make") {
+        return false;
+    }
+    let rest = &bytes[4..];
+    if rest.starts_with(b": *** ") {
+        return true;
+    }
+    if rest.first() != Some(&b'[') {
+        return false;
+    }
+    let digits_end = consume_ascii_digits(rest, 1);
+    digits_end > 1 && rest[digits_end..].starts_with(b"]: *** ")
+}
+
+fn matches_siftrun_fatal_tag(rest: &[u8]) -> bool {
+    if !starts_with_ascii_ci(rest, b"[siftrun]") {
+        return false;
+    }
+    let mut pos = 9;
+    while pos < rest.len() && matches!(rest[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let after = &rest[pos..];
+    starts_with_ascii_ci(after, b"terminated_by_signal")
+        || starts_with_ascii_ci(after, b"execution_error:")
+        || starts_with_ascii_ci(after, b"execution_timeout:")
+        || starts_with_ascii_ci(after, b"process exited silently")
+}
+
+fn has_struct_key_guard(prefix: &[u8]) -> bool {
+    if prefix.contains(&b'\'') || prefix.contains(&b'"') {
+        return true;
+    }
+    if let Some(pos) = find_ascii_ci(prefix, b"key ") {
+        return pos == 0 || !is_word_byte(prefix[pos - 1]);
+    }
+    false
+}
+
+fn is_python_file_line_header(line: &str) -> bool {
+    let body = strip_optional_rank_prefix(line);
+    let trimmed = body.trim_start();
+    let Some(rest) = trimmed.strip_prefix("File \"") else {
+        return false;
+    };
+    let Some(close_quote) = rest.find('"') else {
+        return false;
+    };
+    if close_quote == 0 {
+        return false;
+    }
+    let after_quote = &rest[close_quote + 1..];
+    let Some(after_line) = after_quote.strip_prefix(", line ") else {
+        return false;
+    };
+    let bytes = after_line.as_bytes();
+    let digits = consume_ascii_digits(bytes, 0);
+    digits > 0
+        && (digits == bytes.len() || bytes[digits] == b',' || bytes[digits].is_ascii_whitespace())
+}
+
+fn find_bare_syntax_error_end<S: AsRef<str>>(lines: &[S], start_idx: usize) -> Option<usize> {
+    let end_exclusive = (start_idx + 7).min(lines.len());
+    for (offset, raw_cand) in lines[start_idx + 1..end_exclusive].iter().enumerate() {
+        let cand = raw_cand.as_ref();
+        if is_bare_syntax_error_terminator(cand) {
+            return Some(start_idx + 1 + offset);
+        }
+        if is_bare_syntax_intervening_line(cand) {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn is_bare_syntax_error_terminator(line: &str) -> bool {
+    let body = strip_optional_rank_prefix(line);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("SyntaxError:")
+        || trimmed.starts_with("IndentationError:")
+        || trimmed.starts_with("TabError:")
+        || trimmed == "SyntaxError"
+        || trimmed == "IndentationError"
+        || trimmed == "TabError"
+    {
+        return true;
+    }
+    !body.starts_with(' ')
+        && !body.starts_with('\t')
+        && contains_error_or_exception_colon(trimmed.as_bytes())
+        && classify_non_traceback_line(line) == LineDiagnosticKind::Fatal
+}
+
+fn is_bare_syntax_intervening_line(line: &str) -> bool {
+    let body = strip_optional_rank_prefix(line);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.bytes().all(|b| matches!(b, b'^' | b'~' | b' ')) {
+        return true;
+    }
+    body.starts_with(' ') || body.starts_with('\t')
+}
+
+fn contains_error_or_exception_colon(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i] == b'E' {
+            if bytes[i + 1] == b'r'
+                && matches_error_class_at(bytes, i, b"Error")
+                && bytes[i + 5] == b':'
+            {
+                return true;
+            }
+            if i + 9 < bytes.len()
+                && bytes[i + 1] == b'x'
+                && matches_error_class_at(bytes, i, b"Exception")
+                && bytes[i + 9] == b':'
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn matches_compiler_location_before(bytes: &[u8], error_idx: usize) -> bool {
