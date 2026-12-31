@@ -132,18 +132,50 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     let mut active_table: Option<ActiveTableState> = None;
     let mut banner_epoch: Option<i64> = None;
     let mut prev_fast_skip_line: Option<&str> = None;
+    let mut in_wandb_summary = false;
 
     for (line_idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.as_ref().trim();
         if trimmed.is_empty() {
             active_table = None;
+            in_wandb_summary = false;
             prev_fast_skip_line = None;
             continue;
         }
 
-        if active_table.is_none() && prev_fast_skip_line == Some(trimmed) {
+        if active_table.is_none() && !in_wandb_summary && prev_fast_skip_line == Some(trimmed) {
             continue;
         }
+
+        if let Some(wandb_body) = strip_wandb_prefix(trimmed) {
+            active_table = None;
+            if starts_with_ascii_ci(wandb_body.as_bytes(), b"run summary:") {
+                in_wandb_summary = true;
+                prev_fast_skip_line = None;
+                continue;
+            }
+            if in_wandb_summary {
+                if is_wandb_summary_terminator(wandb_body) {
+                    in_wandb_summary = false;
+                    prev_fast_skip_line = None;
+                    continue;
+                }
+                if let Some(metric) = parse_wandb_summary_metric(wandb_body, banner_epoch) {
+                    push_deduped(
+                        metric,
+                        &mut results,
+                        &mut seen_coord_metrics,
+                        &mut last_uncoord_by_name,
+                    );
+                }
+                prev_fast_skip_line = None;
+                continue;
+            }
+            prev_fast_skip_line = Some(trimmed);
+            continue;
+        }
+
+        in_wandb_summary = false;
 
         let feats = scan_line_features(trimmed.as_bytes());
 
@@ -244,6 +276,51 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     results
 }
 
+fn strip_wandb_prefix(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 6 && matches!(bytes[0], b'w' | b'W') && starts_with_ascii_ci(bytes, b"wandb:")
+    {
+        Some(trimmed[6..].trim())
+    } else {
+        None
+    }
+}
+
+fn is_wandb_summary_terminator(body: &str) -> bool {
+    if body.is_empty() {
+        return true;
+    }
+    let bytes = body.as_bytes();
+    starts_with_ascii_ci(bytes, b"run history:")
+        || starts_with_ascii_ci(bytes, b"synced ")
+        || starts_with_ascii_ci(bytes, b"view ")
+        || starts_with_ascii_ci(bytes, b"find ")
+        || starts_with_ascii_ci(bytes, b"syncing ")
+        || starts_with_ascii_ci(bytes, b"waiting ")
+}
+
+fn parse_wandb_summary_metric(body: &str, banner_epoch: Option<i64>) -> Option<ExtractedMetric> {
+    let mut tokens = body.split_whitespace();
+    let raw_key = tokens.next()?;
+    let raw_val = tokens.next()?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    if raw_key.starts_with('_') || raw_key.len() < 2 || raw_key.len() > 64 {
+        return None;
+    }
+    let key_lower = raw_key.to_ascii_lowercase();
+    if is_step_key(&key_lower)
+        || is_epoch_key(&key_lower)
+        || is_ignored_key(&key_lower)
+        || !is_valid_metric_key(&key_lower)
+    {
+        return None;
+    }
+    let parsed = parse_metric_value(raw_val)?;
+    Some(build_metric(key_lower, None, banner_epoch, parsed))
+}
+
 fn has_conflicting_same_name_uncoord(metrics: &[ExtractedMetric]) -> bool {
     if metrics.len() < 2 {
         return false;
@@ -337,7 +414,16 @@ fn is_exploding_metric(name: &str, value: f64) -> bool {
 enum ActiveTableState {
     Horizontal(Vec<TableHeaderCol>),
     VerticalKv,
-    Ignored { cols: usize },
+    TaskMetricValue {
+        col_count: usize,
+        task_col: usize,
+        metric_col: usize,
+        value_col: usize,
+        last_task: Option<String>,
+    },
+    Ignored {
+        cols: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -457,6 +543,75 @@ fn try_parse_table_line(
         return Some(Vec::new());
     }
 
+    if let Some(ActiveTableState::TaskMetricValue {
+        col_count,
+        task_col,
+        metric_col,
+        value_col,
+        last_task,
+    }) = active_table.as_mut()
+        && cells.len() == *col_count
+    {
+        if let Some(ActiveTableState::TaskMetricValue {
+            col_count: new_col_count,
+            task_col: new_task_col,
+            metric_col: new_metric_col,
+            value_col: new_value_col,
+            last_task: new_last_task,
+        }) = try_parse_task_metric_value_header(&cells)
+        {
+            *col_count = new_col_count;
+            *task_col = new_task_col;
+            *metric_col = new_metric_col;
+            *value_col = new_value_col;
+            *last_task = new_last_task;
+            return Some(Vec::new());
+        }
+
+        let raw_task_cell = cells[*task_col].trim();
+        let raw_task = raw_task_cell
+            .strip_prefix("- ")
+            .map(str::trim)
+            .unwrap_or(raw_task_cell);
+        let task_for_row = if !raw_task.is_empty() {
+            let normalized = normalize_table_header(raw_task);
+            if normalized
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            {
+                *last_task = Some(normalized);
+                last_task.as_deref()
+            } else {
+                None
+            }
+        } else {
+            last_task.as_deref()
+        };
+
+        let raw_metric_base = cells[*metric_col]
+            .trim()
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let metric = normalize_table_header(raw_metric_base);
+
+        let mut out = Vec::new();
+        if let Some(task) = task_for_row
+            && !task.is_empty()
+            && !metric.is_empty()
+            && !is_ignored_key(&metric)
+            && let Some(val) = parse_metric_value(cells[*value_col])
+        {
+            let full_name = format!("{task}/{metric}");
+            if is_valid_metric_key(&full_name) {
+                out.push(build_metric(full_name, None, banner_epoch, val));
+            }
+        }
+        return Some(out);
+    }
+
     match active_table.as_ref() {
         Some(ActiveTableState::Ignored { cols }) if cells.len() == *cols => {
             return Some(Vec::new());
@@ -573,6 +728,11 @@ fn try_parse_table_line(
 
     if is_non_metric_2col_header(&cells) {
         *active_table = Some(ActiveTableState::Ignored { cols: cells.len() });
+        return Some(Vec::new());
+    }
+
+    if let Some(task_table) = try_parse_task_metric_value_header(&cells) {
+        *active_table = Some(task_table);
         return Some(Vec::new());
     }
 
@@ -755,6 +915,68 @@ fn is_non_metric_2col_header(cells: &[&str]) -> bool {
             | "info"
     );
     left_is_non_metric || right_is_generic
+}
+
+fn try_parse_task_metric_value_header(cells: &[&str]) -> Option<ActiveTableState> {
+    if cells.len() < 3 {
+        return None;
+    }
+
+    let mut task_col: Option<usize> = None;
+    let mut metric_col: Option<usize> = None;
+    let mut value_col: Option<usize> = None;
+
+    for (idx, &cell) in cells.iter().enumerate() {
+        let label = normalize_header_label(cell);
+        match label.as_str() {
+            "task" | "tasks" => {
+                if task_col.is_some() {
+                    return None;
+                }
+                task_col = Some(idx);
+            }
+            "metric" | "metrics" => {
+                if metric_col.is_some() {
+                    return None;
+                }
+                metric_col = Some(idx);
+            }
+            "value" | "score" => {
+                if value_col.is_some() {
+                    return None;
+                }
+                value_col = Some(idx);
+            }
+            _ => {
+                if !is_valid_task_table_other_header(cell) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(ActiveTableState::TaskMetricValue {
+        col_count: cells.len(),
+        task_col: task_col?,
+        metric_col: metric_col?,
+        value_col: value_col?,
+        last_task: None,
+    })
+}
+
+fn is_valid_task_table_other_header(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() > 32
+        || trimmed.contains('=')
+        || trimmed.contains(':')
+        || parse_metric_value(trimmed).is_some()
+    {
+        return false;
+    }
+    is_valid_header_base(trimmed) || parse_table_header_cell(trimmed).is_some()
 }
 
 fn parse_table_header_row(cells: &[&str]) -> Option<Vec<TableHeaderCol>> {

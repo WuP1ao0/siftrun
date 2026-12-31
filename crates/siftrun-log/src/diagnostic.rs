@@ -177,6 +177,10 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         return LineDiagnosticKind::Normal;
     }
 
+    if trimmed.starts_with("FAILED ") {
+        return LineDiagnosticKind::Fatal;
+    }
+
     let mut preserve = false;
     let mut i = 0;
     let limit = n - 1;
@@ -279,7 +283,17 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'e', b'r') => {
                 if starts_with_ascii_ci(rest, b"error:")
-                    && (i == 0 || (bytes[i - 1] == b' ' && i + 6 < n && bytes[i + 6] == b' '))
+                    && (i == 0
+                        || (bytes[i - 1] == b' ' && i + 6 < n && bytes[i + 6] == b' ')
+                        || matches_compiler_location_before(bytes, i))
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+                if starts_with_ascii_ci(rest, b"error[")
+                    && matches_rustc_error_code_at(bytes, i)
+                    && (i == 0
+                        || bytes[i - 1] == b' '
+                        || matches_compiler_location_before(bytes, i))
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -326,6 +340,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"nccl ")
                     && matches_nccl_fatal_after_prefix(&rest[5..])
                 {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'n', b'i') => {
+                if starts_with_ascii_ci(rest, b"ninja: build stopped") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -432,6 +451,109 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     } else {
         LineDiagnosticKind::Normal
     }
+}
+
+fn matches_compiler_location_before(bytes: &[u8], error_idx: usize) -> bool {
+    let mut pos = error_idx;
+    while pos > 0 && matches!(bytes[pos - 1], b' ' | b'\t') {
+        pos -= 1;
+    }
+    if pos == 0 || bytes[pos - 1] != b':' {
+        return false;
+    }
+    let before_colon = pos - 1;
+    if before_colon == 0 {
+        return false;
+    }
+
+    if bytes[before_colon - 1] == b')' {
+        let mut j = before_colon - 1;
+        let digits_end = j;
+        while j > 0 && bytes[j - 1].is_ascii_digit() {
+            j -= 1;
+        }
+        if j == digits_end || j == 0 {
+            return false;
+        }
+        if bytes[j - 1] == b',' {
+            j -= 1;
+            while j > 0 && matches!(bytes[j - 1], b' ' | b'\t') {
+                j -= 1;
+            }
+            let line_digits_end = j;
+            while j > 0 && bytes[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if j == line_digits_end || j == 0 {
+                return false;
+            }
+        }
+        if bytes[j - 1] != b'(' {
+            return false;
+        }
+        return has_path_token_before(bytes, j - 1);
+    }
+
+    let mut j = before_colon;
+    let first_digits_end = j;
+    while j > 0 && bytes[j - 1].is_ascii_digit() {
+        j -= 1;
+    }
+    if j == first_digits_end || j == 0 || bytes[j - 1] != b':' {
+        return false;
+    }
+    let colon1 = j - 1;
+    if colon1 == 0 {
+        return false;
+    }
+
+    if bytes[colon1 - 1].is_ascii_digit() {
+        let mut k = colon1;
+        while k > 0 && bytes[k - 1].is_ascii_digit() {
+            k -= 1;
+        }
+        if k > 0 && bytes[k - 1] == b':' && has_path_token_before(bytes, k - 1) {
+            return true;
+        }
+    }
+
+    has_path_token_before(bytes, colon1)
+}
+
+fn has_path_token_before(bytes: &[u8], end: usize) -> bool {
+    if end == 0 {
+        return false;
+    }
+    let last = bytes[end - 1];
+    if last.is_ascii_whitespace() || matches!(last, b':' | b'(' | b'[' | b'{' | b',') {
+        return false;
+    }
+    let mut start = end;
+    let mut has_alpha = false;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_whitespace() {
+            break;
+        }
+        if b.is_ascii_alphabetic() {
+            has_alpha = true;
+        }
+        start -= 1;
+    }
+    has_alpha
+}
+
+fn matches_rustc_error_code_at(bytes: &[u8], idx: usize) -> bool {
+    let start = idx + 6;
+    if start >= bytes.len() {
+        return false;
+    }
+    let mut j = start;
+    let max_end = (start + 12).min(bytes.len());
+    while j < max_end && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-')) {
+        j += 1;
+    }
+    j > start && j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b':'
 }
 
 fn matches_nccl_fatal_after_prefix(after_space: &[u8]) -> bool {
