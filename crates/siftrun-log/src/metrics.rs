@@ -60,6 +60,7 @@ impl MetricDedupKey {
 #[derive(Clone, Copy)]
 struct LineFeatures {
     has_table_bar: bool,
+    pipe_count: u8,
     has_box_drawing: bool,
     has_lbrace: bool,
     has_eq_or_colon: bool,
@@ -70,6 +71,7 @@ struct LineFeatures {
 
 fn scan_line_features(bytes: &[u8]) -> LineFeatures {
     let mut bar_count = 0u8;
+    let mut pipe_count = 0u8;
     let mut has_unicode_bar = false;
     let mut has_box_drawing = false;
     let mut has_lbrace = false;
@@ -85,6 +87,9 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
             b'|' => {
                 if bar_count < 2 {
                     bar_count += 1;
+                }
+                if pipe_count < 2 {
+                    pipe_count += 1;
                 }
             }
             0xE2 if i + 2 < n && matches!(bytes[i + 1], 0x94 | 0x95) => {
@@ -112,6 +117,7 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
 
     LineFeatures {
         has_table_bar: bar_count >= 2 || has_unicode_bar,
+        pipe_count,
         has_box_drawing,
         has_lbrace,
         has_eq_or_colon,
@@ -133,6 +139,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     let mut banner_epoch: Option<i64> = None;
     let mut prev_fast_skip_line: Option<&str> = None;
     let mut in_wandb_summary = false;
+    let mut in_sklearn_report = false;
 
     for (line_idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.as_ref().trim();
@@ -143,12 +150,17 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
-        if active_table.is_none() && !in_wandb_summary && prev_fast_skip_line == Some(trimmed) {
+        if active_table.is_none()
+            && !in_wandb_summary
+            && !in_sklearn_report
+            && prev_fast_skip_line == Some(trimmed)
+        {
             continue;
         }
 
         if let Some(wandb_body) = strip_wandb_prefix(trimmed) {
             active_table = None;
+            in_sklearn_report = false;
             if starts_with_ascii_ci(wandb_body.as_bytes(), b"run summary:") {
                 in_wandb_summary = true;
                 prev_fast_skip_line = None;
@@ -176,6 +188,37 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         }
 
         in_wandb_summary = false;
+
+        if is_sklearn_report_header(trimmed) {
+            active_table = None;
+            in_sklearn_report = true;
+            prev_fast_skip_line = None;
+            continue;
+        }
+
+        if in_sklearn_report {
+            match parse_sklearn_report_line(trimmed, banner_epoch) {
+                SklearnReportLine::Aggregate(metrics) => {
+                    for metric in metrics {
+                        push_deduped(
+                            metric,
+                            &mut results,
+                            &mut seen_coord_metrics,
+                            &mut last_uncoord_by_name,
+                        );
+                    }
+                    prev_fast_skip_line = None;
+                    continue;
+                }
+                SklearnReportLine::ClassRow => {
+                    prev_fast_skip_line = None;
+                    continue;
+                }
+                SklearnReportLine::NotReport => {
+                    in_sklearn_report = false;
+                }
+            }
+        }
 
         let feats = scan_line_features(trimmed.as_bytes());
 
@@ -255,6 +298,28 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
+        if feats.pipe_count >= 2
+            && let Some((pipe_metrics, line_epoch)) =
+                try_extract_pipe_kv_line(trimmed, banner_epoch, feats.has_percent)
+        {
+            if pipe_metrics.is_empty()
+                && let Some(ep) = line_epoch
+            {
+                banner_epoch = Some(ep);
+            }
+            let can_skip = !has_conflicting_same_name_uncoord(&pipe_metrics);
+            for metric in pipe_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
         let is_chunk_head_line = line_idx == 0 && lines.len() > 1;
         let (kv_metrics, line_epoch, had_metrics) =
             extract_kv_line(trimmed, banner_epoch, is_chunk_head_line, feats.has_percent);
@@ -319,6 +384,271 @@ fn parse_wandb_summary_metric(body: &str, banner_epoch: Option<i64>) -> Option<E
     }
     let parsed = parse_metric_value(raw_val)?;
     Some(build_metric(key_lower, None, banner_epoch, parsed))
+}
+
+enum SklearnReportLine {
+    Aggregate(Vec<ExtractedMetric>),
+    ClassRow,
+    NotReport,
+}
+
+fn is_sklearn_report_header(trimmed: &str) -> bool {
+    if !matches!(trimmed.as_bytes().first(), Some(b'p' | b'P')) {
+        return false;
+    }
+    let mut tokens = trimmed.split_ascii_whitespace();
+    let Some(t0) = tokens.next() else {
+        return false;
+    };
+    let Some(t1) = tokens.next() else {
+        return false;
+    };
+    let Some(t2) = tokens.next() else {
+        return false;
+    };
+    let Some(t3) = tokens.next() else {
+        return false;
+    };
+    tokens.next().is_none()
+        && t0.eq_ignore_ascii_case("precision")
+        && t1.eq_ignore_ascii_case("recall")
+        && t2.eq_ignore_ascii_case("f1-score")
+        && t3.eq_ignore_ascii_case("support")
+}
+
+fn is_ascii_uint(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) && token.parse::<u64>().is_ok()
+}
+
+fn parse_sklearn_report_line(trimmed: &str, banner_epoch: Option<i64>) -> SklearnReportLine {
+    let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    let n = tokens.len();
+
+    if n == 3
+        && tokens[0].eq_ignore_ascii_case("accuracy")
+        && is_ascii_uint(tokens[2])
+        && let Some(acc) = parse_strict_finite_f64(tokens[1])
+    {
+        return SklearnReportLine::Aggregate(vec![build_metric(
+            "accuracy".to_owned(),
+            None,
+            banner_epoch,
+            ParsedValue::Finite {
+                value: acc,
+                unit: None,
+            },
+        )]);
+    }
+
+    if n == 6
+        && tokens[1].eq_ignore_ascii_case("avg")
+        && is_ascii_uint(tokens[5])
+        && let (Some(precision), Some(recall), Some(f1)) = (
+            parse_strict_finite_f64(tokens[2]),
+            parse_strict_finite_f64(tokens[3]),
+            parse_strict_finite_f64(tokens[4]),
+        )
+    {
+        let prefix = if tokens[0].eq_ignore_ascii_case("macro") {
+            Some("macro_avg")
+        } else if tokens[0].eq_ignore_ascii_case("weighted") {
+            Some("weighted_avg")
+        } else if tokens[0].eq_ignore_ascii_case("micro") {
+            Some("micro_avg")
+        } else {
+            None
+        };
+        if let Some(prefix) = prefix {
+            return SklearnReportLine::Aggregate(vec![
+                build_metric(
+                    format!("{prefix}_precision"),
+                    None,
+                    banner_epoch,
+                    ParsedValue::Finite {
+                        value: precision,
+                        unit: None,
+                    },
+                ),
+                build_metric(
+                    format!("{prefix}_recall"),
+                    None,
+                    banner_epoch,
+                    ParsedValue::Finite {
+                        value: recall,
+                        unit: None,
+                    },
+                ),
+                build_metric(
+                    format!("{prefix}_f1"),
+                    None,
+                    banner_epoch,
+                    ParsedValue::Finite {
+                        value: f1,
+                        unit: None,
+                    },
+                ),
+            ]);
+        }
+    }
+
+    if n >= 5
+        && is_ascii_uint(tokens[n - 1])
+        && parse_strict_finite_f64(tokens[n - 4]).is_some()
+        && parse_strict_finite_f64(tokens[n - 3]).is_some()
+        && parse_strict_finite_f64(tokens[n - 2]).is_some()
+        && !tokens[..n - 4]
+            .iter()
+            .any(|t| t.contains('=') || t.contains('|') || t.contains('{') || t.contains('}'))
+    {
+        return SklearnReportLine::ClassRow;
+    }
+
+    SklearnReportLine::NotReport
+}
+
+fn try_extract_pipe_kv_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+    has_percent: bool,
+) -> Option<(Vec<ExtractedMetric>, Option<i64>)> {
+    if is_system_error_kv_skip_line(line)
+        || starts_with_error_class_prefix(line)
+        || (has_percent && is_incomplete_progress_bar_line(line))
+    {
+        return None;
+    }
+
+    let mut has_multi_word_kv = false;
+    let mut line_step: Option<i64> = None;
+    let mut line_epoch: Option<i64> = None;
+    let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
+
+    for raw_seg in line.split('|') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+
+        if let Some((lhs, rhs)) = split_single_pipe_kv(seg)
+            && let Some(col) = parse_table_header_cell(lhs)
+        {
+            if is_step_key(&col.name) {
+                if let Some(coord) = parse_pipe_coord(rhs) {
+                    line_step = Some(coord);
+                    if is_multi_word_pipe_key(lhs) {
+                        has_multi_word_kv = true;
+                    }
+                    continue;
+                }
+            } else if is_epoch_key(&col.name) {
+                if let Some(coord) = parse_pipe_coord(rhs) {
+                    line_epoch = Some(coord);
+                    if is_multi_word_pipe_key(lhs) {
+                        has_multi_word_kv = true;
+                    }
+                    continue;
+                }
+            } else if let Some(parsed) = parse_pipe_kv_value(rhs, col.default_unit) {
+                if is_multi_word_pipe_key(lhs) {
+                    has_multi_word_kv = true;
+                }
+                if !is_ignored_key(&col.name) && is_valid_metric_key(&col.name) {
+                    raw_pairs.push((col.name, parsed));
+                }
+                continue;
+            }
+        }
+
+        if line_epoch.is_none() {
+            line_epoch = extract_bare_coord(seg, b"epoch");
+        }
+        if line_step.is_none() {
+            line_step = extract_bare_coord(seg, b"step")
+                .or_else(|| extract_bare_coord(seg, b"iteration"))
+                .or_else(|| extract_bare_coord(seg, b"iter"));
+        }
+    }
+
+    if !has_multi_word_kv {
+        return None;
+    }
+
+    let effective_epoch = line_epoch.or(banner_epoch);
+    let mut metrics = Vec::with_capacity(raw_pairs.len());
+    for (name, parsed) in raw_pairs {
+        metrics.push(build_metric(name, line_step, effective_epoch, parsed));
+    }
+
+    Some((metrics, line_epoch))
+}
+
+fn split_single_pipe_kv(seg: &str) -> Option<(&str, &str)> {
+    if seg.contains("://") {
+        return None;
+    }
+    let bytes = seg.as_bytes();
+    let mut sep_idx: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' || b == b'=' {
+            if sep_idx.is_some() {
+                return None;
+            }
+            sep_idx = Some(idx);
+        }
+    }
+    let idx = sep_idx?;
+    let lhs = seg[..idx].trim();
+    let rhs = seg[idx + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    Some((lhs, rhs))
+}
+
+fn is_multi_word_pipe_key(lhs: &str) -> bool {
+    let word_count = lhs.split_ascii_whitespace().count();
+    (2..=5).contains(&word_count)
+}
+
+fn parse_pipe_coord(rhs: &str) -> Option<i64> {
+    let trimmed = rhs.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v_end = scan_value_token_end(trimmed.as_bytes(), 0);
+    let token = trim_value_punctuation(&trimmed[..v_end]);
+    parse_coord_token(token)
+}
+
+fn parse_pipe_kv_value(rhs: &str, default_unit: Option<&'static str>) -> Option<ParsedValue> {
+    let trimmed = rhs.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_metric_value(trim_value_punctuation(trimmed)).or_else(|| {
+        let bytes = trimmed.as_bytes();
+        let v_end = scan_value_token_end(bytes, 0);
+        if v_end == 0 {
+            return None;
+        }
+        if let Some(pm_end) = try_extend_kv_pm_span(trimmed, bytes, 0, v_end) {
+            let pm_raw = trim_value_punctuation(&trimmed[..pm_end]);
+            if let Some(pm_parsed) = parse_metric_value(pm_raw) {
+                return Some(pm_parsed);
+            }
+        }
+        let val_raw = trim_value_punctuation(&trimmed[..v_end]);
+        parse_metric_value(val_raw)
+    })?;
+    Some(match parsed {
+        ParsedValue::Finite { value, unit: None } if default_unit.is_some() => {
+            ParsedValue::Finite {
+                value,
+                unit: default_unit,
+            }
+        }
+        other => other,
+    })
 }
 
 fn has_conflicting_same_name_uncoord(metrics: &[ExtractedMetric]) -> bool {
@@ -1776,7 +2106,9 @@ fn extract_kv_line(
     }
 
     if !raw_pairs.is_empty() && line_step.is_none() {
-        line_step = extract_bare_coord(line, b"step");
+        line_step = extract_bare_coord(line, b"step")
+            .or_else(|| extract_bare_coord(line, b"iteration"))
+            .or_else(|| extract_bare_coord(line, b"iter"));
     }
 
     let effective_epoch = line_epoch.or(banner_epoch);
@@ -2491,6 +2823,7 @@ const IGNORED_KEYS: &[&str] = &[
     "comm_id",
     "commid",
     "config_version",
+    "consumed_samples",
     "cpu",
     "created_at",
     "critical",
@@ -2498,6 +2831,7 @@ const IGNORED_KEYS: &[&str] = &[
     "debug",
     "device",
     "device_id",
+    "elapsed_time_per_iteration",
     "envelope_version",
     "errno",
     "error",
@@ -2510,6 +2844,7 @@ const IGNORED_KEYS: &[&str] = &[
     "fd",
     "file",
     "gid",
+    "global_batch_size",
     "global_rank",
     "gpu",
     "gpu_id",
