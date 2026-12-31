@@ -810,3 +810,111 @@ fn ssh_loopback_enforces_execution_timeout() -> Result<(), Box<dyn Error>> {
         Ok::<(), Box<dyn Error>>(())
     })
 }
+
+#[test]
+fn ssh_loopback_defaults_python_streaming_env_and_honors_overrides() -> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("python_stream_env")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+
+        let default_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_env_default")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "runs".to_owned(),
+            command: vec!["runner".to_owned(), "SIFTRUN_TEST_STREAM_OK".to_owned()],
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let default_sink = Arc::new(RecordingSink::default());
+        let default_outcome = executor
+            .execute(&default_req, CancelToken::new(), default_sink)
+            .await?;
+        assert_eq!(default_outcome.termination, ExecTermination::Completed);
+        assert_eq!(default_outcome.exit_code, Some(0));
+        let default_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record default env command")?;
+        assert!(
+            default_cmd
+                .contains("&& export PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='1' && exec --")
+        );
+
+        let mut override_env = BTreeMap::new();
+        override_env.insert("PYTHONUNBUFFERED".to_owned(), "0".to_owned());
+        override_env.insert("PYTHONIOENCODING".to_owned(), "ascii".to_owned());
+        override_env.insert("CUSTOM_FLAG".to_owned(), "enabled".to_owned());
+        let override_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_env_override")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "runs".to_owned(),
+            command: vec!["runner".to_owned(), "SIFTRUN_TEST_STREAM_OK".to_owned()],
+            env: override_env,
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let override_sink = Arc::new(RecordingSink::default());
+        let override_outcome = executor
+            .execute(&override_req, CancelToken::new(), override_sink)
+            .await?;
+        assert_eq!(override_outcome.termination, ExecTermination::Completed);
+        assert_eq!(override_outcome.exit_code, Some(0));
+        let override_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record override env command")?;
+        assert!(override_cmd.contains(
+            "&& export CUSTOM_FLAG='enabled' PYTHONIOENCODING='ascii' PYTHONUNBUFFERED='0' && exec --"
+        ));
+        assert!(!override_cmd.contains("PYTHONUNBUFFERED='1'"));
+        assert!(!override_cmd.contains("PYTHONIOENCODING='utf-8'"));
+
+        let mut partial_env = BTreeMap::new();
+        partial_env.insert("PYTHONUNBUFFERED".to_owned(), "0".to_owned());
+        let partial_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_env_partial")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "runs".to_owned(),
+            command: vec!["runner".to_owned(), "SIFTRUN_TEST_STREAM_OK".to_owned()],
+            env: partial_env,
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let partial_sink = Arc::new(RecordingSink::default());
+        let partial_outcome = executor
+            .execute(&partial_req, CancelToken::new(), partial_sink)
+            .await?;
+        assert_eq!(partial_outcome.termination, ExecTermination::Completed);
+        assert_eq!(partial_outcome.exit_code, Some(0));
+        let partial_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record partial override env command")?;
+        assert!(
+            partial_cmd
+                .contains("&& export PYTHONIOENCODING='utf-8' PYTHONUNBUFFERED='0' && exec --")
+        );
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}

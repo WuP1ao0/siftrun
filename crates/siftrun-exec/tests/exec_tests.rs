@@ -16,6 +16,7 @@ use siftrun_core::{
 use siftrun_exec::{
     LocalExecutor, build_remote_exec_command, posix_shell_quote, resolve_workspace_cwd,
 };
+use tokio::sync::Notify;
 
 struct TempDirGuard {
     path: PathBuf,
@@ -55,6 +56,7 @@ struct RecordingSink {
     stdout: Mutex<Vec<u8>>,
     stderr: Mutex<Vec<u8>>,
     pids: Mutex<Vec<u32>>,
+    stdout_notify: Notify,
 }
 
 impl RecordingSink {
@@ -97,6 +99,25 @@ impl RecordingSink {
         };
         guard.clone()
     }
+
+    async fn wait_for_stdout_substring(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut notified = pin!(self.stdout_notify.notified());
+            notified.as_mut().enable();
+            if self.stdout_string().contains(needle) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.stdout_string().contains(needle);
+            }
+        }
+    }
 }
 
 impl LogStreamSink for RecordingSink {
@@ -110,6 +131,10 @@ impl LogStreamSink for RecordingSink {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.extend_from_slice(bytes);
+        drop(guard);
+        if stream == LogStream::Stdout {
+            self.stdout_notify.notify_waiters();
+        }
     }
 
     fn on_pid(&self, pid: u32) {
@@ -1187,5 +1212,179 @@ fn ssh_executor_feature_compiles_and_rejects_invalid_profile_cleanly() -> Result
         verifier.verify_host_key("gpu.internal", 22, &known_hosts_file, &server_key_b)?;
     assert!(matches!(decision_mismatch, HostKeyDecision::Reject { .. }));
 
+    Ok(())
+}
+
+fn build_read_two_env_vars_command(key_a: &str, key_b: &str) -> Vec<String> {
+    if let Some(python) = find_python_binary() {
+        return vec![
+            python,
+            "-c".to_owned(),
+            "import os,sys; sys.stdout.write(os.environ.get(sys.argv[1], '') + '|' + os.environ.get(sys.argv[2], ''))"
+                .to_owned(),
+            key_a.to_owned(),
+            key_b.to_owned(),
+        ];
+    }
+
+    #[cfg(unix)]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("printf '%s|%s' \"${{{key_a}}}\" \"${{{key_b}}}\""),
+        ]
+    }
+
+    #[cfg(windows)]
+    {
+        vec![
+            "powershell.exe".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "param($a,$b); [Console]::Out.Write(([Environment]::GetEnvironmentVariable($a) + '|' + [Environment]::GetEnvironmentVariable($b)))"
+                .to_owned(),
+            key_a.to_owned(),
+            key_b.to_owned(),
+        ]
+    }
+}
+
+#[test]
+fn local_executor_defaults_python_streaming_env_and_honors_overrides() -> Result<(), Box<dyn Error>>
+{
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("python_stream_env")?;
+    let executor = LocalExecutor::new();
+    let command = build_read_two_env_vars_command("PYTHONUNBUFFERED", "PYTHONIOENCODING");
+
+    let default_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_env_default")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let default_sink = Arc::new(RecordingSink::default());
+    let default_outcome =
+        rt.block_on(executor.execute(&default_req, CancelToken::new(), default_sink.clone()))?;
+    assert_eq!(default_outcome.termination, ExecTermination::Completed);
+    assert_eq!(default_outcome.exit_code, Some(0));
+    assert_eq!(default_sink.stdout_string(), "1|utf-8");
+
+    let mut full_override_env = BTreeMap::new();
+    full_override_env.insert("PYTHONUNBUFFERED".to_owned(), "0".to_owned());
+    full_override_env.insert("PYTHONIOENCODING".to_owned(), "ascii".to_owned());
+    let override_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_env_override")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: full_override_env,
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let override_sink = Arc::new(RecordingSink::default());
+    let override_outcome =
+        rt.block_on(executor.execute(&override_req, CancelToken::new(), override_sink.clone()))?;
+    assert_eq!(override_outcome.termination, ExecTermination::Completed);
+    assert_eq!(override_outcome.exit_code, Some(0));
+    assert_eq!(override_sink.stdout_string(), "0|ascii");
+
+    let mut partial_override_env = BTreeMap::new();
+    partial_override_env.insert("PYTHONUNBUFFERED".to_owned(), "0".to_owned());
+    let partial_req = ExecRequest {
+        exp_id: ExperimentId::new("exp_env_partial_override")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: command.clone(),
+        env: partial_override_env,
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+    let partial_sink = Arc::new(RecordingSink::default());
+    let partial_outcome =
+        rt.block_on(executor.execute(&partial_req, CancelToken::new(), partial_sink.clone()))?;
+    assert_eq!(partial_outcome.termination, ExecTermination::Completed);
+    assert_eq!(partial_outcome.exit_code, Some(0));
+    assert_eq!(partial_sink.stdout_string(), "0|utf-8");
+
+    #[cfg(windows)]
+    {
+        let mut lower_override_env = BTreeMap::new();
+        lower_override_env.insert("pythonunbuffered".to_owned(), "0".to_owned());
+        lower_override_env.insert("pythonioencoding".to_owned(), "latin-1".to_owned());
+        let lower_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_env_win_case_override")?,
+            workspace_root: workspace.path().to_path_buf(),
+            cwd_rel: ".".to_owned(),
+            command,
+            env: lower_override_env,
+            target: ExecTargetSpec::Local,
+            timeout_secs: 30,
+        };
+        let lower_sink = Arc::new(RecordingSink::default());
+        let lower_outcome =
+            rt.block_on(executor.execute(&lower_req, CancelToken::new(), lower_sink.clone()))?;
+        assert_eq!(lower_outcome.termination, ExecTermination::Completed);
+        assert_eq!(lower_outcome.exit_code, Some(0));
+        assert_eq!(lower_sink.stdout_string(), "0|latin-1");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn local_executor_streams_unflushed_python_output_before_exit() -> Result<(), Box<dyn Error>> {
+    let Some(python) = find_python_binary() else {
+        return Ok(());
+    };
+    let rt = build_test_runtime()?;
+    let workspace = TempDirGuard::new("python_live_stream")?;
+    let expected_marker = "LIVE_UNFLUSHED|1|utf-8|\u{00b1}";
+    let script = "import os, time\nprint(f'LIVE_UNFLUSHED|{os.environ.get(\"PYTHONUNBUFFERED\", \"\")}|{os.environ.get(\"PYTHONIOENCODING\", \"\")}|\\u00b1')\ntime.sleep(30)\n";
+
+    let req = ExecRequest {
+        exp_id: ExperimentId::new("exp_python_live_stream")?,
+        workspace_root: workspace.path().to_path_buf(),
+        cwd_rel: ".".to_owned(),
+        command: vec![python, "-c".to_owned(), script.to_owned()],
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 30,
+    };
+
+    let executor = LocalExecutor::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_for_wait = Arc::clone(&sink);
+    let sink_dyn: Arc<dyn LogStreamSink> = sink.clone();
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+
+    let start = Instant::now();
+    let (outcome, saw_live_line) = rt.block_on(async {
+        let watcher = tokio::spawn(async move {
+            let observed = sink_for_wait
+                .wait_for_stdout_substring(expected_marker, Duration::from_secs(10))
+                .await;
+            trigger.cancel();
+            observed
+        });
+        let exec_res = executor.execute(&req, cancel, sink_dyn).await;
+        let seen_res = watcher.await;
+        (exec_res, seen_res)
+    });
+    let wall = start.elapsed();
+
+    let outcome = outcome?;
+    let saw_live_line = saw_live_line?;
+    assert!(saw_live_line);
+    assert_eq!(outcome.termination, ExecTermination::Cancelled);
+    assert_eq!(outcome.exit_code, None);
+    assert!(wall < Duration::from_secs(10));
+    assert!(sink.stdout_string().contains(expected_marker));
     Ok(())
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
@@ -18,6 +19,8 @@ use tokio::task::JoinHandle;
 use crate::path_guard::resolve_workspace_cwd;
 
 pub const STREAM_READ_BUFFER_BYTES: usize = 65_536;
+pub(crate) const DEFAULT_STREAM_ENV: [(&str, &str); 2] =
+    [("PYTHONUNBUFFERED", "1"), ("PYTHONIOENCODING", "utf-8")];
 const COMPLETED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ABORTED_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -352,6 +355,29 @@ async fn wait_child_or_abort(
     .await
 }
 
+fn env_has_key(env: &BTreeMap<String, String>, target: &str) -> bool {
+    #[cfg(windows)]
+    {
+        env.keys()
+            .any(|existing| existing.eq_ignore_ascii_case(target))
+    }
+    #[cfg(not(windows))]
+    {
+        env.contains_key(target)
+    }
+}
+
+fn apply_default_and_request_env(cmd: &mut Command, request_env: &BTreeMap<String, String>) {
+    for (key, value) in DEFAULT_STREAM_ENV {
+        if !env_has_key(request_env, key) {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in request_env {
+        cmd.env(key, value);
+    }
+}
+
 async fn execute_local(
     request: &ExecRequest,
     cancel: CancelToken,
@@ -377,9 +403,7 @@ async fn execute_local(
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
     configure_process_tree(&mut cmd);
-    for (key, value) in &request.env {
-        cmd.env(key, value);
-    }
+    apply_default_and_request_env(&mut cmd, &request.env);
 
     let start = Instant::now();
     let child = cmd.spawn().map_err(|err| {

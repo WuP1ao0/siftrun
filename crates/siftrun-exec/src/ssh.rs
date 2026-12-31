@@ -14,7 +14,7 @@ use siftrun_core::{
     validate_timeout_secs,
 };
 
-use crate::local::CancelWatch;
+use crate::local::{CancelWatch, DEFAULT_STREAM_ENV};
 use crate::posix::build_remote_exec_command;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -268,6 +268,16 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+fn effective_remote_env(request_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut effective = request_env.clone();
+    for (key, value) in DEFAULT_STREAM_ENV {
+        effective
+            .entry(key.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    effective
+}
+
 async fn execute_ssh(
     executor: &SshExecutor,
     request: &ExecRequest,
@@ -290,10 +300,11 @@ async fn execute_ssh(
         .ok_or_else(|| CoreError::NotFound(format!("ssh profile not found: {profile_name}")))?;
     validate_ssh_profile(profile_name, profile)?;
 
+    let effective_env = effective_remote_env(&request.env);
     let remote_command = build_remote_exec_command(
         &profile.remote_workdir,
         &request.cwd_rel,
-        &request.env,
+        &effective_env,
         &request.command,
     )?;
 
