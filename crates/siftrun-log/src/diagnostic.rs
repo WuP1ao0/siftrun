@@ -1,4 +1,5 @@
 const MAX_FATAL_CONTINUATION_LINES: usize = 12;
+const MAX_TEX_CONTINUATION_LINES: usize = 4;
 
 pub(crate) struct DiagnosticAnalysis {
     pub(crate) has_fatal_trace: bool,
@@ -21,6 +22,9 @@ enum FatalContinuation {
     ExceptionDetail {
         remaining: usize,
         is_validation: bool,
+    },
+    TexError {
+        remaining: usize,
     },
 }
 
@@ -247,6 +251,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
     if trimmed.starts_with("FAILED ")
         || trimmed.starts_with("ERROR collecting ")
         || is_apt_error_prefix(trimmed)
+        || is_latex_fatal_header(trimmed)
         || starts_with_ascii_ci(bytes, b"error:")
         || (starts_with_ascii_ci(bytes, b"error[") && contains_ascii_ci(bytes, b"]:"))
         || starts_with_ascii_ci(bytes, b"could not override ")
@@ -718,6 +723,11 @@ fn fatal_continuation_for_line(line: &str) -> FatalContinuation {
     let body = strip_optional_rank_prefix(line);
     let trimmed = body.trim();
     let bytes = trimmed.as_bytes();
+    if is_latex_fatal_header(trimmed) {
+        return FatalContinuation::TexError {
+            remaining: MAX_TEX_CONTINUATION_LINES,
+        };
+    }
     if contains_cpp_or_compiler_exception_header(bytes) || contains_resolve_package_not_found(bytes)
     {
         return FatalContinuation::ExceptionDetail {
@@ -798,6 +808,33 @@ fn contains_backend_compiler_failed(bytes: &[u8]) -> bool {
         offset = pos + 1;
     }
     false
+}
+
+fn is_latex_fatal_header(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if !bytes.starts_with(b"! ") {
+        return false;
+    }
+    let rest = &bytes[2..];
+    starts_with_ascii_ci(rest, b"undefined control sequence")
+        || starts_with_ascii_ci(rest, b"emergency stop")
+        || starts_with_ascii_ci(rest, b"missing $ inserted")
+        || starts_with_ascii_ci(rest, b"extra }, or forgotten $")
+        || starts_with_ascii_ci(rest, b"misplaced alignment tab")
+        || starts_with_ascii_ci(rest, b"runaway argument")
+        || starts_with_ascii_ci(rest, b"file ended while scanning")
+        || starts_with_ascii_ci(rest, b"too many }'s")
+        || starts_with_ascii_ci(rest, b"latex error:")
+        || (starts_with_ascii_ci(rest, b"package ") && contains_ascii_ci(rest, b" error:"))
+}
+
+fn is_tex_line_pointer(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if !bytes.starts_with(b"l.") {
+        return false;
+    }
+    let digits_end = consume_ascii_digits(bytes, 2);
+    digits_end > 2 && (digits_end == bytes.len() || bytes[digits_end] == b' ')
 }
 
 fn is_apt_error_prefix(trimmed: &str) -> bool {
@@ -909,6 +946,32 @@ fn advance_fatal_continuation(
                 FatalContinuation::ExceptionDetail {
                     remaining: next_remaining,
                     is_validation,
+                }
+            })
+        }
+        FatalContinuation::TexError { remaining } => {
+            if remaining == 0 {
+                return None;
+            }
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let is_tex_context = is_tex_line_pointer(trimmed)
+                || body.starts_with("  ")
+                || body.starts_with('\t')
+                || trimmed.starts_with("<*> ")
+                || trimmed.starts_with("<argument> ")
+                || trimmed.starts_with("<recently read> ");
+            if !is_tex_context {
+                return None;
+            }
+            let next_remaining = remaining - 1;
+            Some(if next_remaining == 0 {
+                FatalContinuation::None
+            } else {
+                FatalContinuation::TexError {
+                    remaining: next_remaining,
                 }
             })
         }

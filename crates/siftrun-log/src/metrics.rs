@@ -1590,7 +1590,9 @@ fn try_extract_pipe_kv_line(
             if let Some(ep) = bc.epoch {
                 line_epoch = Some(ep);
             }
-            if let Some(st) = bc.step {
+            if line_step.is_none()
+                && let Some(st) = bc.step
+            {
                 line_step = Some(st);
             }
             if bc.skip_kv_span.is_some() {
@@ -2917,7 +2919,7 @@ fn try_extract_average_meter_line(
         BracketedCoords::default()
     };
     let mut line_epoch = bracket_coords.epoch;
-    let mut line_step = bracket_coords.step;
+    let mut line_step = extract_bare_coord(line, b"step").or(bracket_coords.step);
     let bytes = line.as_bytes();
     let n = bytes.len();
     let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
@@ -3024,6 +3026,17 @@ fn parse_bracketed_coords(line: &str) -> BracketedCoords {
                     i = after_ep;
                     continue;
                 }
+                if let Some((ep, after_ep)) = parse_plain_coord(bytes, j) {
+                    let k = skip_ascii_hspaces(bytes, after_ep);
+                    if let Some((st, after_st)) = parse_bracket_coord(bytes, k, true) {
+                        line_epoch = Some(ep);
+                        if line_step.is_none() {
+                            line_step = Some(st);
+                        }
+                        i = after_st;
+                        continue;
+                    }
+                }
             } else if starts_with_ascii_ci(rest, b"train")
                 && (i + 5 == n || !is_key_char(bytes[i + 5]))
             {
@@ -3111,9 +3124,10 @@ fn parse_plain_coord(bytes: &[u8], start: usize) -> Option<(i64, usize)> {
     if i == d_start {
         return None;
     }
-    if i < n && bytes[i] == b'/' {
-        let mut den_i = i + 1;
-        let den_start = den_i;
+    let slash_pos = skip_ascii_hspaces(bytes, i);
+    if slash_pos < n && bytes[slash_pos] == b'/' {
+        let den_start = skip_ascii_hspaces(bytes, slash_pos + 1);
+        let mut den_i = den_start;
         while den_i < n && bytes[den_i].is_ascii_digit() {
             den_i += 1;
         }
@@ -4422,9 +4436,8 @@ fn extract_kv_line(
     }
 
     if !raw_pairs.is_empty() && line_step.is_none() {
-        line_step = bracket_coords
-            .step
-            .or_else(|| extract_bare_coord(line, b"step"))
+        line_step = extract_bare_coord(line, b"step")
+            .or(bracket_coords.step)
             .or_else(|| extract_bare_coord(line, b"iteration"))
             .or_else(|| extract_bare_coord(line, b"iter"));
     }
