@@ -85,6 +85,7 @@ pub enum AuditSeverity {
 pub struct AuditFinding {
     pub rule_id: String,
     pub severity: AuditSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     pub summary: String,
 }
@@ -93,10 +94,12 @@ pub struct AuditFinding {
 pub struct AuditSummary {
     pub schema_version: u32,
     pub auditor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auditor_version: Option<String>,
     pub verdict: AuditVerdict,
     pub findings_total: u32,
     pub findings: Vec<AuditFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
     pub duration_ms: u64,
 }

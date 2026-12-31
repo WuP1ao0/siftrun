@@ -205,6 +205,7 @@ fn sample_submit_input(name: &str) -> ExpSubmitInput {
         timeout_secs: Some(60),
         run_audit: Some(true),
         idempotency_key: None,
+        wait_secs: None,
     }
 }
 

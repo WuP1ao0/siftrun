@@ -14,7 +14,9 @@ pub enum EnvelopeStatus {
 pub struct TruncationMeta {
     pub total_bytes: usize,
     pub omitted_items: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_ref: Option<ArtifactRef>,
 }
 

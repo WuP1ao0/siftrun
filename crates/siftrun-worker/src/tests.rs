@@ -75,6 +75,7 @@ fn sample_submit_input(name: &str, idempotency_key: Option<&str>) -> ExpSubmitIn
         timeout_secs: Some(60),
         run_audit: Some(true),
         idempotency_key: idempotency_key.map(str::to_owned),
+        wait_secs: None,
     }
 }
 
@@ -396,6 +397,7 @@ fn cancel_active_experiment_transitions_to_cancelled() -> Result<(), Box<dyn Err
                     action: ControlAction::Cancel,
                     exp_id: Some(submit_data.exp_id.clone()),
                     reason: Some("user_abort".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -485,6 +487,7 @@ fn startup_recover_orphans_marks_stale_running_and_allows_retry() -> Result<(), 
                     action: ControlAction::Retry,
                     exp_id: Some(stale_id.clone()),
                     reason: Some("retry_after_orphan_recovery".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -752,6 +755,7 @@ fn timed_out_execution_and_path_traversal_inputs_are_handled_cleanly() -> Result
                     action: ControlAction::Status,
                     exp_id: Some(exp_id),
                     reason: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -802,6 +806,7 @@ fn control_recover_orphans_action_and_retry_guards_work() -> Result<(), Box<dyn 
                     action: ControlAction::Retry,
                     exp_id: Some(ok_id),
                     reason: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -843,6 +848,7 @@ fn control_recover_orphans_action_and_retry_guards_work() -> Result<(), Box<dyn 
                     action: ControlAction::RecoverOrphans,
                     exp_id: None,
                     reason: Some("manual_scan".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -2344,6 +2350,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                         timeout_secs: Some(60),
                         run_audit: Some(false),
                         idempotency_key: None,
+                        wait_secs: None,
                     },
                 )
                 .await;
@@ -2539,6 +2546,7 @@ fn burst_stream_cancellation_flushes_captured_chunks_metrics_and_bytes_before_ca
                     action: ControlAction::Cancel,
                     exp_id: Some(exp_id.clone()),
                     reason: Some("cancel_during_burst".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -3310,6 +3318,7 @@ fn retry_enforces_require_audit_gate_across_fail_unavailable_and_pass_transition
                     action: ControlAction::Retry,
                     exp_id: Some(submit_data.exp_id.clone()),
                     reason: Some("retry_while_still_failing".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -3365,6 +3374,7 @@ fn retry_enforces_require_audit_gate_across_fail_unavailable_and_pass_transition
                     action: ControlAction::Retry,
                     exp_id: Some(retry_fail_id.clone()),
                     reason: Some("retry_while_unavailable".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -3393,6 +3403,7 @@ fn retry_enforces_require_audit_gate_across_fail_unavailable_and_pass_transition
                     action: ControlAction::Retry,
                     exp_id: Some(retry_fail_id.clone()),
                     reason: Some("retry_after_fix".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -3474,6 +3485,7 @@ fn retry_reaudits_prior_failed_audit_even_when_require_audit_is_false() -> Resul
                     action: ControlAction::Retry,
                     exp_id: Some(first_id),
                     reason: None,
+                    wait_secs: None,
                 },
             )
             .await;

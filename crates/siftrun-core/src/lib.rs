@@ -22,7 +22,7 @@ pub use constants::{
     DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE,
     MAX_ENV_ENTRIES, MAX_ENV_ENTRY_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES,
     MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN, MAX_REASON_LEN, MAX_RECENT_LIMIT, MAX_TIMEOUT_SECS,
-    SQLITE_SCHEMA_VERSION,
+    MAX_WAIT_SECS, SQLITE_SCHEMA_VERSION,
 };
 pub use envelope::{
     BoundedJson, EnvelopeShrinkable, EnvelopeStatus, ResponseEnvelope, ShrinkOutcome,
@@ -49,7 +49,7 @@ pub use store::{
 pub use tools::{
     ControlAction, ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput,
     LogAndMetricsData, LogAndMetricsInput, LogQueryMode, WorkspaceStatusData, WorkspaceStatusInput,
-    decode_seq_cursor, encode_seq_cursor,
+    decode_seq_cursor, encode_seq_cursor, validate_wait_secs,
 };
 
 #[cfg(test)]
@@ -320,5 +320,358 @@ mod tests {
         token.cancel();
         assert!(token.is_cancelled());
         assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[test]
+    fn validate_wait_secs_enforces_bounds() -> Result<(), Box<dyn Error>> {
+        assert_eq!(MAX_WAIT_SECS, 60);
+        assert_eq!(validate_wait_secs(None)?, 0);
+        assert_eq!(validate_wait_secs(Some(0))?, 0);
+        assert_eq!(validate_wait_secs(Some(60))?, 60);
+        let err = validate_wait_secs(Some(61)).err().ok_or("expected error")?;
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn metric_point_view_compact_json_omits_defaults_round_trips_and_saves_bytes()
+    -> Result<(), Box<dyn Error>> {
+        let normal = MetricPointView {
+            name: "loss".to_owned(),
+            step: Some(10),
+            epoch: None,
+            value_f64: Some(0.412),
+            special_value: None,
+            unit: None,
+            is_anomaly: false,
+        };
+        let normal_json = serde_json::to_string(&normal)?;
+        assert!(!normal_json.contains("\"epoch\""));
+        assert!(!normal_json.contains("\"special_value\""));
+        assert!(!normal_json.contains("\"unit\""));
+        assert!(!normal_json.contains("\"is_anomaly\""));
+        let normal_round_trip: MetricPointView = serde_json::from_str(&normal_json)?;
+        assert_eq!(normal_round_trip, normal);
+
+        let anomalous = MetricPointView {
+            name: "grad_norm".to_owned(),
+            step: Some(11),
+            epoch: Some(1),
+            value_f64: None,
+            special_value: Some(MetricSpecialValue::Nan),
+            unit: Some("l2".to_owned()),
+            is_anomaly: true,
+        };
+        let anomalous_json = serde_json::to_string(&anomalous)?;
+        assert!(!anomalous_json.contains("\"value_f64\""));
+        assert!(anomalous_json.contains("\"special_value\":\"nan\""));
+        assert!(anomalous_json.contains("\"unit\":\"l2\""));
+        assert!(anomalous_json.contains("\"is_anomaly\":true"));
+        let anomalous_round_trip: MetricPointView = serde_json::from_str(&anomalous_json)?;
+        assert_eq!(anomalous_round_trip, anomalous);
+
+        let mut points = Vec::with_capacity(20);
+        let mut legacy_entries = Vec::with_capacity(20);
+        for idx in 1..=20i64 {
+            let value = 0.5 + (idx as f64) * 0.01;
+            points.push(MetricPointView {
+                name: "loss".to_owned(),
+                step: Some(idx * 10),
+                epoch: None,
+                value_f64: Some(value),
+                special_value: None,
+                unit: None,
+                is_anomaly: false,
+            });
+            legacy_entries.push(serde_json::json!({
+                "name": "loss",
+                "step": idx * 10,
+                "epoch": serde_json::Value::Null,
+                "value_f64": value,
+                "special_value": serde_json::Value::Null,
+                "unit": serde_json::Value::Null,
+                "is_anomaly": false,
+            }));
+        }
+        let compact_bytes = serde_json::to_string(&points)?.len();
+        let legacy_bytes = serde_json::to_string(&legacy_entries)?.len();
+        let savings_ratio = (legacy_bytes - compact_bytes) as f64 / legacy_bytes as f64;
+        assert!(savings_ratio >= 0.38);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_json_omits_optional_fields_keeps_required_fields_and_round_trips()
+    -> Result<(), Box<dyn Error>> {
+        let finding = AuditFinding {
+            rule_id: "R01".to_owned(),
+            severity: AuditSeverity::Warning,
+            location: None,
+            summary: "warn".to_owned(),
+        };
+        let finding_json = serde_json::to_string(&finding)?;
+        assert!(!finding_json.contains("\"location\""));
+        assert_eq!(
+            serde_json::from_str::<AuditFinding>(&finding_json)?,
+            finding
+        );
+
+        let audit = AuditSummary {
+            schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+            auditor_id: "stub".to_owned(),
+            auditor_version: None,
+            verdict: AuditVerdict::Pass,
+            findings_total: 0,
+            findings: Vec::new(),
+            degraded_reason: None,
+            duration_ms: 5,
+        };
+        let audit_json = serde_json::to_string(&audit)?;
+        assert!(!audit_json.contains("\"auditor_version\""));
+        assert!(!audit_json.contains("\"degraded_reason\""));
+        assert!(audit_json.contains("\"findings\":[]"));
+        assert_eq!(serde_json::from_str::<AuditSummary>(&audit_json)?, audit);
+
+        let meta = TruncationMeta {
+            total_bytes: 5000,
+            omitted_items: 3,
+            next_cursor: None,
+            artifact_ref: None,
+        };
+        let meta_json = serde_json::to_string(&meta)?;
+        assert!(!meta_json.contains("\"next_cursor\""));
+        assert!(!meta_json.contains("\"artifact_ref\""));
+        assert_eq!(serde_json::from_str::<TruncationMeta>(&meta_json)?, meta);
+
+        let exp_id = ExperimentId::new("exp_compact_01")?;
+        let submit = ExpSubmitData {
+            exp_id: exp_id.clone(),
+            status: ExperimentStatus::Queued,
+            deduplicated: false,
+            audit_summary: None,
+            exit_code: None,
+            summary: None,
+            next_hint: "poll".to_owned(),
+        };
+        let submit_json = serde_json::to_string(&submit)?;
+        assert!(submit_json.contains("\"deduplicated\":false"));
+        assert!(!submit_json.contains("\"audit_summary\""));
+        assert!(!submit_json.contains("\"exit_code\""));
+        assert!(!submit_json.contains("\"summary\""));
+        assert_eq!(serde_json::from_str::<ExpSubmitData>(&submit_json)?, submit);
+
+        let control = ExpControlData {
+            action: ControlAction::Status,
+            exp_id: Some(exp_id.clone()),
+            previous_status: None,
+            current_status: Some(ExperimentStatus::Running),
+            new_exp_id: None,
+            exit_code: None,
+            recovered_exp_ids: Vec::new(),
+            audit_summary: None,
+            summary: None,
+        };
+        let control_json = serde_json::to_string(&control)?;
+        assert!(!control_json.contains("\"previous_status\""));
+        assert!(!control_json.contains("\"new_exp_id\""));
+        assert!(!control_json.contains("\"exit_code\""));
+        assert!(!control_json.contains("\"recovered_exp_ids\""));
+        assert!(!control_json.contains("\"audit_summary\""));
+        assert!(!control_json.contains("\"summary\""));
+        assert_eq!(
+            serde_json::from_str::<ExpControlData>(&control_json)?,
+            control
+        );
+
+        let log_data = LogAndMetricsData {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            compression: CompressionStats::from_totals(100, 50, false),
+            log_lines: Vec::new(),
+            metrics: Vec::new(),
+            anomalies_detected: 0,
+            artifact_ref: None,
+        };
+        let log_json = serde_json::to_string(&log_data)?;
+        assert!(log_json.contains("\"log_lines\":[]"));
+        assert!(log_json.contains("\"metrics\":[]"));
+        assert!(!log_json.contains("\"artifact_ref\""));
+        assert_eq!(
+            serde_json::from_str::<LogAndMetricsData>(&log_json)?,
+            log_data
+        );
+
+        let legacy_submit_input = r#"{"name":"run","command":["python"],"cwd_rel":null,"target":{"kind":"local"},"timeout_secs":null,"run_audit":null,"idempotency_key":null}"#;
+        let parsed_submit_input: ExpSubmitInput = serde_json::from_str(legacy_submit_input)?;
+        assert_eq!(parsed_submit_input.wait_secs, None);
+        assert!(!serde_json::to_string(&parsed_submit_input)?.contains("\"wait_secs\""));
+
+        let legacy_control_input = r#"{"action":"status","exp_id":"exp_compact_01","reason":null}"#;
+        let parsed_control_input: ExpControlInput = serde_json::from_str(legacy_control_input)?;
+        assert_eq!(parsed_control_input.wait_secs, None);
+        assert!(!serde_json::to_string(&parsed_control_input)?.contains("\"wait_secs\""));
+        Ok(())
+    }
+
+    #[test]
+    fn exp_submit_and_control_inline_summaries_shrink_within_4096_bytes()
+    -> Result<(), Box<dyn Error>> {
+        let exp_id = ExperimentId::new("exp_inline_shrink")?;
+        let artifact = ArtifactRef::new("artifacts/exp_inline_shrink.raw.log")?;
+        let mut lines = Vec::new();
+        for i in 0..100u64 {
+            lines.push(LogLineView {
+                seq: i + 1,
+                stream: LogStream::Stderr,
+                text: format!("line={i} detail={}", "Y".repeat(90)),
+            });
+        }
+        let mut metrics = Vec::new();
+        for i in 0..30i64 {
+            metrics.push(MetricPointView {
+                name: format!("metric_{i}"),
+                step: Some(i),
+                epoch: Some(1),
+                value_f64: Some(0.1 * i as f64),
+                special_value: None,
+                unit: None,
+                is_anomaly: false,
+            });
+        }
+        let huge_summary = LogAndMetricsData {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            compression: CompressionStats::from_totals(200_000, 18_000, true),
+            log_lines: lines,
+            metrics,
+            anomalies_detected: 0,
+            artifact_ref: Some(artifact.clone()),
+        };
+
+        let submit_data = ExpSubmitData {
+            exp_id: exp_id.clone(),
+            status: ExperimentStatus::Failed,
+            deduplicated: false,
+            audit_summary: None,
+            exit_code: Some(1),
+            summary: Some(huge_summary.clone()),
+            next_hint: "completed; inline summary included".to_owned(),
+        };
+        let submit_bounded =
+            ResponseEnvelope::ok("exp_submit", RequestId::new("req_sub_shrink")?, submit_data)
+                .into_bounded_json();
+        assert!(submit_bounded.len() <= MAX_ENVELOPE_BYTES);
+        let parsed_submit: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_bounded.as_str())?;
+        assert_eq!(parsed_submit.status, EnvelopeStatus::Ok);
+        assert!(parsed_submit.truncated);
+        let submit_meta = parsed_submit
+            .truncation_meta
+            .ok_or("expected submit truncation_meta")?;
+        assert_eq!(submit_meta.artifact_ref, Some(artifact.clone()));
+
+        let control_data = ExpControlData {
+            action: ControlAction::Status,
+            exp_id: Some(exp_id.clone()),
+            previous_status: Some(ExperimentStatus::Running),
+            current_status: Some(ExperimentStatus::Failed),
+            new_exp_id: None,
+            exit_code: Some(1),
+            recovered_exp_ids: Vec::new(),
+            audit_summary: None,
+            summary: Some(huge_summary.clone()),
+        };
+        let control_bounded = ResponseEnvelope::ok(
+            "exp_control",
+            RequestId::new("req_ctl_shrink")?,
+            control_data,
+        )
+        .into_bounded_json();
+        assert!(control_bounded.len() <= MAX_ENVELOPE_BYTES);
+        let parsed_control: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(control_bounded.as_str())?;
+        assert_eq!(parsed_control.status, EnvelopeStatus::Ok);
+        assert!(parsed_control.truncated);
+        let control_meta = parsed_control
+            .truncation_meta
+            .ok_or("expected control truncation_meta")?;
+        assert_eq!(control_meta.artifact_ref, Some(artifact.clone()));
+
+        let mut large_findings = Vec::new();
+        for idx in 0..16u32 {
+            large_findings.push(AuditFinding {
+                rule_id: format!("CRIT_{idx:02}"),
+                severity: AuditSeverity::Critical,
+                location: Some(format!("src/module_{idx}.py:42")),
+                summary: format!("critical issue {idx}: {}", "Z".repeat(260)),
+            });
+        }
+        let heavy_audit = AuditSummary {
+            schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+            auditor_id: "stub".to_owned(),
+            auditor_version: Some("1.0.0".to_owned()),
+            verdict: AuditVerdict::Fail,
+            findings_total: 16,
+            findings: large_findings,
+            degraded_reason: Some("R".repeat(300)),
+            duration_ms: 45,
+        };
+
+        let extreme_submit = ExpSubmitData {
+            exp_id: exp_id.clone(),
+            status: ExperimentStatus::Failed,
+            deduplicated: false,
+            audit_summary: Some(heavy_audit.clone()),
+            exit_code: Some(1),
+            summary: Some(huge_summary.clone()),
+            next_hint: "H".repeat(240),
+        };
+        let extreme_submit_bounded = ResponseEnvelope::ok(
+            "exp_submit",
+            RequestId::new("req_sub_extreme")?,
+            extreme_submit,
+        )
+        .into_bounded_json();
+        assert!(extreme_submit_bounded.len() <= MAX_ENVELOPE_BYTES);
+        let parsed_extreme_submit: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(extreme_submit_bounded.as_str())?;
+        assert_eq!(parsed_extreme_submit.status, EnvelopeStatus::Ok);
+        assert!(parsed_extreme_submit.truncated);
+        assert_eq!(
+            parsed_extreme_submit
+                .truncation_meta
+                .and_then(|m| m.artifact_ref),
+            Some(artifact.clone())
+        );
+
+        let extreme_control = ExpControlData {
+            action: ControlAction::Retry,
+            exp_id: Some(exp_id),
+            previous_status: Some(ExperimentStatus::Failed),
+            current_status: Some(ExperimentStatus::Failed),
+            new_exp_id: Some(ExperimentId::new("exp_inline_retry")?),
+            exit_code: Some(2),
+            recovered_exp_ids: Vec::new(),
+            audit_summary: Some(heavy_audit),
+            summary: Some(huge_summary),
+        };
+        let extreme_control_bounded = ResponseEnvelope::ok(
+            "exp_control",
+            RequestId::new("req_ctl_extreme")?,
+            extreme_control,
+        )
+        .into_bounded_json();
+        assert!(extreme_control_bounded.len() <= MAX_ENVELOPE_BYTES);
+        let parsed_extreme_control: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(extreme_control_bounded.as_str())?;
+        assert_eq!(parsed_extreme_control.status, EnvelopeStatus::Ok);
+        assert!(parsed_extreme_control.truncated);
+        assert_eq!(
+            parsed_extreme_control
+                .truncation_meta
+                .and_then(|m| m.artifact_ref),
+            Some(artifact)
+        );
+        Ok(())
     }
 }

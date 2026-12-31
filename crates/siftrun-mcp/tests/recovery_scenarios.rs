@@ -201,6 +201,7 @@ fn r01_timeout_kill() -> Result<(), Box<dyn Error>> {
                     timeout_secs: Some(1),
                     run_audit: Some(false),
                     idempotency_key: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -241,6 +242,7 @@ fn r02_manual_cancel() -> Result<(), Box<dyn Error>> {
                     timeout_secs: Some(30),
                     run_audit: Some(false),
                     idempotency_key: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -254,6 +256,7 @@ fn r02_manual_cancel() -> Result<(), Box<dyn Error>> {
                     action: ControlAction::Cancel,
                     exp_id: Some(exp_id.clone()),
                     reason: Some("r02_manual_cancel".to_owned()),
+                    wait_secs: None,
                 },
             )
             .await;
@@ -329,6 +332,7 @@ fn r03_crash_orphan_recovery() -> Result<(), Box<dyn Error>> {
                     action: ControlAction::Retry,
                     exp_id: Some(stale_id),
                     reason: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -365,6 +369,7 @@ fn r04_auditor_missing_degrade() -> Result<(), Box<dyn Error>> {
                     timeout_secs: Some(30),
                     run_audit: Some(true),
                     idempotency_key: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -406,6 +411,7 @@ fn r05_auditor_timeout_degrade() -> Result<(), Box<dyn Error>> {
                     timeout_secs: Some(30),
                     run_audit: Some(true),
                     idempotency_key: None,
+                    wait_secs: None,
                 },
             )
             .await;
@@ -450,6 +456,7 @@ fn r06_envelope_overflow_guard() -> Result<(), Box<dyn Error>> {
                     timeout_secs: Some(30),
                     run_audit: Some(true),
                     idempotency_key: None,
+                    wait_secs: None,
                 },
             )
             .await;

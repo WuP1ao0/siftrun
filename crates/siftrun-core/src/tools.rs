@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::audit::{AuditSummary, AuditorStatus};
+use crate::constants::MAX_WAIT_SECS;
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome, truncate_utf8_bytes};
 use crate::error::CoreError;
 use crate::exec::{ExecTargetSpec, LogStream};
@@ -19,6 +20,16 @@ pub fn decode_seq_cursor(cursor: &str) -> Result<u64, CoreError> {
         .ok_or_else(|| CoreError::InvalidInput(format!("invalid cursor format: {cursor}")))?;
     rest.parse::<u64>()
         .map_err(|_| CoreError::InvalidInput(format!("invalid cursor sequence: {cursor}")))
+}
+
+pub fn validate_wait_secs(wait_secs: Option<u64>) -> Result<u64, CoreError> {
+    let secs = wait_secs.unwrap_or(0);
+    if secs > MAX_WAIT_SECS {
+        return Err(CoreError::InvalidInput(format!(
+            "wait_secs {secs} must be within 0..={MAX_WAIT_SECS}"
+        )));
+    }
+    Ok(secs)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,19 +71,29 @@ pub struct ExpSubmitInput {
     pub timeout_secs: Option<u64>,
     pub run_audit: Option<bool>,
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExpSubmitData {
     pub exp_id: ExperimentId,
     pub status: ExperimentStatus,
     pub deduplicated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_summary: Option<AuditSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<LogAndMetricsData>,
     pub next_hint: String,
 }
 
 impl EnvelopeShrinkable for ExpSubmitData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
+        if let Some(outcome) = shrink_inline_summary(&mut self.summary) {
+            return Some(outcome);
+        }
         if let Some(summary) = self.audit_summary.as_mut()
             && let Some(outcome) = shrink_audit_summary(summary)
         {
@@ -87,6 +108,12 @@ impl EnvelopeShrinkable for ExpSubmitData {
             });
         }
         None
+    }
+
+    fn artifact_ref(&self) -> Option<ArtifactRef> {
+        self.summary
+            .as_ref()
+            .and_then(|summary| summary.artifact_ref.clone())
     }
 }
 
@@ -104,22 +131,36 @@ pub struct ExpControlInput {
     pub action: ControlAction,
     pub exp_id: Option<ExperimentId>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExpControlData {
     pub action: ControlAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exp_id: Option<ExperimentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_status: Option<ExperimentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_status: Option<ExperimentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_exp_id: Option<ExperimentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_exp_ids: Vec<ExperimentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_summary: Option<AuditSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<LogAndMetricsData>,
 }
 
 impl EnvelopeShrinkable for ExpControlData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
+        if let Some(outcome) = shrink_inline_summary(&mut self.summary) {
+            return Some(outcome);
+        }
         if self.recovered_exp_ids.pop().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
@@ -131,6 +172,12 @@ impl EnvelopeShrinkable for ExpControlData {
             return shrink_audit_summary(summary);
         }
         None
+    }
+
+    fn artifact_ref(&self) -> Option<ArtifactRef> {
+        self.summary
+            .as_ref()
+            .and_then(|summary| summary.artifact_ref.clone())
     }
 }
 
@@ -162,6 +209,7 @@ pub struct LogAndMetricsData {
     pub log_lines: Vec<LogLineView>,
     pub metrics: Vec<MetricPointView>,
     pub anomalies_detected: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_ref: Option<ArtifactRef>,
 }
 
@@ -192,6 +240,22 @@ impl EnvelopeShrinkable for LogAndMetricsData {
     fn artifact_ref(&self) -> Option<ArtifactRef> {
         self.artifact_ref.clone()
     }
+}
+
+fn shrink_inline_summary(summary: &mut Option<LogAndMetricsData>) -> Option<ShrinkOutcome> {
+    if let Some(inner) = summary.as_mut() {
+        if let Some(outcome) = inner.shrink_step() {
+            return Some(outcome);
+        }
+        let artifact_ref = inner.artifact_ref.clone();
+        *summary = None;
+        return Some(ShrinkOutcome {
+            omitted_delta: 1,
+            next_cursor: None,
+            artifact_ref,
+        });
+    }
+    None
 }
 
 fn shrink_audit_summary(summary: &mut AuditSummary) -> Option<ShrinkOutcome> {

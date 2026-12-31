@@ -149,13 +149,23 @@ pub struct LogLineView {
     pub text: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MetricPointView {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_f64: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub special_value: Option<MetricSpecialValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_anomaly: bool,
 }

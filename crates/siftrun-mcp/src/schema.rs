@@ -89,6 +89,7 @@ impl From<ExpSubmitArgs> for ExpSubmitInput {
             timeout_secs: args.timeout_secs,
             run_audit: args.run_audit,
             idempotency_key: args.idempotency_key,
+            wait_secs: None,
         }
     }
 }
@@ -138,6 +139,7 @@ impl TryFrom<ExpControlArgs> for ExpControlInput {
             action: args.action.into(),
             exp_id,
             reason: args.reason,
+            wait_secs: None,
         })
     }
 }

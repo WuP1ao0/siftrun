@@ -506,6 +506,8 @@ impl WorkerRuntime {
                     status: existing.status,
                     deduplicated: true,
                     audit_summary,
+                    exit_code: None,
+                    summary: None,
                     next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
                 },
                 false,
@@ -556,6 +558,8 @@ impl WorkerRuntime {
                             status: existing.status,
                             deduplicated: true,
                             audit_summary: existing_audit,
+                            exit_code: None,
+                            summary: None,
                             next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
                         },
                         false,
@@ -586,6 +590,8 @@ impl WorkerRuntime {
                     status: failed_record.status,
                     deduplicated: false,
                     audit_summary,
+                    exit_code: None,
+                    summary: None,
                     next_hint: "inspect audit_summary findings before retrying".to_owned(),
                 },
                 true,
@@ -600,6 +606,8 @@ impl WorkerRuntime {
                 status: record.status,
                 deduplicated: false,
                 audit_summary,
+                exit_code: None,
+                summary: None,
                 next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
             },
             degraded,
@@ -722,6 +730,7 @@ impl WorkerRuntime {
                         exit_code: record.exit_code,
                         recovered_exp_ids: Vec::new(),
                         audit_summary,
+                        summary: None,
                     },
                     false,
                 ))
@@ -776,6 +785,7 @@ impl WorkerRuntime {
                         exit_code: None,
                         recovered_exp_ids: recovered,
                         audit_summary: None,
+                        summary: None,
                     },
                     false,
                 ))
@@ -850,6 +860,7 @@ impl WorkerRuntime {
             exit_code: current.exit_code,
             recovered_exp_ids: Vec::new(),
             audit_summary,
+            summary: None,
         })
     }
 
@@ -930,6 +941,7 @@ impl WorkerRuntime {
                     exit_code: None,
                     recovered_exp_ids: Vec::new(),
                     audit_summary,
+                    summary: None,
                 },
                 true,
             ));
@@ -947,6 +959,7 @@ impl WorkerRuntime {
                 exit_code: None,
                 recovered_exp_ids: Vec::new(),
                 audit_summary,
+                summary: None,
             },
             degraded,
         ))
