@@ -782,3 +782,127 @@ fn worker_runtime_with_fake_worker_entry_handles_pass_and_fail_verdicts()
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+#[test]
+fn manusift_deduplicates_singular_plural_risk_flags_and_sorts_severity_before_clamping()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempDirGuard::new("dedup_and_sort")?;
+        let audit_tmp = temp.path.join("audit_tmp");
+        std::fs::create_dir_all(&audit_tmp)?;
+
+        let dedup_json = r#"{
+            "ok": true,
+            "result": {
+                "portability_hazards": [
+                    {"kind": "hardcoded_path", "file": "models/attention.py", "line": 2, "detail": "hardcoded /scratch/lab/base_v2.pt"},
+                    {"kind": "absolute_path", "file": "train.py", "line": 10, "detail": "absolute checkpoint path"}
+                ],
+                "undeclared_imports": ["einops"],
+                "risk_flags": [
+                    "no_lockfile",
+                    "hardcoded_paths",
+                    "absolute_paths",
+                    "missing_dependency_manifest",
+                    "undeclared_imports",
+                    "unpinned_deps",
+                    "unpinned_dep"
+                ]
+            }
+        }"#;
+        let dedup_fixture = temp.path.join("dedup_resp.json");
+        std::fs::write(&dedup_fixture, dedup_json)?;
+        let dedup_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_dedup",
+            Some(&dedup_fixture),
+            None,
+            None,
+            0,
+        )?;
+
+        let adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&dedup_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let request = AuditRequest {
+            workspace_root: temp.path.clone(),
+            target_paths: vec![temp.path.clone()],
+            mode: AuditMode::DeterministicStatic,
+            timeout_ms: 5_000,
+        };
+        let summary = adapter.audit(&request).await?;
+        assert_eq!(summary.verdict, AuditVerdict::Warn);
+        let rule_ids: Vec<&str> = summary
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        assert!(rule_ids.contains(&"portability.hardcoded_path"));
+        assert!(!rule_ids.contains(&"risk_flag.hardcoded_paths"));
+        assert!(rule_ids.contains(&"portability.absolute_path"));
+        assert!(!rule_ids.contains(&"risk_flag.absolute_paths"));
+        assert!(!rule_ids.contains(&"risk_flag.undeclared_imports"));
+        assert!(rule_ids.contains(&"risk_flag.unpinned_deps"));
+        assert!(!rule_ids.contains(&"risk_flag.unpinned_dep"));
+        assert_eq!(
+            rule_ids,
+            vec![
+                "portability.hardcoded_path",
+                "portability.absolute_path",
+                "dependency.undeclared_import",
+                "risk_flag.unpinned_deps",
+                "risk_flag.no_lockfile",
+                "risk_flag.missing_dependency_manifest",
+            ]
+        );
+        assert_eq!(summary.findings_total, 6);
+        for pair in summary.findings.windows(2) {
+            assert!(pair[0].severity >= pair[1].severity);
+        }
+
+        let mut escalations = Vec::new();
+        for idx in 0..17u32 {
+            escalations.push(format!(
+                r#"{{"code":"NON_BLOCKING_{idx:02}","blocking":false,"gate":"repro","question":"warn {idx}"}}"#
+            ));
+        }
+        escalations.push(
+            r#"{"code":"LATE_CRITICAL_LEAKAGE","blocking":true,"gate":"integrity","question":"late blocking leakage"}"#
+                .to_owned(),
+        );
+        let late_crit_json = format!(
+            r#"{{
+                "ok": true,
+                "result": {{
+                    "escalations": [{}],
+                    "risk_flags": ["no_lockfile", "missing_dependency_manifest"]
+                }}
+            }}"#,
+            escalations.join(",")
+        );
+        let late_crit_fixture = temp.path.join("late_crit_resp.json");
+        std::fs::write(&late_crit_fixture, late_crit_json)?;
+        let late_crit_bin = create_fake_worker_entry_script(
+            &temp.path,
+            "fake_worker_late_crit",
+            Some(&late_crit_fixture),
+            None,
+            None,
+            0,
+        )?;
+
+        let late_adapter = ManuSiftAdapter::new(
+            ManuSiftAdapterConfig::new(&late_crit_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+        );
+        let late_summary = late_adapter.audit(&request).await?;
+        assert_eq!(late_summary.verdict, AuditVerdict::Fail);
+        assert_eq!(late_summary.findings_total, 20);
+        assert_eq!(late_summary.findings.len(), MAX_AUDIT_FINDINGS_INLINE);
+        assert_eq!(late_summary.findings[0].severity, AuditSeverity::Critical);
+        assert_eq!(late_summary.findings[0].rule_id, "LATE_CRITICAL_LEAKAGE");
+        assert_eq!(late_summary.findings[1].rule_id, "NON_BLOCKING_00");
+        assert_eq!(late_summary.findings[15].rule_id, "NON_BLOCKING_14");
+        assert_eq!(count_dir_entries(&audit_tmp)?, 0);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}

@@ -16,6 +16,7 @@ const SUMMARY_MIN_DIAGNOSTIC_LOG_BUDGET_BYTES: usize = 1_400;
 const SUMMARY_MIN_FALLBACK_LINE_BYTES: usize = 96;
 const SUMMARY_FATAL_LINE_MAX_BYTES: usize = 512;
 const SUMMARY_CONTEXT_LINE_MAX_BYTES: usize = 256;
+const SUMMARY_MAX_BENIGN_WARNING_LINES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryLineTier {
@@ -24,6 +25,28 @@ enum SummaryLineTier {
     OtherStderr,
     AnomalyStdout,
     ContextStdout,
+    WarningStderr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistilledPriority {
+    ExceptionOrConnector = 0,
+    UserFrameFile = 1,
+    UserFrameSource = 2,
+    InnermostFrameFile = 3,
+    InnermostFrameSource = 4,
+    HeaderOrOmission = 5,
+    Other = 6,
+}
+
+struct DistilledLine {
+    view: LogLineView,
+    priority: u8,
+}
+
+struct FrameGroup {
+    lines: Vec<LogLineView>,
+    is_library: bool,
 }
 
 pub(crate) struct SummaryAssemblyInput<'a> {
@@ -213,6 +236,7 @@ struct TieredSummaryLines {
     other_stderr: Vec<LogLineView>,
     anomaly_stdout: Vec<LogLineView>,
     context_stdout: Vec<LogLineView>,
+    warning_stderr: Vec<LogLineView>,
 }
 
 fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
@@ -222,6 +246,7 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
         other_stderr: Vec::new(),
         anomaly_stdout: Vec::new(),
         context_stdout: Vec::new(),
+        warning_stderr: Vec::new(),
     };
 
     for chunk in chunks {
@@ -229,9 +254,11 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
             continue;
         }
         let mut in_traceback = false;
+        let mut prev_was_benign_stderr_warning = false;
         for raw_line in chunk.content_text.lines() {
             if raw_line.trim().is_empty() {
                 in_traceback = false;
+                prev_was_benign_stderr_warning = false;
                 continue;
             }
             let starts_tb = is_traceback_header(raw_line);
@@ -253,14 +280,31 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                 direct_fatal
             };
 
-            let tier = classify_line_tier(chunk.stream, chunk.has_fatal_trace, is_fatal, raw_line);
+            let is_benign_warning = if chunk.stream == LogStream::Stderr && !is_fatal {
+                is_benign_stderr_warning_line(raw_line)
+                    || (prev_was_benign_stderr_warning
+                        && (is_repeated_marker_line(raw_line)
+                            || raw_line.starts_with("  ")
+                            || raw_line.starts_with('\t')))
+            } else {
+                false
+            };
+            prev_was_benign_stderr_warning = is_benign_warning;
+
+            let tier = classify_line_tier(
+                chunk.stream,
+                chunk.has_fatal_trace,
+                is_fatal,
+                is_benign_warning,
+                raw_line,
+            );
             let max_line_bytes = match tier {
                 SummaryLineTier::FatalStderr
                 | SummaryLineTier::FatalStdoutOrChunk
                 | SummaryLineTier::OtherStderr => SUMMARY_FATAL_LINE_MAX_BYTES,
-                SummaryLineTier::AnomalyStdout | SummaryLineTier::ContextStdout => {
-                    SUMMARY_CONTEXT_LINE_MAX_BYTES
-                }
+                SummaryLineTier::AnomalyStdout
+                | SummaryLineTier::ContextStdout
+                | SummaryLineTier::WarningStderr => SUMMARY_CONTEXT_LINE_MAX_BYTES,
             };
             let view = LogLineView {
                 seq: chunk.seq,
@@ -273,6 +317,7 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                 SummaryLineTier::OtherStderr => tiered.other_stderr.push(view),
                 SummaryLineTier::AnomalyStdout => tiered.anomaly_stdout.push(view),
                 SummaryLineTier::ContextStdout => tiered.context_stdout.push(view),
+                SummaryLineTier::WarningStderr => tiered.warning_stderr.push(view),
             }
         }
     }
@@ -284,11 +329,16 @@ fn classify_line_tier(
     stream: LogStream,
     chunk_has_fatal_trace: bool,
     is_fatal: bool,
+    is_benign_warning: bool,
     line: &str,
 ) -> SummaryLineTier {
     if stream == LogStream::Stderr && is_fatal {
         SummaryLineTier::FatalStderr
-    } else if is_fatal || chunk_has_fatal_trace {
+    } else if is_fatal {
+        SummaryLineTier::FatalStdoutOrChunk
+    } else if stream == LogStream::Stderr && is_benign_warning {
+        SummaryLineTier::WarningStderr
+    } else if chunk_has_fatal_trace {
         SummaryLineTier::FatalStdoutOrChunk
     } else if stream == LogStream::Stderr {
         SummaryLineTier::OtherStderr
@@ -319,7 +369,7 @@ fn select_summary_log_lines(
         (tiered.context_stdout, false),
     ];
 
-    for (bucket, allow_fallback_truncate) in buckets {
+    for (bucket, is_fatal_bucket) in buckets {
         if selected.len() >= max_lines || used_bytes >= byte_budget {
             break;
         }
@@ -329,11 +379,72 @@ fn select_summary_log_lines(
             bucket,
             max_lines,
             byte_budget,
-            allow_fallback_truncate,
+            is_fatal_bucket,
+        );
+    }
+
+    if !tiered.warning_stderr.is_empty() && selected.len() < max_lines && used_bytes < byte_budget {
+        let warning_max_lines = if selected.is_empty() {
+            max_lines
+        } else {
+            max_lines.min(
+                selected
+                    .len()
+                    .saturating_add(SUMMARY_MAX_BENIGN_WARNING_LINES),
+            )
+        };
+        append_tier_bucket(
+            &mut selected,
+            &mut used_bytes,
+            tiered.warning_stderr,
+            warning_max_lines,
+            byte_budget,
+            false,
         );
     }
 
     selected
+}
+
+fn total_serialized_bucket_bytes(costs: &[usize], existing_offset: usize) -> usize {
+    costs.iter().enumerate().fold(0usize, |acc, (idx, &cost)| {
+        let sep = usize::from(idx > 0 || existing_offset > 0);
+        acc.saturating_add(cost).saturating_add(sep)
+    })
+}
+
+fn append_fallback_truncated_last(
+    selected: &mut Vec<LogLineView>,
+    used_bytes: &mut usize,
+    last: Option<&LogLineView>,
+    rem_bytes: usize,
+    existing_offset: usize,
+) {
+    if rem_bytes < SUMMARY_MIN_FALLBACK_LINE_BYTES {
+        return;
+    }
+    let Some(last) = last else {
+        return;
+    };
+    let sep = existing_offset;
+    let overhead = serialized_line_bytes(&LogLineView {
+        seq: last.seq,
+        stream: last.stream,
+        text: String::new(),
+    });
+    let text_cap = rem_bytes.saturating_sub(overhead + sep);
+    if text_cap >= 16 {
+        let clipped = LogLineView {
+            seq: last.seq,
+            stream: last.stream,
+            text: truncate_utf8_bytes(&last.text, text_cap),
+        };
+        let clipped_cost = serialized_line_bytes(&clipped).saturating_add(sep);
+        if clipped_cost <= rem_bytes {
+            selected.push(clipped);
+            *used_bytes = used_bytes.saturating_add(clipped_cost);
+        }
+    }
 }
 
 fn append_tier_bucket(
@@ -342,7 +453,7 @@ fn append_tier_bucket(
     bucket: Vec<LogLineView>,
     max_lines: usize,
     byte_budget: usize,
-    allow_fallback_truncate: bool,
+    is_fatal_bucket: bool,
 ) {
     if bucket.is_empty() {
         return;
@@ -356,14 +467,47 @@ fn append_tier_bucket(
 
     let costs: Vec<usize> = bucket.iter().map(serialized_line_bytes).collect();
     let existing_offset = usize::from(!selected.is_empty());
-    let full_bucket_bytes = costs.iter().enumerate().fold(0usize, |acc, (idx, &cost)| {
-        let sep = usize::from(idx > 0 || existing_offset > 0);
-        acc.saturating_add(cost).saturating_add(sep)
-    });
+    let full_bucket_bytes = total_serialized_bucket_bytes(&costs, existing_offset);
 
     if bucket.len() <= rem_lines && full_bucket_bytes <= rem_bytes {
         selected.extend(bucket);
         *used_bytes = used_bytes.saturating_add(full_bucket_bytes);
+        return;
+    }
+
+    if is_fatal_bucket && bucket_has_python_frames(&bucket) {
+        let distilled = distill_fatal_bucket(&bucket);
+        let distilled_costs: Vec<usize> = distilled
+            .iter()
+            .map(|item| serialized_line_bytes(&item.view))
+            .collect();
+        let distilled_bytes = total_serialized_bucket_bytes(&distilled_costs, existing_offset);
+        if distilled.len() <= rem_lines && distilled_bytes <= rem_bytes {
+            selected.extend(distilled.into_iter().map(|item| item.view));
+            *used_bytes = used_bytes.saturating_add(distilled_bytes);
+            return;
+        }
+
+        let (picked_views, picked_bytes) = select_distilled_within_budget(
+            distilled,
+            &distilled_costs,
+            rem_lines,
+            rem_bytes,
+            existing_offset,
+        );
+        if !picked_views.is_empty() {
+            selected.extend(picked_views);
+            *used_bytes = used_bytes.saturating_add(picked_bytes);
+            return;
+        }
+
+        append_fallback_truncated_last(
+            selected,
+            used_bytes,
+            bucket.last(),
+            rem_bytes,
+            existing_offset,
+        );
         return;
     }
 
@@ -383,30 +527,14 @@ fn append_tier_bucket(
         }
     }
 
-    if tail_indices.is_empty()
-        && allow_fallback_truncate
-        && rem_bytes >= SUMMARY_MIN_FALLBACK_LINE_BYTES
-        && let Some(last) = bucket.last()
-    {
-        let sep = existing_offset;
-        let overhead = serialized_line_bytes(&LogLineView {
-            seq: last.seq,
-            stream: last.stream,
-            text: String::new(),
-        });
-        let text_cap = rem_bytes.saturating_sub(overhead + sep);
-        if text_cap >= 16 {
-            let clipped = LogLineView {
-                seq: last.seq,
-                stream: last.stream,
-                text: truncate_utf8_bytes(&last.text, text_cap),
-            };
-            let clipped_cost = serialized_line_bytes(&clipped).saturating_add(sep);
-            if clipped_cost <= rem_bytes {
-                selected.push(clipped);
-                *used_bytes = used_bytes.saturating_add(clipped_cost);
-            }
-        }
+    if tail_indices.is_empty() && is_fatal_bucket {
+        append_fallback_truncated_last(
+            selected,
+            used_bytes,
+            bucket.last(),
+            rem_bytes,
+            existing_offset,
+        );
         return;
     }
 
@@ -418,6 +546,252 @@ fn append_tier_bucket(
         }
     }
     *used_bytes = used_bytes.saturating_add(tail_bytes);
+}
+
+fn bucket_has_python_frames(bucket: &[LogLineView]) -> bool {
+    bucket
+        .iter()
+        .any(|line| is_python_frame_file_line(&line.text))
+}
+
+fn is_python_frame_file_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("File \"")
+        && let Some(end_quote) = rest.find('"')
+    {
+        return rest[end_quote + 1..].starts_with(", line ");
+    }
+    false
+}
+
+fn extract_python_frame_path(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("File \"")?;
+    let end_quote = rest.find('"')?;
+    Some(&rest[..end_quote])
+}
+
+fn is_library_frame_line(line: &str) -> bool {
+    let Some(path) = extract_python_frame_path(line) else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    const LIBRARY_PATH_MARKERS: [&str; 9] = [
+        "site-packages/",
+        "site-packages\\",
+        "dist-packages/",
+        "dist-packages\\",
+        "/lib/python",
+        "\\lib\\python",
+        "<frozen ",
+        "importlib._bootstrap",
+        "runpy.py",
+    ];
+    LIBRARY_PATH_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn is_caret_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed.chars().all(|c| c == '~' || c == '^' || c == ' ')
+}
+
+fn is_python_frame_continuation(line: &str) -> bool {
+    if is_python_frame_file_line(line) || is_traceback_header(line) {
+        return false;
+    }
+    if line.trim().is_empty() {
+        return false;
+    }
+    is_caret_line(line) || line.starts_with("    ") || line.starts_with('\t')
+}
+
+fn is_chained_exception_connector(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("During handling of the above exception")
+        || trimmed.starts_with("The above exception was the direct cause")
+        || trimmed.starts_with("Caused by:")
+}
+
+fn classify_non_frame_priority(line: &str) -> u8 {
+    if is_chained_exception_connector(line) {
+        DistilledPriority::ExceptionOrConnector as u8
+    } else if is_traceback_header(line) {
+        DistilledPriority::HeaderOrOmission as u8
+    } else if is_fatal_diagnostic_line(line) {
+        DistilledPriority::ExceptionOrConnector as u8
+    } else {
+        DistilledPriority::Other as u8
+    }
+}
+
+fn flush_pending_frames(pending: &mut Vec<FrameGroup>, out: &mut Vec<DistilledLine>) {
+    if pending.is_empty() {
+        return;
+    }
+    let last_idx = pending.len() - 1;
+    let mut omitted_count = 0usize;
+    let mut first_omitted_meta: Option<(u64, LogStream)> = None;
+
+    for (idx, group) in pending.drain(..).enumerate() {
+        let is_innermost = idx == last_idx;
+        let keep = !group.is_library || is_innermost;
+        if keep {
+            if omitted_count > 0
+                && let Some((seq, stream)) = first_omitted_meta.take()
+            {
+                let plural = if omitted_count == 1 { "" } else { "s" };
+                out.push(DistilledLine {
+                    view: LogLineView {
+                        seq,
+                        stream,
+                        text: format!("[... {omitted_count} library frame{plural} omitted ...]"),
+                    },
+                    priority: DistilledPriority::HeaderOrOmission as u8,
+                });
+                omitted_count = 0;
+            }
+            let (file_prio, source_prio) = if !group.is_library {
+                (
+                    DistilledPriority::UserFrameFile as u8,
+                    DistilledPriority::UserFrameSource as u8,
+                )
+            } else {
+                (
+                    DistilledPriority::InnermostFrameFile as u8,
+                    DistilledPriority::InnermostFrameSource as u8,
+                )
+            };
+            for (line_idx, view) in group.lines.into_iter().enumerate() {
+                let priority = if line_idx == 0 {
+                    file_prio
+                } else if is_caret_line(&view.text) {
+                    DistilledPriority::Other as u8
+                } else {
+                    source_prio
+                };
+                out.push(DistilledLine { view, priority });
+            }
+        } else {
+            if omitted_count == 0
+                && let Some(first) = group.lines.first()
+            {
+                first_omitted_meta = Some((first.seq, first.stream));
+            }
+            omitted_count = omitted_count.saturating_add(1);
+        }
+    }
+}
+
+fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
+    let mut i = 0usize;
+    let mut pending_frames: Vec<FrameGroup> = Vec::new();
+    let mut out: Vec<DistilledLine> = Vec::new();
+
+    while i < bucket.len() {
+        if is_python_frame_file_line(&bucket[i].text) {
+            let is_library = is_library_frame_line(&bucket[i].text);
+            let mut group_lines = vec![bucket[i].clone()];
+            i += 1;
+            while i < bucket.len() && is_python_frame_continuation(&bucket[i].text) {
+                group_lines.push(bucket[i].clone());
+                i += 1;
+            }
+            pending_frames.push(FrameGroup {
+                lines: group_lines,
+                is_library,
+            });
+        } else {
+            flush_pending_frames(&mut pending_frames, &mut out);
+            let view = bucket[i].clone();
+            let priority = classify_non_frame_priority(&view.text);
+            out.push(DistilledLine { view, priority });
+            i += 1;
+        }
+    }
+    flush_pending_frames(&mut pending_frames, &mut out);
+    out
+}
+
+fn select_distilled_within_budget(
+    distilled: Vec<DistilledLine>,
+    costs: &[usize],
+    rem_lines: usize,
+    rem_bytes: usize,
+    existing_offset: usize,
+) -> (Vec<LogLineView>, usize) {
+    let mut chosen = vec![false; distilled.len()];
+    let mut chosen_count = 0usize;
+    let mut chosen_bytes = 0usize;
+
+    for target_prio in 0..=6u8 {
+        if chosen_count >= rem_lines {
+            break;
+        }
+        for idx in (0..distilled.len()).rev() {
+            if chosen_count >= rem_lines {
+                break;
+            }
+            if chosen[idx] || distilled[idx].priority != target_prio {
+                continue;
+            }
+            let sep = usize::from(chosen_count > 0 || existing_offset > 0);
+            let needed = costs[idx].saturating_add(sep);
+            if chosen_bytes.saturating_add(needed) <= rem_bytes {
+                chosen[idx] = true;
+                chosen_count = chosen_count.saturating_add(1);
+                chosen_bytes = chosen_bytes.saturating_add(needed);
+            }
+        }
+    }
+
+    let mut picked = Vec::with_capacity(chosen_count);
+    for (idx, item) in distilled.into_iter().enumerate() {
+        if chosen[idx] {
+            picked.push(item.view);
+        }
+    }
+    (picked, chosen_bytes)
+}
+
+fn is_benign_stderr_warning_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("warnings.warn(") || trimmed.contains("warnings.warn(") {
+        return true;
+    }
+    const WARNING_MARKERS: [&str; 5] = [
+        "UserWarning",
+        "FutureWarning",
+        "DeprecationWarning",
+        "PendingDeprecationWarning",
+        "RuntimeWarning",
+    ];
+    for marker in WARNING_MARKERS {
+        if let Some(pos) = trimmed.find(marker) {
+            let left_ok = pos == 0 || !is_word_byte(trimmed.as_bytes()[pos - 1]);
+            let after = &trimmed[pos + marker.len()..];
+            let right_ok = after.is_empty() || after.starts_with(':') || after.starts_with('(');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_repeated_marker_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("[repeated ")
+        .and_then(|s| s.strip_suffix("x]"))
+    {
+        return !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn serialized_line_bytes(view: &LogLineView) -> usize {

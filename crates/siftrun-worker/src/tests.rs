@@ -3494,3 +3494,452 @@ fn retry_reaudits_prior_failed_audit_even_when_require_audit_is_false() -> Resul
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+#[test]
+fn summary_distills_deep_chained_python_traceback_within_4kb_and_keeps_short_verbatim()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_deep_tb_distill")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(9801)));
+    let clock = Arc::new(FakeClock::new(1_700_000_180_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let deep_exp = ExperimentId::new("exp_deep_chained_tb")?;
+    seed_experiment_for_summary_test(&store, &deep_exp, "deep_chained_tb")?;
+    let deep_ref = ArtifactRef::new(".siftrun/artifacts/exp_deep_chained_tb.raw.log")?;
+
+    let mut tb_lines = vec![
+        "Traceback (most recent call last):".to_owned(),
+        "  File \"/workspace/paper_repro/train.py\", line 142, in main".to_owned(),
+        "    outputs = model(batch_ids, attention_mask=mask)".to_owned(),
+        "  File \"/workspace/paper_repro/models/attention.py\", line 87, in forward".to_owned(),
+        "    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)".to_owned(),
+    ];
+    for idx in 1..=15u32 {
+        tb_lines.push(format!(
+            "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/modules/layer_{idx}.py\", line {}, in _call_impl",
+            100 + idx * 7
+        ));
+        tb_lines.push(format!("    return forward_call_{idx}(*args, **kwargs)"));
+    }
+    tb_lines.push(
+        "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/functional.py\", line 5512, in scaled_dot_product_attention"
+            .to_owned(),
+    );
+    tb_lines.push(
+        "    return torch._C._nn.scaled_dot_product_attention(query, key, value, attn_mask)"
+            .to_owned(),
+    );
+    tb_lines.push("RuntimeError: Expected attn_mask dtype bool or float, got int64".to_owned());
+    tb_lines.push(String::new());
+    tb_lines.push("During handling of the above exception, another exception occurred:".to_owned());
+    tb_lines.push(String::new());
+    tb_lines.push("Traceback (most recent call last):".to_owned());
+    for idx in 1..=12u32 {
+        tb_lines.push(format!(
+            "  File \"/opt/conda/lib/python3.11/site-packages/transformers/trainer_stage_{idx}.py\", line {}, in _inner_training_loop",
+            300 + idx * 11
+        ));
+        tb_lines.push(format!(
+            "    tr_loss_step = self.training_step_stage_{idx}(model, inputs)"
+        ));
+    }
+    tb_lines.push(
+        "  File \"/opt/conda/lib/python3.11/site-packages/hydra/_internal/utils.py\", line 415, in _run_job"
+            .to_owned(),
+    );
+    tb_lines.push("    raise ex".to_owned());
+    tb_lines.push("RuntimeError: Training loop aborted at step 1".to_owned());
+
+    let deep_text = format!("{}\n", tb_lines.join("\n"));
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: deep_exp.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: deep_text.len(),
+        compacted_bytes: deep_text.len(),
+        raw_line_count: tb_lines.len(),
+        compacted_line_count: tb_lines.len(),
+        has_fatal_trace: true,
+        content_text: deep_text,
+        artifact_ref: Some(deep_ref),
+        created_at_ms: 1_700_000_180_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_deep_tb_20")?,
+        LogAndMetricsInput {
+            exp_id: deep_exp.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    assert!(!parsed.truncated);
+    let data = parsed.data.ok_or("missing deep tb summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let joined = lines.join("\n");
+
+    assert!(joined.contains("train.py\", line 142"));
+    assert!(joined.contains("outputs = model(batch_ids, attention_mask=mask)"));
+    assert!(joined.contains("attention.py\", line 87"));
+    assert!(joined.contains("F.scaled_dot_product_attention"));
+    assert!(joined.contains("[... 15 library frames omitted ...]"));
+    assert!(joined.contains("torch/nn/functional.py\", line 5512"));
+    assert!(joined.contains("Expected attn_mask dtype bool or float, got int64"));
+    assert!(joined.contains("During handling of the above exception"));
+    assert!(joined.contains("[... 12 library frames omitted ...]"));
+    assert!(joined.contains("hydra/_internal/utils.py\", line 415"));
+    assert!(joined.contains("Training loop aborted at step 1"));
+    assert!(!joined.contains("layer_7.py"));
+    assert!(!joined.contains("trainer_stage_6.py"));
+
+    let pos_train = lines
+        .iter()
+        .position(|l| l.contains("train.py\", line 142"))
+        .ok_or("missing train.py position")?;
+    let pos_attn = lines
+        .iter()
+        .position(|l| l.contains("attention.py\", line 87"))
+        .ok_or("missing attention.py position")?;
+    let pos_omit_15 = lines
+        .iter()
+        .position(|l| *l == "[... 15 library frames omitted ...]")
+        .ok_or("missing 15 omitted marker")?;
+    let pos_root_err = lines
+        .iter()
+        .position(|l| l.contains("Expected attn_mask dtype bool or float, got int64"))
+        .ok_or("missing root error")?;
+    let pos_connector = lines
+        .iter()
+        .position(|l| l.contains("During handling of the above exception"))
+        .ok_or("missing chained connector")?;
+    let pos_omit_12 = lines
+        .iter()
+        .position(|l| *l == "[... 12 library frames omitted ...]")
+        .ok_or("missing 12 omitted marker")?;
+    let pos_outer_err = lines
+        .iter()
+        .position(|l| l.contains("Training loop aborted at step 1"))
+        .ok_or("missing outer error")?;
+    assert!(pos_train < pos_attn);
+    assert!(pos_attn < pos_omit_15);
+    assert!(pos_omit_15 < pos_root_err);
+    assert!(pos_root_err < pos_connector);
+    assert!(pos_connector < pos_omit_12);
+    assert!(pos_omit_12 < pos_outer_err);
+
+    let tight_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_deep_tb_8")?,
+        LogAndMetricsInput {
+            exp_id: deep_exp,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(8),
+        },
+    );
+    assert!(tight_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let tight_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(tight_bounded.as_str())?;
+    let tight_data = tight_parsed.data.ok_or("missing tight deep tb data")?;
+    assert!(tight_data.log_lines.len() <= 8);
+    let tight_joined = tight_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tight_joined.contains("train.py\", line 142"));
+    assert!(tight_joined.contains("attention.py\", line 87"));
+    assert!(tight_joined.contains("Expected attn_mask dtype bool or float, got int64"));
+    assert!(tight_joined.contains("During handling of the above exception"));
+    assert!(tight_joined.contains("Training loop aborted at step 1"));
+
+    let short_exp = ExperimentId::new("exp_short_verbatim_tb")?;
+    seed_experiment_for_summary_test(&store, &short_exp, "short_verbatim_tb")?;
+    let short_ref = ArtifactRef::new(".siftrun/artifacts/exp_short_verbatim_tb.raw.log")?;
+    let short_tb = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"/workspace/train.py\", line 12, in main\n",
+        "    run_step()\n",
+        "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/module.py\", line 1500, in _call_impl\n",
+        "    return forward_call(*args)\n",
+        "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/functional.py\", line 220, in linear\n",
+        "    return torch._C._nn.linear(input, weight)\n",
+        "ValueError: shape mismatch\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: short_exp.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: short_tb.len(),
+        compacted_bytes: short_tb.len(),
+        raw_line_count: 8,
+        compacted_line_count: 8,
+        has_fatal_trace: true,
+        content_text: short_tb.to_owned(),
+        artifact_ref: Some(short_ref),
+        created_at_ms: 1_700_000_180_002,
+    })?;
+
+    let short_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_short_tb_20")?,
+        LogAndMetricsInput {
+            exp_id: short_exp,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(short_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let short_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(short_bounded.as_str())?;
+    let short_data = short_parsed.data.ok_or("missing short tb data")?;
+    let short_lines: Vec<&str> = short_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    let expected_short: Vec<&str> = short_tb.lines().collect();
+    assert_eq!(short_lines, expected_short);
+
+    let direct_cause_exp = ExperimentId::new("exp_direct_cause_tb")?;
+    seed_experiment_for_summary_test(&store, &direct_cause_exp, "direct_cause_tb")?;
+    let dc_ref = ArtifactRef::new(".siftrun/artifacts/exp_direct_cause_tb.raw.log")?;
+    let dc_tb = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"C:\\repo\\train.py\", line 20, in main\n",
+        "    load_data()\n",
+        "  File \"C:\\venv\\Lib\\site-packages\\datasets\\load.py\", line 99, in load_dataset\n",
+        "    return builder.download_and_prepare()\n",
+        "  File \"/usr/lib/python3.11/json/__init__.py\", line 346, in loads\n",
+        "    return _default_decoder.decode(s)\n",
+        "KeyError: 'split'\n",
+        "\n",
+        "The above exception was the direct cause of the following exception:\n",
+        "\n",
+        "Traceback (most recent call last):\n",
+        "  File \"<frozen importlib._bootstrap>\", line 1176, in _find_and_load\n",
+        "    return _find_and_load_unlocked(name, import_)\n",
+        "  File \"/usr/lib/python3.11/runpy.py\", line 88, in _run_code\n",
+        "    exec(code, run_globals)\n",
+        "RuntimeError: dataset bootstrap failed\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: direct_cause_exp.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: dc_tb.len(),
+        compacted_bytes: dc_tb.len(),
+        raw_line_count: dc_tb.lines().count(),
+        compacted_line_count: dc_tb.lines().count(),
+        has_fatal_trace: true,
+        content_text: dc_tb.to_owned(),
+        artifact_ref: Some(dc_ref),
+        created_at_ms: 1_700_000_180_003,
+    })?;
+
+    let dc_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_dc_tb_14")?,
+        LogAndMetricsInput {
+            exp_id: direct_cause_exp,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(14),
+        },
+    );
+    assert!(dc_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let dc_parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(dc_bounded.as_str())?;
+    let dc_data = dc_parsed.data.ok_or("missing direct cause tb data")?;
+    let dc_joined = dc_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(dc_joined.contains("C:\\repo\\train.py\", line 20"));
+    assert!(dc_joined.contains("[... 1 library frame omitted ...]"));
+    assert!(dc_joined.contains("KeyError: 'split'"));
+    assert!(dc_joined.contains("The above exception was the direct cause"));
+    assert!(dc_joined.contains("RuntimeError: dataset bootstrap failed"));
+    Ok(())
+}
+
+#[test]
+fn summary_demotes_benign_stderr_warnings_below_anomalies_and_context_stdout()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_warn_demotion")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9802)));
+    let clock = Arc::new(FakeClock::new(1_700_000_185_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_benign_warn_storm")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "benign_warn_storm")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_benign_warn_storm.raw.log")?;
+
+    let mut stderr_storm = String::new();
+    stderr_storm.push_str(
+        "/opt/conda/lib/python3.11/site-packages/transformers/models/mod_0.py:200: FutureWarning: deprecated parameter legacy_flag_0 will be removed in v5.\n",
+    );
+    stderr_storm.push_str("  warnings.warn(\"legacy_flag_0 is deprecated\", FutureWarning)\n");
+    stderr_storm.push_str("[repeated 116x]\n");
+    stderr_storm.push_str(
+        "/opt/conda/lib/python3.11/site-packages/torch/nn/init.py:42: UserWarning: deprecated init helper\n",
+    );
+    stderr_storm.push_str("  return old_init(tensor)\n");
+    stderr_storm.push_str(
+        "/opt/conda/lib/python3.11/site-packages/numpy/core.py:18: DeprecationWarning: old dtype alias\n",
+    );
+    stderr_storm.push_str(
+        "/opt/conda/lib/python3.11/site-packages/scipy/stats.py:90: PendingDeprecationWarning: pending removal\n",
+    );
+    stderr_storm.push_str(
+        "/opt/conda/lib/python3.11/site-packages/torch/optim.py:55: RuntimeWarning: divider clamped\n",
+    );
+    stderr_storm.push_str(
+        "/opt/conda/lib/python3.11/site-packages/transformers/models/mod_59.py:259: FutureWarning: deprecated parameter legacy_flag_59 will be removed in v5.\n",
+    );
+    stderr_storm.push_str("  warnings.warn(\"legacy_flag_59 is deprecated\", FutureWarning)\n");
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: stderr_storm.len(),
+        compacted_bytes: stderr_storm.len(),
+        raw_line_count: 10,
+        compacted_line_count: 10,
+        has_fatal_trace: false,
+        content_text: stderr_storm,
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_185_001,
+    })?;
+
+    let stdout_signal = concat!(
+        "Epoch 1 | Step 48 | train/loss: 1.42 | val/acc@1: 55.00%\n",
+        "Epoch 1 | Step 49 | train/loss: 1.38 | val/acc@1: 56.10%\n",
+        "Epoch 1 | Step 50 | train/loss: NaN | val/acc@1: 12.50%\n",
+        "WARNING: loss is NaN detected after mixed precision overflow\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 2,
+        raw_bytes: stdout_signal.len(),
+        compacted_bytes: stdout_signal.len(),
+        raw_line_count: 4,
+        compacted_line_count: 4,
+        has_fatal_trace: false,
+        content_text: stdout_signal.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_185_002,
+    })?;
+
+    let tight_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_warn_tight")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(4),
+        },
+    );
+    assert!(tight_json.len() <= MAX_ENVELOPE_BYTES);
+    let tight_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(tight_json.as_str())?;
+    let tight_data = tight_parsed.data.ok_or("missing tight warn data")?;
+    assert_eq!(tight_data.log_lines.len(), 4);
+    assert!(
+        tight_data
+            .log_lines
+            .iter()
+            .all(|l| l.stream == LogStream::Stdout)
+    );
+    assert!(tight_data.log_lines[0].text.contains("train/loss: NaN"));
+    assert!(
+        tight_data.log_lines[1]
+            .text
+            .contains("loss is NaN detected")
+    );
+    assert!(tight_data.log_lines[2].text.contains("Step 48"));
+    assert!(tight_data.log_lines[3].text.contains("Step 49"));
+
+    let full_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_warn_full")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(full_json.len() <= MAX_ENVELOPE_BYTES);
+    let full_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(full_json.as_str())?;
+    let full_data = full_parsed.data.ok_or("missing full warn data")?;
+    let full_lines: Vec<&str> = full_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    let warn_count = full_lines
+        .iter()
+        .filter(|l| l.contains("FutureWarning") || l.contains("warnings.warn("))
+        .count();
+    assert!(warn_count <= 2);
+
+    let anom_pos = full_lines
+        .iter()
+        .position(|l| l.contains("loss is NaN detected"))
+        .ok_or("missing anomaly line in summary")?;
+    let ctx_pos = full_lines
+        .iter()
+        .position(|l| l.contains("Step 49"))
+        .ok_or("missing context stdout line in summary")?;
+    let first_warn_pos = full_lines
+        .iter()
+        .position(|l| l.contains("FutureWarning") || l.contains("warnings.warn("));
+    assert!(anom_pos < ctx_pos);
+    if let Some(warn_idx) = first_warn_pos {
+        assert!(ctx_pos < warn_idx);
+    }
+    Ok(())
+}

@@ -611,6 +611,57 @@ fn read_bounded_file(path: &Path, limit: usize) -> ResponseFileRead {
     ResponseFileRead::Content(bytes)
 }
 
+fn flag_variants(raw: &str) -> Vec<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = Vec::with_capacity(4);
+    variants.push(lower.clone());
+    if let Some(stem) = lower.strip_suffix("ies")
+        && !stem.is_empty()
+    {
+        variants.push(format!("{stem}y"));
+    } else if let Some(stem) = lower.strip_suffix('y')
+        && !stem.is_empty()
+    {
+        variants.push(format!("{stem}ies"));
+    }
+    if let Some(stem) = lower.strip_suffix('s')
+        && !stem.is_empty()
+    {
+        variants.push(stem.to_owned());
+    } else {
+        variants.push(format!("{lower}s"));
+    }
+    variants
+}
+
+fn record_covered_flag(covered: &mut HashSet<String>, raw: &str) {
+    for variant in flag_variants(raw) {
+        covered.insert(variant);
+    }
+}
+
+fn mark_flag_if_uncovered(covered: &mut HashSet<String>, raw: &str) -> bool {
+    let variants = flag_variants(raw);
+    if variants.is_empty() || variants.iter().any(|v| covered.contains(v)) {
+        return false;
+    }
+    for variant in variants {
+        covered.insert(variant);
+    }
+    true
+}
+
+const fn severity_rank(severity: AuditSeverity) -> u8 {
+    match severity {
+        AuditSeverity::Critical => 0,
+        AuditSeverity::Warning => 1,
+        AuditSeverity::Info => 2,
+    }
+}
+
 fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSummary, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?.trim();
     if text.is_empty() {
@@ -636,7 +687,7 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
 
     for esc in audit_result.escalations.unwrap_or_default() {
         let rule_id = non_empty_trimmed(esc.code).unwrap_or_else(|| "escalation".to_owned());
-        covered_flags.insert(rule_id.to_ascii_lowercase());
+        record_covered_flag(&mut covered_flags, &rule_id);
         let severity = if esc.blocking {
             AuditSeverity::Critical
         } else {
@@ -656,12 +707,13 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
 
     let portability_hazards = audit_result.portability_hazards.unwrap_or_default();
     if !portability_hazards.is_empty() {
-        covered_flags.insert("portability_hazard".to_owned());
-        covered_flags.insert("portability_hazards".to_owned());
+        record_covered_flag(&mut covered_flags, "portability_hazard");
     }
     for hazard in portability_hazards {
         let kind = non_empty_trimmed(hazard.kind).unwrap_or_else(|| "unknown".to_owned());
-        covered_flags.insert(kind.to_ascii_lowercase());
+        record_covered_flag(&mut covered_flags, &kind);
+        let rule_id = format!("portability.{kind}");
+        record_covered_flag(&mut covered_flags, &rule_id);
         let location = non_empty_trimmed(hazard.file).map(|file| match hazard.line {
             Some(line) if line > 0 => format!("{file}:{line}"),
             _ => file,
@@ -670,7 +722,7 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
             .or_else(|| non_empty_trimmed(hazard.raw))
             .unwrap_or_else(|| kind.clone());
         findings.push(AuditFinding {
-            rule_id: format!("portability.{kind}"),
+            rule_id,
             severity: AuditSeverity::Warning,
             location,
             summary,
@@ -693,8 +745,7 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         });
     }
     if has_undeclared_imports {
-        covered_flags.insert("undeclared_import".to_owned());
-        covered_flags.insert("undeclared_imports".to_owned());
+        record_covered_flag(&mut covered_flags, "undeclared_import");
     }
 
     let mut has_notebook_hazard = false;
@@ -716,9 +767,8 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         });
     }
     if has_notebook_hazard {
-        covered_flags.insert("notebook_hazard".to_owned());
-        covered_flags.insert("notebook_hazards".to_owned());
-        covered_flags.insert("notebook_state_hazard".to_owned());
+        record_covered_flag(&mut covered_flags, "notebook_hazard");
+        record_covered_flag(&mut covered_flags, "notebook_state_hazard");
     }
 
     for raw_flag in audit_result.risk_flags.unwrap_or_default() {
@@ -726,10 +776,10 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
         if flag.is_empty() {
             continue;
         }
-        let lower = flag.to_ascii_lowercase();
-        if !covered_flags.insert(lower.clone()) {
+        if !mark_flag_if_uncovered(&mut covered_flags, flag) {
             continue;
         }
+        let lower = flag.to_ascii_lowercase();
         let severity = match lower.as_str() {
             "no_lockfile" | "missing_dependency_manifest" => AuditSeverity::Info,
             _ => AuditSeverity::Warning,
@@ -741,6 +791,8 @@ fn parse_worker_entry_response(bytes: &[u8], duration_ms: u64) -> Result<AuditSu
             summary: format!("repository risk flag: {flag}"),
         });
     }
+
+    findings.sort_by_key(|finding| severity_rank(finding.severity));
 
     let verdict = if findings
         .iter()
