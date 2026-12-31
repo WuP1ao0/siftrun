@@ -2005,6 +2005,60 @@ fn is_curl_error_line(trimmed: &str) -> bool {
     (1..=3).contains(&digits_end) && rest.get(digits_end) == Some(&b')')
 }
 
+fn is_apt_error_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("E: ") else {
+        return false;
+    };
+    if rest.len() < 8 || !rest.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+        return false;
+    }
+    let first_word = rest.split_ascii_whitespace().next().unwrap_or("");
+    first_word.len() >= 2
+        && first_word
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-')
+}
+
+fn has_conda_resolve_package_not_found(trimmed: &str) -> bool {
+    let needle = "ResolvePackageNotFound:";
+    let bytes = trimmed.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = trimmed[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+        if left_ok {
+            return true;
+        }
+        search_from = pos + needle.len();
+    }
+    false
+}
+
+pub(crate) fn has_fatal_colon_header(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = "fatal";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let after = pos + needle.len();
+        let left_ok = pos == 0
+            || bytes[pos - 1].is_ascii_whitespace()
+            || matches!(bytes[pos - 1], b'[' | b':');
+        if left_ok {
+            let mut idx = after;
+            let max_idx = after.saturating_add(8).min(bytes.len());
+            while idx < max_idx && matches!(bytes[idx], b' ' | b'\t') {
+                idx += 1;
+            }
+            if bytes.get(idx) == Some(&b':') {
+                return true;
+            }
+        }
+        search_from = after;
+    }
+    false
+}
+
 fn fatal_continuation_mode_for_header(trimmed: &str) -> FatalContinuationMode {
     if is_rustc_fatal_header(trimmed) {
         FatalContinuationMode::RustcSpan {
@@ -2014,6 +2068,11 @@ fn fatal_continuation_mode_for_header(trimmed: &str) -> FatalContinuationMode {
         FatalContinuationMode::ExceptionDetail {
             remaining: MAX_FATAL_CONTINUATION_LINES,
             is_validation_error: is_validation_error_header(trimmed),
+        }
+    } else if has_conda_resolve_package_not_found(trimmed) {
+        FatalContinuationMode::ExceptionDetail {
+            remaining: MAX_FATAL_CONTINUATION_LINES,
+            is_validation_error: false,
         }
     } else {
         let lower = trimmed.to_ascii_lowercase();
@@ -2112,6 +2171,12 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     if is_curl_error_line(trimmed) {
         return true;
     }
+    if trimmed.starts_with("ERROR collecting ")
+        || is_apt_error_line(trimmed)
+        || has_conda_resolve_package_not_found(trimmed)
+    {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let fatal_substrings = [
         "[siftrun] execution_error:",
@@ -2130,6 +2195,9 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "multiple definition of ",
         "ld returned 1 exit status",
         ": command not found",
+        ": no such file or directory",
+        "] no such file or directory",
+        ": can't open file '",
         "is not recognized as an internal or external command",
         "no module named ",
         "cuda out of memory",
@@ -2169,7 +2237,6 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "sigterm",
         "stack overflow",
         "fatal error",
-        "fatal:",
         "[fatal]",
         "critical:",
         "[critical]",
@@ -2193,6 +2260,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         || has_hydra_not_in_struct(&lower)
         || has_hydra_config_load_error(&lower)
         || has_assertion_failed(&lower)
+        || has_fatal_colon_header(&lower)
         || is_cpp_terminate_line(&lower)
         || has_backend_compiler_failed(&lower)
         || is_sanitizer_fatal_line(&lower)

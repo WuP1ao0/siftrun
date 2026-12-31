@@ -27,10 +27,10 @@ use crate::runtime::{
 };
 use crate::summary::{
     ParsedSearchTerm, SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
-    has_assertion_failed, is_fatal_diagnostic_line, line_matches_parsed_term,
-    line_matches_search_term, normalize_volatile_fatal_signature, parse_search_terms,
-    parse_structured_search_terms, strip_rank_prefix, truncate_fatal_line_head_tail,
-    truncate_line_around_match,
+    has_assertion_failed, has_fatal_colon_header, is_fatal_diagnostic_line,
+    line_matches_parsed_term, line_matches_search_term, normalize_volatile_fatal_signature,
+    parse_search_terms, parse_structured_search_terms, strip_rank_prefix,
+    truncate_fatal_line_head_tail, truncate_line_around_match,
 };
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
@@ -10772,4 +10772,208 @@ fn multiline_chunk_4kb_overflow_preserves_shared_seq_composite_cursor() -> Resul
     }
 
     Ok(())
+}
+
+#[test]
+fn summary_prioritizes_env_cli_nvcc_apt_pytest_conda_fatals_over_35_distinct_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &[&str], &[&str]); 7] = [
+        (
+            "python_cant_open_file",
+            &[
+                "python3: can't open file '/workspace/train.py': [Errno 2] No such file or directory",
+            ],
+            &[
+                "python3: can't open file '/workspace/train.py': [Errno 2] No such file or directory",
+            ],
+        ),
+        (
+            "env_crlf_shebang_enoent",
+            &["/usr/bin/env: 'python3\\r': No such file or directory"],
+            &["/usr/bin/env: 'python3\\r': No such file or directory"],
+        ),
+        (
+            "bash_script_enoent",
+            &["bash: ./scripts/train.sh: No such file or directory"],
+            &["bash: ./scripts/train.sh: No such file or directory"],
+        ),
+        (
+            "nvcc_fatal_multi_space_colon",
+            &["nvcc fatal   : Unsupported gpu architecture 'compute_90'"],
+            &["nvcc fatal   : Unsupported gpu architecture 'compute_90'"],
+        ),
+        (
+            "apt_unable_to_locate_package",
+            &["E: Unable to locate package flash-attn-cuda"],
+            &["E: Unable to locate package flash-attn-cuda"],
+        ),
+        (
+            "pytest_error_collecting",
+            &["ERROR collecting tests/test_model.py"],
+            &["ERROR collecting tests/test_model.py"],
+        ),
+        (
+            "conda_resolve_package_not_found",
+            &["ResolvePackageNotFound:", "  - flash-attn==2.6.3"],
+            &["ResolvePackageNotFound:", "  - flash-attn==2.6.3"],
+        ),
+    ];
+
+    for (case_idx, (name, fatal_lines, expected_needles)) in cases.iter().enumerate() {
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c23_v21a_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                .collect();
+            for &fl in *fatal_lines {
+                lines.push(fl.to_owned());
+            }
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(case_idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            for &needle in *expected_needles {
+                assert!(
+                    joined.contains(needle),
+                    "case {name} (has_fatal={has_fatal_flag}) missing '{needle}' in summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    for stream in [LogStream::Stdout, LogStream::Stderr] {
+        let cross_exp_id = ExperimentId::new(format!(
+            "exp_c23_conda_cross_chunk_{}",
+            if stream == LogStream::Stderr {
+                "err"
+            } else {
+                "out"
+            }
+        ))?;
+        let chunk_header = make_chunk_record(
+            &cross_exp_id,
+            1,
+            1,
+            stream,
+            true,
+            "INFO solving environment\nResolvePackageNotFound:\n".to_owned(),
+        );
+        let mut cont_lines = vec!["  - flash-attn==2.6.3".to_owned()];
+        cont_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+        let chunk_cont = make_chunk_record(
+            &cross_exp_id,
+            2,
+            2,
+            stream,
+            false,
+            format!("{}\n", cont_lines.join("\n")),
+        );
+        let (cross_selected, cross_bytes) =
+            assemble_summary_bounded_envelope(&cross_exp_id, &[chunk_header, chunk_cont], 12)?;
+        assert!(cross_bytes <= MAX_ENVELOPE_BYTES);
+        let cross_joined = cross_selected.join("\n");
+        assert!(
+            cross_joined.contains("ResolvePackageNotFound:"),
+            "cross-chunk ({stream:?}) missing header:\n{cross_joined}"
+        );
+        assert!(
+            cross_joined.contains("  - flash-attn==2.6.3"),
+            "cross-chunk ({stream:?}) missing indented package line:\n{cross_joined}"
+        );
+    }
+
+    assert!(is_fatal_diagnostic_line(
+        "python: can't open file 'train.py'"
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "/usr/bin/env: 'python3\r': No such file or directory"
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "nvcc fatal\t: Unsupported gpu architecture 'compute_90'"
+    ));
+    assert!(is_fatal_diagnostic_line("nvcc fatal        : eight spaces"));
+    assert!(is_fatal_diagnostic_line("app:fatal: immediate colon"));
+    assert!(is_fatal_diagnostic_line("[fatal: bracketed colon]"));
+    assert!(is_fatal_diagnostic_line(
+        "E: Sub-process /usr/bin/dpkg returned an error code (1)"
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "[rank0] E: Unable to locate package libnccl-dev"
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "conda.exceptions.ResolvePackageNotFound:"
+    ));
+
+    let anti_fp_lines = [
+        "E: 0.42",
+        "E: 12",
+        "E: X = 1.0",
+        "E: X = 1.000000",
+        "E: Val=0.420000",
+        "e: Unable to locate package lowercase",
+        "non-fatal: ok",
+        "nonfatal: ok",
+        "my_fatal: ok",
+        "nvcc fatal         : nine spaces exceeds bound",
+        "handled no such file or directory gracefully",
+        "error collecting metrics from worker",
+        "MyResolvePackageNotFound:",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c23_v21a_anti_fp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    Ok(())
+}
+
+#[test]
+fn has_fatal_colon_header_is_linear_on_repeated_fatal_tokens() {
+    let repeated_fatal = "fatal ".repeat(4096);
+    assert!(!has_fatal_colon_header(&repeated_fatal));
+    assert!(!is_fatal_diagnostic_line(&repeated_fatal));
+
+    let repeated_spaced_fatal = "fatal   ".repeat(4096);
+    assert!(!has_fatal_colon_header(&repeated_spaced_fatal));
+    assert!(!is_fatal_diagnostic_line(&repeated_spaced_fatal));
+
+    let trailing_match = format!("{repeated_fatal}nvcc fatal   : compute_90");
+    assert!(has_fatal_colon_header(&trailing_match));
+    assert!(is_fatal_diagnostic_line(&trailing_match));
 }
