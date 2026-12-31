@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use siftrun_core::{
     ArtifactRef, CompressionStats, ExperimentId, LogAndMetricsData, LogChunkRecord, LogLineView,
@@ -35,9 +35,10 @@ enum DistilledPriority {
     UserFrameFile = 1,
     UserFrameSource = 2,
     InnermostFrameFile = 3,
-    InnermostFrameSource = 4,
-    HeaderOrOmission = 5,
-    Other = 6,
+    RankCollapseMarker = 4,
+    InnermostFrameSource = 5,
+    HeaderOrOmission = 6,
+    Other = 7,
 }
 
 struct DistilledLine {
@@ -48,6 +49,42 @@ struct DistilledLine {
 struct FrameGroup {
     lines: Vec<LogLineView>,
     is_library: bool,
+    omitted_weight: usize,
+}
+
+enum BucketSegment {
+    Traceback {
+        lines: Vec<LogLineView>,
+        had_rank: bool,
+    },
+    Standalone(LogLineView),
+}
+
+enum DedupStreamItem {
+    Line(LogLineView),
+    CollapseMarker(LogLineView),
+}
+
+struct CompactBlockFingerprint {
+    has_repeated_marker: bool,
+    outermost_frame: Option<String>,
+    innermost_frame: Option<String>,
+    user_frame_files: Vec<String>,
+    fatal_lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DedupRecordKind {
+    Traceback,
+    StandaloneFatal,
+    PassThrough,
+}
+
+struct DedupRecord {
+    kind: DedupRecordKind,
+    lines: Vec<LogLineView>,
+    dup_count: usize,
+    fingerprint: Option<CompactBlockFingerprint>,
 }
 
 pub(crate) struct SummaryAssemblyInput<'a> {
@@ -281,11 +318,13 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
         if chunk.content_text.is_empty() {
             continue;
         }
+        let raw_lines: Vec<&str> = chunk.content_text.lines().collect();
         let mut parsed_lines: Vec<ParsedChunkLine<'_>> = Vec::new();
         let mut in_traceback = false;
         let mut prev_was_benign_stderr_warning = false;
-        for raw_line in chunk.content_text.lines() {
-            if raw_line.trim().is_empty() {
+        for (raw_idx, &raw_line) in raw_lines.iter().enumerate() {
+            let (body, _) = strip_rank_prefix(raw_line);
+            if body.trim().is_empty() {
                 in_traceback = false;
                 prev_was_benign_stderr_warning = false;
                 continue;
@@ -296,7 +335,14 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                 in_traceback = true;
                 true
             } else if in_traceback {
-                if is_stack_frame_or_continuation(raw_line) {
+                if is_stack_frame_or_continuation(raw_line)
+                    || (is_repeated_marker_line(raw_line)
+                        && raw_lines.get(raw_idx + 1).is_some_and(|next| {
+                            !is_traceback_start_header(next)
+                                && (is_stack_frame_or_continuation(next)
+                                    || is_fatal_diagnostic_line(next))
+                        }))
+                {
                     true
                 } else if direct_fatal {
                     in_traceback = false;
@@ -313,8 +359,8 @@ fn classify_chunk_lines(chunks: &[LogChunkRecord]) -> TieredSummaryLines {
                 is_benign_stderr_warning_line(raw_line)
                     || (prev_was_benign_stderr_warning
                         && (is_repeated_marker_line(raw_line)
-                            || raw_line.starts_with("  ")
-                            || raw_line.starts_with('\t')))
+                            || body.starts_with("  ")
+                            || body.starts_with('\t')))
             } else {
                 false
             };
@@ -522,14 +568,15 @@ fn append_tier_bucket(
     let costs: Vec<usize> = bucket.iter().map(serialized_line_bytes).collect();
     let existing_offset = usize::from(!selected.is_empty());
     let full_bucket_bytes = total_serialized_bucket_bytes(&costs, existing_offset);
+    let has_rank_dups = is_fatal_bucket && has_duplicate_rank_tracebacks(&bucket);
 
-    if bucket.len() <= rem_lines && full_bucket_bytes <= rem_bytes {
+    if bucket.len() <= rem_lines && full_bucket_bytes <= rem_bytes && !has_rank_dups {
         selected.extend(bucket);
         *used_bytes = used_bytes.saturating_add(full_bucket_bytes);
         return;
     }
 
-    if is_fatal_bucket && bucket_has_python_frames(&bucket) {
+    if is_fatal_bucket && (bucket_has_python_frames(&bucket) || has_rank_dups) {
         let distilled = distill_fatal_bucket(&bucket);
         let distilled_costs: Vec<usize> = distilled
             .iter()
@@ -602,6 +649,119 @@ fn append_tier_bucket(
     *used_bytes = used_bytes.saturating_add(tail_bytes);
 }
 
+fn strip_optional_single_space(s: &str) -> &str {
+    s.strip_prefix(' ').unwrap_or(s)
+}
+
+fn consume_ascii_digits(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn split_rank_prefix(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if bytes[0] == b'[' {
+        if bytes.len() >= 7 && bytes[1..5].eq_ignore_ascii_case(b"rank") {
+            let digits_end = consume_ascii_digits(bytes, 5);
+            if digits_end > 5 && bytes.get(digits_end) == Some(&b']') {
+                let mut end = digits_end + 1;
+                if bytes.get(end) == Some(&b':') {
+                    end += 1;
+                }
+                let tag = &trimmed[..end];
+                let rest = strip_optional_single_space(&trimmed[end..]);
+                return Some((tag, rest));
+            }
+        }
+
+        let first_end = consume_ascii_digits(bytes, 1);
+        if first_end > 1 && bytes.get(first_end) == Some(&b',') {
+            let second_end = consume_ascii_digits(bytes, first_end + 1);
+            if second_end > first_end + 1 && bytes.get(second_end) == Some(&b']') {
+                let stream_start = second_end + 1;
+                let stream_end = stream_start + 9;
+                if let Some(stream_tag) = bytes.get(stream_start..stream_end)
+                    && (stream_tag.eq_ignore_ascii_case(b"<stderr>:")
+                        || stream_tag.eq_ignore_ascii_case(b"<stdout>:"))
+                {
+                    let tag = &trimmed[..stream_end];
+                    let rest = strip_optional_single_space(&trimmed[stream_end..]);
+                    return Some((tag, rest));
+                }
+            }
+        }
+        return None;
+    }
+
+    if bytes.len() >= 6 && bytes[..4].eq_ignore_ascii_case(b"rank") {
+        let mut idx = 4;
+        if bytes.get(idx) == Some(&b' ') {
+            idx += 1;
+        }
+        let digits_end = consume_ascii_digits(bytes, idx);
+        if digits_end > idx && bytes.get(digits_end) == Some(&b':') {
+            let end = digits_end + 1;
+            let tag = &trimmed[..end];
+            let rest = strip_optional_single_space(&trimmed[end..]);
+            return Some((tag, rest));
+        }
+    }
+
+    None
+}
+
+pub(crate) fn strip_rank_prefix(line: &str) -> (&str, bool) {
+    match split_rank_prefix(line) {
+        Some((_, body)) => (body, true),
+        None => (line, false),
+    }
+}
+
+fn same_rank_context(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(ta), Some(tb)) => ta.eq_ignore_ascii_case(tb),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn is_traceback_start_header(line: &str) -> bool {
+    let (body, _) = strip_rank_prefix(line);
+    body.trim().starts_with("Traceback (")
+}
+
+fn has_duplicate_rank_tracebacks(bucket: &[LogLineView]) -> bool {
+    let mut rank_tb_headers = 0usize;
+    let mut seen_rank_fatals: HashSet<&str> = HashSet::new();
+    for line in bucket {
+        let (body, had_rank) = strip_rank_prefix(&line.text);
+        if !had_rank {
+            continue;
+        }
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("Traceback (") {
+            rank_tb_headers = rank_tb_headers.saturating_add(1);
+            if rank_tb_headers >= 2 {
+                return true;
+            }
+        } else if is_fatal_diagnostic_line(&line.text) && !seen_rank_fatals.insert(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
 fn bucket_has_python_frames(bucket: &[LogLineView]) -> bool {
     bucket
         .iter()
@@ -609,7 +769,8 @@ fn bucket_has_python_frames(bucket: &[LogLineView]) -> bool {
 }
 
 fn is_python_frame_file_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim_start();
     if let Some(rest) = trimmed.strip_prefix("File \"")
         && let Some(end_quote) = rest.find('"')
     {
@@ -619,7 +780,8 @@ fn is_python_frame_file_line(line: &str) -> bool {
 }
 
 fn extract_python_frame_path(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim_start();
     let rest = trimmed.strip_prefix("File \"")?;
     let end_quote = rest.find('"')?;
     Some(&rest[..end_quote])
@@ -647,7 +809,8 @@ fn is_library_frame_line(line: &str) -> bool {
 }
 
 fn is_caret_line(line: &str) -> bool {
-    let trimmed = line.trim();
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim();
     !trimmed.is_empty() && trimmed.chars().all(|c| c == '~' || c == '^' || c == ' ')
 }
 
@@ -655,14 +818,19 @@ fn is_python_frame_continuation(line: &str) -> bool {
     if is_python_frame_file_line(line) || is_traceback_header(line) {
         return false;
     }
-    if line.trim().is_empty() {
+    let (body, had_rank) = strip_rank_prefix(line);
+    if body.trim().is_empty() {
         return false;
     }
-    is_caret_line(line) || line.starts_with("    ") || line.starts_with('\t')
+    is_caret_line(line)
+        || body.starts_with("    ")
+        || body.starts_with('\t')
+        || (had_rank && body.starts_with("   "))
 }
 
 fn is_chained_exception_connector(line: &str) -> bool {
-    let trimmed = line.trim();
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim();
     trimmed.starts_with("During handling of the above exception")
         || trimmed.starts_with("The above exception was the direct cause")
         || trimmed.starts_with("Caused by:")
@@ -733,35 +901,376 @@ fn flush_pending_frames(pending: &mut Vec<FrameGroup>, out: &mut Vec<DistilledLi
             {
                 first_omitted_meta = Some((first.seq, first.stream));
             }
-            omitted_count = omitted_count.saturating_add(1);
+            omitted_count = omitted_count.saturating_add(group.omitted_weight);
         }
     }
 }
 
+fn segment_fatal_bucket(bucket: &[LogLineView]) -> Vec<BucketSegment> {
+    let mut segments = Vec::new();
+    let mut i = 0usize;
+
+    while i < bucket.len() {
+        if is_traceback_start_header(&bucket[i].text) {
+            let start_tag = split_rank_prefix(&bucket[i].text).map(|(tag, _)| tag);
+            let had_rank = start_tag.is_some();
+            let mut block_lines = Vec::new();
+
+            loop {
+                block_lines.push(bucket[i].clone());
+                i += 1;
+
+                while i < bucket.len() {
+                    let line_text = &bucket[i].text;
+                    if is_traceback_start_header(line_text) {
+                        break;
+                    }
+                    let line_tag = split_rank_prefix(line_text).map(|(tag, _)| tag);
+                    if is_repeated_marker_line(line_text) {
+                        let bridges = bucket.get(i + 1).is_some_and(|next| {
+                            let next_tag = split_rank_prefix(&next.text).map(|(tag, _)| tag);
+                            same_rank_context(start_tag, next_tag)
+                                && !is_traceback_start_header(&next.text)
+                                && (is_stack_frame_or_continuation(&next.text)
+                                    || is_fatal_diagnostic_line(&next.text))
+                        });
+                        if bridges {
+                            block_lines.push(bucket[i].clone());
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if !same_rank_context(start_tag, line_tag) {
+                        break;
+                    }
+                    if is_stack_frame_or_continuation(line_text) {
+                        block_lines.push(bucket[i].clone());
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if i < bucket.len() {
+                    let line_text = &bucket[i].text;
+                    let line_tag = split_rank_prefix(line_text).map(|(tag, _)| tag);
+                    if same_rank_context(start_tag, line_tag)
+                        && !is_traceback_start_header(line_text)
+                        && !is_chained_exception_connector(line_text)
+                        && is_fatal_diagnostic_line(line_text)
+                    {
+                        block_lines.push(bucket[i].clone());
+                        i += 1;
+                    }
+                }
+
+                if i < bucket.len() {
+                    let line_text = &bucket[i].text;
+                    let line_tag = split_rank_prefix(line_text).map(|(tag, _)| tag);
+                    if same_rank_context(start_tag, line_tag)
+                        && is_chained_exception_connector(line_text)
+                    {
+                        block_lines.push(bucket[i].clone());
+                        i += 1;
+                        if i < bucket.len() {
+                            let next_text = &bucket[i].text;
+                            let next_tag = split_rank_prefix(next_text).map(|(tag, _)| tag);
+                            if same_rank_context(start_tag, next_tag)
+                                && is_traceback_start_header(next_text)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                break;
+            }
+
+            segments.push(BucketSegment::Traceback {
+                lines: block_lines,
+                had_rank,
+            });
+        } else {
+            segments.push(BucketSegment::Standalone(bucket[i].clone()));
+            i += 1;
+        }
+    }
+
+    segments
+}
+
+fn build_compact_fingerprint(lines: &[LogLineView]) -> CompactBlockFingerprint {
+    let mut has_repeated_marker = false;
+    let mut outermost_frame: Option<String> = None;
+    let mut innermost_frame: Option<String> = None;
+    let mut user_frame_files: Vec<String> = Vec::new();
+    let mut fatal_lines: Vec<String> = Vec::new();
+
+    for line in lines {
+        if is_repeated_marker_line(&line.text) {
+            has_repeated_marker = true;
+            continue;
+        }
+        let (body, _) = strip_rank_prefix(&line.text);
+        let trimmed = body.trim();
+        if is_python_frame_file_line(&line.text) {
+            if outermost_frame.is_none() {
+                outermost_frame = Some(trimmed.to_owned());
+            }
+            innermost_frame = Some(trimmed.to_owned());
+            if !is_library_frame_line(&line.text) {
+                user_frame_files.push(trimmed.to_owned());
+            }
+        } else if !is_traceback_start_header(&line.text)
+            && !is_python_frame_continuation(&line.text)
+            && (is_chained_exception_connector(&line.text) || is_fatal_diagnostic_line(&line.text))
+        {
+            fatal_lines.push(trimmed.to_owned());
+        }
+    }
+
+    CompactBlockFingerprint {
+        has_repeated_marker,
+        outermost_frame,
+        innermost_frame,
+        user_frame_files,
+        fatal_lines,
+    }
+}
+
+fn is_ordered_subsequence(needle: &[String], haystack: &[String]) -> bool {
+    let mut n_idx = 0usize;
+    for item in haystack {
+        if n_idx < needle.len() && needle[n_idx] == *item {
+            n_idx += 1;
+        }
+    }
+    n_idx == needle.len()
+}
+
+fn compact_fingerprints_compatible(
+    rep: &CompactBlockFingerprint,
+    cand: &CompactBlockFingerprint,
+) -> Option<bool> {
+    if !rep.has_repeated_marker && !cand.has_repeated_marker {
+        return None;
+    }
+    if rep.fatal_lines.is_empty() || rep.fatal_lines != cand.fatal_lines {
+        return None;
+    }
+    if rep.outermost_frame != cand.outermost_frame || rep.innermost_frame != cand.innermost_frame {
+        return None;
+    }
+    if rep.user_frame_files == cand.user_frame_files {
+        return Some(false);
+    }
+    if cand.has_repeated_marker
+        && is_ordered_subsequence(&cand.user_frame_files, &rep.user_frame_files)
+    {
+        return Some(false);
+    }
+    if rep.has_repeated_marker
+        && is_ordered_subsequence(&rep.user_frame_files, &cand.user_frame_files)
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn find_compatible_traceback_record(
+    records: &[DedupRecord],
+    cand_fp: &CompactBlockFingerprint,
+) -> Option<(usize, bool)> {
+    let mut fallback: Option<(usize, bool)> = None;
+    for (idx, rec) in records.iter().enumerate().rev() {
+        if rec.kind != DedupRecordKind::Traceback {
+            continue;
+        }
+        let Some(rep_fp) = rec.fingerprint.as_ref() else {
+            continue;
+        };
+        if let Some(upgrade) = compact_fingerprints_compatible(rep_fp, cand_fp) {
+            if rep_fp.user_frame_files == cand_fp.user_frame_files {
+                return Some((idx, upgrade));
+            }
+            if fallback.is_none() {
+                fallback = Some((idx, upgrade));
+            }
+        }
+    }
+    fallback
+}
+
+fn deduplicate_rank_segments(segments: Vec<BucketSegment>) -> Vec<DedupStreamItem> {
+    let mut records: Vec<DedupRecord> = Vec::with_capacity(segments.len());
+    let mut exact_tb_map: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut standalone_fatal_map: HashMap<String, usize> = HashMap::new();
+
+    for segment in segments {
+        match segment {
+            BucketSegment::Traceback {
+                lines,
+                had_rank: true,
+            } => {
+                let sig: Vec<String> = lines
+                    .iter()
+                    .map(|l| strip_rank_prefix(&l.text).0.trim().to_owned())
+                    .collect();
+                if let Some(&idx) = exact_tb_map.get(&sig) {
+                    records[idx].dup_count = records[idx].dup_count.saturating_add(1);
+                    continue;
+                }
+                let cand_fp = build_compact_fingerprint(&lines);
+                if let Some((idx, upgrade)) = find_compatible_traceback_record(&records, &cand_fp) {
+                    records[idx].dup_count = records[idx].dup_count.saturating_add(1);
+                    if upgrade {
+                        records[idx].lines = lines;
+                        records[idx].fingerprint = Some(cand_fp);
+                    }
+                    continue;
+                }
+                let new_idx = records.len();
+                exact_tb_map.insert(sig, new_idx);
+                records.push(DedupRecord {
+                    kind: DedupRecordKind::Traceback,
+                    lines,
+                    dup_count: 0,
+                    fingerprint: Some(cand_fp),
+                });
+            }
+            BucketSegment::Traceback {
+                lines,
+                had_rank: false,
+            } => {
+                records.push(DedupRecord {
+                    kind: DedupRecordKind::PassThrough,
+                    lines,
+                    dup_count: 0,
+                    fingerprint: None,
+                });
+            }
+            BucketSegment::Standalone(view) => {
+                let (body, had_rank) = strip_rank_prefix(&view.text);
+                if had_rank && is_fatal_diagnostic_line(&view.text) {
+                    let key = body.trim().to_owned();
+                    if let Some(&idx) = standalone_fatal_map.get(&key) {
+                        records[idx].dup_count = records[idx].dup_count.saturating_add(1);
+                    } else {
+                        let new_idx = records.len();
+                        standalone_fatal_map.insert(key, new_idx);
+                        records.push(DedupRecord {
+                            kind: DedupRecordKind::StandaloneFatal,
+                            lines: vec![view],
+                            dup_count: 0,
+                            fingerprint: None,
+                        });
+                    }
+                } else {
+                    records.push(DedupRecord {
+                        kind: DedupRecordKind::PassThrough,
+                        lines: vec![view],
+                        dup_count: 0,
+                        fingerprint: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for rec in records {
+        let marker_meta = rec.lines.last().map(|l| (l.seq, l.stream));
+        for view in rec.lines {
+            items.push(DedupStreamItem::Line(view));
+        }
+        if rec.dup_count > 0
+            && let Some((seq, stream)) = marker_meta
+        {
+            let plural = if rec.dup_count == 1 { "" } else { "s" };
+            let text = match rec.kind {
+                DedupRecordKind::Traceback => {
+                    format!(
+                        "[... {} duplicate rank traceback{plural} collapsed ...]",
+                        rec.dup_count
+                    )
+                }
+                DedupRecordKind::StandaloneFatal => {
+                    format!(
+                        "[... {} duplicate rank fatal line{plural} collapsed ...]",
+                        rec.dup_count
+                    )
+                }
+                DedupRecordKind::PassThrough => continue,
+            };
+            items.push(DedupStreamItem::CollapseMarker(LogLineView {
+                seq,
+                stream,
+                text,
+            }));
+        }
+    }
+    items
+}
+
 fn distill_fatal_bucket(bucket: &[LogLineView]) -> Vec<DistilledLine> {
+    let segments = segment_fatal_bucket(bucket);
+    let deduped = deduplicate_rank_segments(segments);
+
     let mut i = 0usize;
     let mut pending_frames: Vec<FrameGroup> = Vec::new();
     let mut out: Vec<DistilledLine> = Vec::new();
 
-    while i < bucket.len() {
-        if is_python_frame_file_line(&bucket[i].text) {
-            let is_library = is_library_frame_line(&bucket[i].text);
-            let mut group_lines = vec![bucket[i].clone()];
-            i += 1;
-            while i < bucket.len() && is_python_frame_continuation(&bucket[i].text) {
-                group_lines.push(bucket[i].clone());
+    while i < deduped.len() {
+        match &deduped[i] {
+            DedupStreamItem::CollapseMarker(view) => {
+                flush_pending_frames(&mut pending_frames, &mut out);
+                out.push(DistilledLine {
+                    view: view.clone(),
+                    priority: DistilledPriority::RankCollapseMarker as u8,
+                });
                 i += 1;
             }
-            pending_frames.push(FrameGroup {
-                lines: group_lines,
-                is_library,
-            });
-        } else {
-            flush_pending_frames(&mut pending_frames, &mut out);
-            let view = bucket[i].clone();
-            let priority = classify_non_frame_priority(&view.text);
-            out.push(DistilledLine { view, priority });
-            i += 1;
+            DedupStreamItem::Line(view) => {
+                if is_python_frame_file_line(&view.text) {
+                    let is_library = is_library_frame_line(&view.text);
+                    let mut group_lines = vec![view.clone()];
+                    i += 1;
+                    while let Some(DedupStreamItem::Line(cont)) = deduped.get(i)
+                        && is_python_frame_continuation(&cont.text)
+                    {
+                        group_lines.push(cont.clone());
+                        i += 1;
+                    }
+                    pending_frames.push(FrameGroup {
+                        lines: group_lines,
+                        is_library,
+                        omitted_weight: 1,
+                    });
+                } else if !pending_frames.is_empty()
+                    && let Some(repeat_count) = parse_repeated_marker_count(&view.text)
+                    && matches!(
+                        deduped.get(i + 1),
+                        Some(DedupStreamItem::Line(next)) if is_python_frame_file_line(&next.text)
+                    )
+                {
+                    pending_frames.push(FrameGroup {
+                        lines: vec![view.clone()],
+                        is_library: true,
+                        omitted_weight: (repeat_count / 2).max(1),
+                    });
+                    i += 1;
+                } else {
+                    flush_pending_frames(&mut pending_frames, &mut out);
+                    let priority = classify_non_frame_priority(&view.text);
+                    out.push(DistilledLine {
+                        view: view.clone(),
+                        priority,
+                    });
+                    i += 1;
+                }
+            }
         }
     }
     flush_pending_frames(&mut pending_frames, &mut out);
@@ -779,7 +1288,7 @@ fn select_distilled_within_budget(
     let mut chosen_count = 0usize;
     let mut chosen_bytes = 0usize;
 
-    for target_prio in 0..=6u8 {
+    for target_prio in 0..=DistilledPriority::Other as u8 {
         if chosen_count >= rem_lines {
             break;
         }
@@ -837,15 +1346,19 @@ fn is_benign_stderr_warning_line(line: &str) -> bool {
     false
 }
 
-fn is_repeated_marker_line(line: &str) -> bool {
+fn parse_repeated_marker_count(line: &str) -> Option<usize> {
     let trimmed = line.trim();
-    if let Some(inner) = trimmed
+    let inner = trimmed
         .strip_prefix("[repeated ")
-        .and_then(|s| s.strip_suffix("x]"))
-    {
-        return !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit());
+        .and_then(|s| s.strip_suffix("x]"))?;
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    false
+    inner.parse::<usize>().ok()
+}
+
+fn is_repeated_marker_line(line: &str) -> bool {
+    parse_repeated_marker_count(line).is_some()
 }
 
 fn serialized_line_bytes(view: &LogLineView) -> usize {
@@ -853,7 +1366,8 @@ fn serialized_line_bytes(view: &LogLineView) -> usize {
 }
 
 fn is_traceback_header(line: &str) -> bool {
-    let trimmed = line.trim();
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim();
     trimmed.starts_with("Traceback (most recent call last):")
         || trimmed.starts_with("Traceback (")
         || trimmed.starts_with("stack backtrace:")
@@ -862,19 +1376,22 @@ fn is_traceback_header(line: &str) -> bool {
 }
 
 fn is_stack_frame_or_continuation(line: &str) -> bool {
-    let trimmed = line.trim();
+    let (body, had_rank) = strip_rank_prefix(line);
+    let trimmed = body.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if line.starts_with("  File \"")
-        || line.starts_with("\tFile \"")
+    if body.starts_with("  File \"")
+        || body.starts_with("\tFile \"")
         || trimmed.starts_with("File \"")
         || trimmed.starts_with("at ")
         || trimmed.starts_with("Caused by:")
     {
         return true;
     }
-    if (line.starts_with("    ") || line.starts_with('\t')) && !trimmed.is_empty() {
+    if (body.starts_with("    ") || body.starts_with('\t') || (had_rank && body.starts_with("   ")))
+        && !trimmed.is_empty()
+    {
         return true;
     }
     if trimmed.chars().all(|c| c == '~' || c == '^' || c == ' ') {
@@ -889,7 +1406,8 @@ fn is_stack_frame_or_continuation(line: &str) -> bool {
 }
 
 fn is_fatal_diagnostic_line(line: &str) -> bool {
-    let trimmed = line.trim();
+    let (body, _) = strip_rank_prefix(line);
+    let trimmed = body.trim();
     if trimmed.is_empty() {
         return false;
     }

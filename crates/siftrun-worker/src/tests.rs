@@ -21,6 +21,7 @@ use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
 use crate::runtime::{WorkerRuntime, executors_from_iter};
+use crate::summary::strip_rank_prefix;
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
     JsonCompactingLogProcessor, ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub,
@@ -5216,5 +5217,583 @@ fn summary_stdout_compiler_and_ninja_fatal_scoped_ahead_of_35_distinct_teardown_
             .iter()
             .any(|line| line.text.contains("opaque diagnostic line 2"))
     );
+    Ok(())
+}
+
+#[test]
+fn strip_rank_prefix_normalizes_supported_distributed_formats_and_preserves_indent() {
+    assert_eq!(
+        strip_rank_prefix("[rank0]:   File \"/app/train_ddp.py\", line 95"),
+        ("  File \"/app/train_ddp.py\", line 95", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("[rank7]:     loss = trainer.step(batch)"),
+        ("    loss = trainer.step(batch)", true)
+    );
+    assert_eq!(strip_rank_prefix("[rank7]:"), ("", true));
+    assert_eq!(strip_rank_prefix("[rank7]: "), ("", true));
+    assert_eq!(
+        strip_rank_prefix("[RANK12] Traceback (most recent call last):"),
+        ("Traceback (most recent call last):", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("[1,0]<stderr>:Traceback (most recent call last):"),
+        ("Traceback (most recent call last):", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("[1,3]<STDOUT>:   File \"/app/train.py\", line 10"),
+        ("  File \"/app/train.py\", line 10", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("rank0: RuntimeError: NCCL timeout"),
+        ("RuntimeError: NCCL timeout", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("Rank 3:   File \"/app/train.py\", line 42"),
+        ("  File \"/app/train.py\", line 42", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("[rank0]: \u{9519}\u{8bef}"),
+        ("\u{9519}\u{8bef}", true)
+    );
+    assert_eq!(
+        strip_rank_prefix("  File \"/app/train.py\", line 10"),
+        ("  File \"/app/train.py\", line 10", false)
+    );
+    assert_eq!(
+        strip_rank_prefix("[1/50] Building CUDA object"),
+        ("[1/50] Building CUDA object", false)
+    );
+    assert_eq!(
+        strip_rank_prefix("[rank]: missing digits"),
+        ("[rank]: missing digits", false)
+    );
+    assert_eq!(strip_rank_prefix("rank: 3"), ("rank: 3", false));
+    assert_eq!(
+        strip_rank_prefix("rank0 missing colon"),
+        ("rank0 missing colon", false)
+    );
+    assert_eq!(
+        strip_rank_prefix("[1,\u{4e2d}]<stderr>: boom"),
+        ("[1,\u{4e2d}]<stderr>: boom", false)
+    );
+}
+
+#[test]
+fn summary_deduplicates_8rank_ddp_oom_traceback_and_preserves_user_frames_under_4kb()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_ddp_8rank_dedup")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8401)));
+    let clock = Arc::new(FakeClock::new(1_700_000_260_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_ddp_8rank_oom")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "ddp_8rank_oom")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_ddp_8rank_oom.raw.log")?;
+
+    let mut content = String::new();
+    for rank in 0..8u32 {
+        content.push_str(&format!(
+            "[rank{rank}]: Traceback (most recent call last):\n"
+        ));
+        content.push_str(&format!(
+            "[rank{rank}]:   File \"/workspace/paper/train_ddp.py\", line 95, in main\n"
+        ));
+        content.push_str(&format!("[rank{rank}]:     loss = trainer.step(batch)\n"));
+        content.push_str(&format!(
+            "[rank{rank}]:   File \"/workspace/paper/models/decoder.py\", line 214, in forward\n"
+        ));
+        content.push_str(&format!(
+            "[rank{rank}]:     attn = torch.matmul(q, k.transpose(-2, -1))\n"
+        ));
+        for k in 0..4u32 {
+            content.push_str(&format!(
+                "[rank{rank}]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_{k}.py\", line {}, in _call_impl\n",
+                100 + k
+            ));
+            content.push_str(&format!(
+                "[rank{rank}]:     return forward_call(*args, **kwargs)\n"
+            ));
+        }
+        content.push_str(&format!(
+            "[rank{rank}]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\n"
+        ));
+    }
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content,
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_260_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_ddp_8rank_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    assert!(!parsed.truncated);
+    let data = parsed.data.ok_or("missing ddp 8rank summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let joined = lines.join("\n");
+
+    let train_count = lines.iter().filter(|l| l.contains("train_ddp.py")).count();
+    let decoder_count = lines
+        .iter()
+        .filter(|l| l.contains("models/decoder.py"))
+        .count();
+    let oom_count = lines
+        .iter()
+        .filter(|l| l.contains("OutOfMemoryError"))
+        .count();
+    assert_eq!(train_count, 1);
+    assert_eq!(decoder_count, 1);
+    assert_eq!(oom_count, 1);
+    assert!(joined.contains("[... 7 duplicate rank tracebacks collapsed ...]"));
+    assert!(joined.contains("[... 3 library frames omitted ...]"));
+
+    let compacted_exp_id = ExperimentId::new("exp_ddp_8rank_compacted")?;
+    seed_experiment_for_summary_test(&store, &compacted_exp_id, "ddp_8rank_compacted")?;
+    let mut compacted = String::new();
+    compacted.push_str("[rank0]: Traceback (most recent call last):\n");
+    compacted.push_str("[rank0]:   File \"/workspace/paper/train_ddp.py\", line 95, in main\n");
+    compacted.push_str("[rank0]:     loss = trainer.step(batch)\n");
+    compacted
+        .push_str("[rank0]:   File \"/workspace/paper/models/decoder.py\", line 214, in forward\n");
+    compacted.push_str("[rank0]:     attn = torch.matmul(q, k.transpose(-2, -1))\n");
+    compacted.push_str(
+        "[rank0]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_0.py\", line 100, in _call_impl\n",
+    );
+    compacted.push_str("[rank0]:     return forward_call(*args, **kwargs)\n");
+    compacted.push_str("[repeated 4x]\n");
+    compacted.push_str(
+        "[rank0]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_3.py\", line 103, in _call_impl\n",
+    );
+    compacted.push_str("[rank0]:     return forward_call(*args, **kwargs)\n");
+    compacted.push_str(
+        "[rank0]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\n",
+    );
+    for rank in 1..7u32 {
+        compacted.push_str(&format!(
+            "[rank{rank}]: Traceback (most recent call last):\n"
+        ));
+        compacted.push_str(&format!(
+            "[rank{rank}]:   File \"/workspace/paper/train_ddp.py\", line 95, in main\n"
+        ));
+        compacted.push_str(&format!("[rank{rank}]:     loss = trainer.step(batch)\n"));
+        compacted.push_str("[repeated 8x]\n");
+        compacted.push_str(&format!(
+            "[rank{rank}]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_3.py\", line 103, in _call_impl\n"
+        ));
+        compacted.push_str(&format!(
+            "[rank{rank}]:     return forward_call(*args, **kwargs)\n"
+        ));
+        compacted.push_str(&format!(
+            "[rank{rank}]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\n"
+        ));
+    }
+    compacted.push_str("[rank7]: Traceback (most recent call last):\n");
+    compacted.push_str("[rank7]:   File \"/workspace/paper/train_ddp.py\", line 95, in main\n");
+    compacted.push_str("[rank7]:     loss = trainer.step(batch)\n");
+    compacted
+        .push_str("[rank7]:   File \"/workspace/paper/models/decoder.py\", line 214, in forward\n");
+    compacted.push_str("[rank7]:     attn = torch.matmul(q, k.transpose(-2, -1))\n");
+    compacted.push_str("[repeated 4x]\n");
+    compacted.push_str(
+        "[rank7]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_2.py\", line 102, in _call_impl\n",
+    );
+    compacted.push_str("[rank7]:     return forward_call(*args, **kwargs)\n");
+    compacted.push_str(
+        "[rank7]:   File \"/opt/conda/lib/python3.11/site-packages/torch/nn/m_3.py\", line 103, in _call_impl\n",
+    );
+    compacted.push_str("[rank7]:     return forward_call(*args, **kwargs)\n");
+    compacted.push_str(
+        "[rank7]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\n",
+    );
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: compacted_exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: compacted.len(),
+        compacted_bytes: compacted.len(),
+        raw_line_count: compacted.lines().count(),
+        compacted_line_count: compacted.lines().count(),
+        has_fatal_trace: true,
+        content_text: compacted,
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_260_002,
+    })?;
+
+    let compacted_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_ddp_8rank_compacted_12")?,
+        LogAndMetricsInput {
+            exp_id: compacted_exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(compacted_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let compacted_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(compacted_bounded.as_str())?;
+    let compacted_data = compacted_parsed
+        .data
+        .ok_or("missing compacted ddp summary data")?;
+    let compacted_lines: Vec<&str> = compacted_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    let compacted_joined = compacted_lines.join("\n");
+    assert_eq!(
+        compacted_lines
+            .iter()
+            .filter(|l| l.contains("train_ddp.py"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        compacted_lines
+            .iter()
+            .filter(|l| l.contains("models/decoder.py"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        compacted_lines
+            .iter()
+            .filter(|l| l.contains("OutOfMemoryError"))
+            .count(),
+        1
+    );
+    assert!(compacted_joined.contains("[... 7 duplicate rank tracebacks collapsed ...]"));
+    Ok(())
+}
+
+#[test]
+fn summary_preserves_heterogeneous_multirank_errors_without_false_merging()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_ddp_heterogeneous")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8402)));
+    let clock = Arc::new(FakeClock::new(1_700_000_265_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_ddp_heterogeneous")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "ddp_heterogeneous")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_ddp_heterogeneous.raw.log")?;
+
+    let content = concat!(
+        "[rank0]: Traceback (most recent call last):\n",
+        "[rank0]:   File \"/workspace/paper/train_ddp.py\", line 95, in main\n",
+        "[rank0]:     loss = trainer.step(batch)\n",
+        "[rank0]:   File \"/workspace/paper/models/decoder.py\", line 214, in forward\n",
+        "[rank0]:     attn = torch.matmul(q, k.transpose(-2, -1))\n",
+        "[rank0]: torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\n",
+        "[rank3]: Traceback (most recent call last):\n",
+        "[rank3]:   File \"/workspace/paper/distributed/comm.py\", line 48, in sync_grads\n",
+        "[rank3]:     dist.all_reduce(bucket)\n",
+        "[rank3]: RuntimeError: NCCL timeout waiting for collective\n"
+    );
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_265_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_ddp_hetero_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed
+        .data
+        .ok_or("missing heterogeneous ddp summary data")?;
+    let joined = data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(joined.contains("train_ddp.py"));
+    assert!(joined.contains("models/decoder.py"));
+    assert!(joined.contains("torch.cuda.OutOfMemoryError"));
+    assert!(joined.contains("distributed/comm.py"));
+    assert!(joined.contains("RuntimeError: NCCL timeout"));
+    assert!(!joined.contains("duplicate rank traceback"));
+    Ok(())
+}
+
+#[test]
+fn summary_deduplicates_openmpi_and_plain_rank_prefixed_tracebacks() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_openmpi_dedup")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8403)));
+    let clock = Arc::new(FakeClock::new(1_700_000_270_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_openmpi_4rank")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "openmpi_4rank")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_openmpi_4rank.raw.log")?;
+
+    let mut content = String::new();
+    for rank in 0..4u32 {
+        content.push_str(&format!(
+            "[1,{rank}]<stderr>:Traceback (most recent call last):\n"
+        ));
+        content.push_str(&format!(
+            "[1,{rank}]<stderr>:  File \"/workspace/paper/train_mpi.py\", line 77, in run\n"
+        ));
+        content.push_str(&format!("[1,{rank}]<stderr>:    step_fn(batch)\n"));
+        for k in 0..3u32 {
+            content.push_str(&format!(
+                "[1,{rank}]<stderr>:  File \"/opt/venv/lib/python3.11/site-packages/deepspeed/stage_{k}.py\", line {}, in step\n",
+                50 + k
+            ));
+            content.push_str(&format!(
+                "[1,{rank}]<stderr>:    self.engine.backward(loss)\n"
+            ));
+        }
+        content.push_str(&format!(
+            "[1,{rank}]<stderr>:RuntimeError: ZeRO stage 3 partition mismatch\n"
+        ));
+    }
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content,
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_270_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_openmpi_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed.data.ok_or("missing openmpi summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    let joined = lines.join("\n");
+
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("train_mpi.py")).count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("RuntimeError: ZeRO stage 3 partition mismatch"))
+            .count(),
+        1
+    );
+    assert!(joined.contains("[... 3 duplicate rank tracebacks collapsed ...]"));
+    assert!(joined.contains("[... 2 library frames omitted ...]"));
+    Ok(())
+}
+
+#[test]
+fn summary_collapses_standalone_duplicate_rank_fatal_lines_and_keeps_single_rank_verbatim()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("summary_standalone_rank_fatal")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8404)));
+    let clock = Arc::new(FakeClock::new(1_700_000_275_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_standalone_rank_fatals")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "standalone_rank_fatals")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_standalone_rank_fatals.raw.log")?;
+
+    let content = concat!(
+        "rank 0: RuntimeError: NCCL communicator aborted\n",
+        "rank 1: RuntimeError: NCCL communicator aborted\n",
+        "rank 2: RuntimeError: NCCL communicator aborted\n",
+        "rank 3: RuntimeError: NCCL communicator aborted\n",
+        "rank 4: ValueError: invalid tensor shard\n",
+        "rank 5: ValueError: invalid tensor shard\n"
+    );
+
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: content.lines().count(),
+        compacted_line_count: content.lines().count(),
+        has_fatal_trace: true,
+        content_text: content.to_owned(),
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_275_001,
+    })?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_standalone_rank_12")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    let data = parsed
+        .data
+        .ok_or("missing standalone rank fatal summary data")?;
+    let lines: Vec<&str> = data.log_lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "rank 0: RuntimeError: NCCL communicator aborted",
+            "[... 3 duplicate rank fatal lines collapsed ...]",
+            "rank 4: ValueError: invalid tensor shard",
+            "[... 1 duplicate rank fatal line collapsed ...]",
+        ]
+    );
+
+    let single_exp = ExperimentId::new("exp_single_nonrank_verbatim")?;
+    seed_experiment_for_summary_test(&store, &single_exp, "single_nonrank_verbatim")?;
+    let single_tb = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"/workspace/train.py\", line 14, in main\n",
+        "    step()\n",
+        "ValueError: bad batch\n",
+        "Traceback (most recent call last):\n",
+        "  File \"/workspace/train.py\", line 14, in main\n",
+        "    step()\n",
+        "ValueError: bad batch\n"
+    );
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: single_exp.clone(),
+        stream: LogStream::Stderr,
+        seq: 1,
+        raw_bytes: single_tb.len(),
+        compacted_bytes: single_tb.len(),
+        raw_line_count: 8,
+        compacted_line_count: 8,
+        has_fatal_trace: true,
+        content_text: single_tb.to_owned(),
+        artifact_ref: Some(artifact_ref),
+        created_at_ms: 1_700_000_275_002,
+    })?;
+
+    let single_bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_single_nonrank_12")?,
+        LogAndMetricsInput {
+            exp_id: single_exp,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(single_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let single_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(single_bounded.as_str())?;
+    let single_data = single_parsed
+        .data
+        .ok_or("missing single nonrank summary data")?;
+    let single_lines: Vec<&str> = single_data
+        .log_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    let expected: Vec<&str> = single_tb.lines().collect();
+    assert_eq!(single_lines, expected);
     Ok(())
 }
