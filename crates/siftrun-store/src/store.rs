@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -35,6 +35,23 @@ const LOG_CHUNK_COLUMNS: &str = "\
 
 const MAX_SQL_EXCLUDED_IDS: usize = 512;
 const MAX_SQL_ASCII_TERM_PREDICATES: usize = 256;
+
+const LATEST_SERIES_AND_ANOMALIES_SQL: &str = "\
+    SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
+           m.unit, m.is_anomaly, m.source_seq, m.recorded_at_ms \
+    FROM metrics m \
+    INNER JOIN ( \
+        SELECT MAX(metric_id) AS keep_id \
+        FROM metrics \
+        WHERE exp_id = ?1 \
+        GROUP BY name \
+        UNION \
+        SELECT MAX(metric_id) AS keep_id \
+        FROM metrics \
+        WHERE exp_id = ?1 AND is_anomaly = 1 \
+        GROUP BY name \
+    ) k ON m.metric_id = k.keep_id \
+    ORDER BY m.metric_id DESC;";
 
 pub struct SqliteExperimentStore {
     conn: Mutex<Connection>,
@@ -706,23 +723,33 @@ impl ExperimentStore for SqliteExperimentStore {
             return Ok(Vec::new());
         }
 
+        let limit_usize = i64_to_usize("query_metrics.limit", u32_to_i64(query.limit))?;
         let plan = build_metrics_sql_plan(query);
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(&plan.sql)
-            .map_err(|err| sqlite_err("prepare query_metrics", err))?;
+        let mut out = {
+            let mut stmt = conn
+                .prepare(&plan.sql)
+                .map_err(|err| sqlite_err("prepare query_metrics", err))?;
 
-        let mut rows = stmt
-            .query(params_from_iter(plan.bound_values.iter()))
-            .map_err(|err| sqlite_err("query metrics", err))?;
+            let mut rows = stmt
+                .query(params_from_iter(plan.bound_values.iter()))
+                .map_err(|err| sqlite_err("query metrics", err))?;
 
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|err| sqlite_err("iterate query_metrics", err))?
-        {
-            out.push(decode_metric_record(row)?);
+            let mut latest = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| sqlite_err("iterate query_metrics", err))?
+            {
+                latest.push(decode_metric_record(row)?);
+            }
+            latest
+        };
+
+        if query.names.is_none() && out.len() == limit_usize {
+            let required = query_latest_series_and_anomalies(&conn, &query.exp_id)?;
+            return Ok(merge_retained_metrics(out, required, limit_usize));
         }
+
         out.reverse();
         Ok(out)
     }
@@ -947,6 +974,69 @@ fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
     };
 
     MetricsSqlPlan { sql, bound_values }
+}
+
+fn query_latest_series_and_anomalies(
+    conn: &Connection,
+    exp_id: &ExperimentId,
+) -> Result<Vec<MetricRecord>, CoreError> {
+    let mut stmt = conn
+        .prepare(LATEST_SERIES_AND_ANOMALIES_SQL)
+        .map_err(|err| sqlite_err("prepare query_latest_series_and_anomalies", err))?;
+
+    let mut rows = stmt
+        .query(params![exp_id.as_str()])
+        .map_err(|err| sqlite_err("query latest_series_and_anomalies", err))?;
+
+    let mut required = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err("iterate latest_series_and_anomalies", err))?
+    {
+        required.push(decode_metric_record(row)?);
+    }
+    Ok(required)
+}
+
+fn merge_retained_metrics(
+    latest_desc: Vec<MetricRecord>,
+    required_desc: Vec<MetricRecord>,
+    limit: usize,
+) -> Vec<MetricRecord> {
+    let existing_ids: HashSet<i64> = latest_desc.iter().map(|rec| rec.metric_id).collect();
+    if required_desc
+        .iter()
+        .all(|rec| existing_ids.contains(&rec.metric_id))
+    {
+        let mut out = latest_desc;
+        out.reverse();
+        return out;
+    }
+
+    let capacity = limit.min(latest_desc.len().saturating_add(required_desc.len()));
+    let mut merged = Vec::with_capacity(capacity);
+    let mut included_ids = HashSet::with_capacity(capacity);
+
+    for rec in required_desc {
+        if merged.len() >= limit {
+            break;
+        }
+        if included_ids.insert(rec.metric_id) {
+            merged.push(rec);
+        }
+    }
+
+    for rec in latest_desc {
+        if merged.len() >= limit {
+            break;
+        }
+        if included_ids.insert(rec.metric_id) {
+            merged.push(rec);
+        }
+    }
+
+    merged.sort_by_key(|rec| rec.metric_id);
+    merged
 }
 
 struct FallbackSearchParams<'a> {
@@ -1939,6 +2029,35 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn latest_series_and_anomalies_sql_plan_uses_index_without_full_table_scan()
+    -> Result<(), Box<dyn Error>> {
+        use rusqlite::params;
+
+        use super::LATEST_SERIES_AND_ANOMALIES_SQL;
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        let explain_sql = format!("EXPLAIN QUERY PLAN {LATEST_SERIES_AND_ANOMALIES_SQL}");
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let mut rows = stmt.query(params!["exp_retention_plan"])?;
+        let mut details = Vec::new();
+        while let Some(row) = rows.next()? {
+            let detail: String = row.get(3)?;
+            details.push(detail);
+        }
+        let combined = details.join(" | ");
+        assert!(
+            combined.contains("idx_metrics_exp_name_step"),
+            "expected retention query to use idx_metrics_exp_name_step, got: {combined}"
+        );
+        assert!(
+            !combined.contains("SCAN metrics"),
+            "expected retention query to avoid full table scan, got: {combined}"
+        );
         Ok(())
     }
 }

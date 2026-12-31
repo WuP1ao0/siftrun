@@ -2012,3 +2012,254 @@ fn query_metrics_preserves_short_run_late_anomalies_and_edge_cases() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn saturated_unfiltered_query_metrics_retains_rare_series_and_early_anomalies()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_metric_retention")?;
+    store.ensure_workspace(&ws)?;
+
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_metric_retention",
+        "exp_5002_rows",
+        None,
+        1000,
+    )?)?;
+
+    let mut batch = Vec::with_capacity(5002);
+    batch.push(ExtractedMetric::from_f64(
+        "val/acc@1",
+        Some(100),
+        Some(1),
+        88.75,
+        Some("%".to_owned()),
+        false,
+    ));
+    batch.push(ExtractedMetric::from_f64(
+        "grad_norm",
+        Some(105),
+        Some(1),
+        f64::INFINITY,
+        None,
+        false,
+    ));
+    for step in 101..=2600i64 {
+        let epoch = Some((step - 1) / 500 + 1);
+        batch.push(ExtractedMetric::from_f64(
+            "train/loss",
+            Some(step),
+            epoch,
+            2.0 - (step as f64) * 0.0005,
+            None,
+            false,
+        ));
+        batch.push(ExtractedMetric::from_f64(
+            "grad_norm",
+            Some(step),
+            epoch,
+            0.5 + ((step % 10) as f64) * 0.01,
+            None,
+            false,
+        ));
+    }
+    assert_eq!(batch.len(), 5002);
+    store.record_metrics(&exp.exp_id, 1, 2000, &batch)?;
+
+    let retained_20 = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: None,
+        limit: 20,
+    })?;
+    assert_eq!(retained_20.len(), 20);
+    assert!(
+        retained_20
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    let val_20 = retained_20
+        .iter()
+        .find(|m| m.name == "val/acc@1")
+        .ok_or("expected val/acc@1 to be retained in limit=20")?;
+    assert_eq!(val_20.step, Some(100));
+    assert_eq!(val_20.value_f64, Some(88.75));
+    assert_eq!(val_20.unit.as_deref(), Some("%"));
+    assert!(!val_20.is_anomaly);
+
+    let anom_20 = retained_20
+        .iter()
+        .find(|m| m.name == "grad_norm" && m.is_anomaly)
+        .ok_or("expected early anomalous grad_norm to be retained in limit=20")?;
+    assert_eq!(anom_20.step, Some(105));
+    assert_eq!(anom_20.value_f64, None);
+    assert_eq!(anom_20.special_value, Some(MetricSpecialValue::PosInf));
+    assert!(anom_20.is_anomaly);
+
+    assert!(
+        retained_20
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(2600))
+    );
+    assert!(
+        retained_20
+            .iter()
+            .any(|m| m.name == "grad_norm" && m.step == Some(2600) && !m.is_anomaly)
+    );
+
+    let retained_4096 = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id.clone(),
+        names: None,
+        limit: 4096,
+    })?;
+    assert_eq!(retained_4096.len(), 4096);
+    assert!(
+        retained_4096
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert!(
+        retained_4096
+            .iter()
+            .any(|m| m.name == "val/acc@1" && m.step == Some(100) && m.value_f64 == Some(88.75))
+    );
+    assert!(
+        retained_4096
+            .iter()
+            .any(|m| m.name == "grad_norm" && m.step == Some(105) && m.is_anomaly)
+    );
+    assert!(
+        retained_4096
+            .iter()
+            .any(|m| m.name == "train/loss" && m.step == Some(2600))
+    );
+    assert!(
+        retained_4096
+            .iter()
+            .any(|m| m.name == "grad_norm" && m.step == Some(2600) && !m.is_anomaly)
+    );
+
+    let filtered_20 = store.query_metrics(&MetricQuery {
+        exp_id: exp.exp_id,
+        names: Some(vec!["train/loss".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(filtered_20.len(), 20);
+    assert!(filtered_20.iter().all(|m| m.name == "train/loss"));
+    let expected_steps: Vec<Option<i64>> = (2581..=2600).map(Some).collect();
+    assert_eq!(
+        filtered_20.iter().map(|m| m.step).collect::<Vec<_>>(),
+        expected_steps
+    );
+    assert!(
+        filtered_20
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn query_metrics_retention_caps_many_distinct_series_and_preserves_unsaturated_runs()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_metric_retention_edges")?;
+    store.ensure_workspace(&ws)?;
+
+    let many_exp = store.create_experiment(&sample_experiment(
+        "ws_metric_retention_edges",
+        "exp_30_series",
+        None,
+        1000,
+    )?)?;
+    let mut series_batch = Vec::with_capacity(80);
+    for idx in 1..=30i64 {
+        series_batch.push(ExtractedMetric::from_f64(
+            format!("metric_{idx:02}"),
+            Some(1),
+            Some(1),
+            idx as f64,
+            None,
+            false,
+        ));
+    }
+    for step in 2..=51i64 {
+        series_batch.push(ExtractedMetric::from_f64(
+            "metric_30",
+            Some(step),
+            Some(2),
+            30.0 + step as f64,
+            None,
+            false,
+        ));
+    }
+    store.record_metrics(&many_exp.exp_id, 1, 2000, &series_batch)?;
+
+    let capped = store.query_metrics(&MetricQuery {
+        exp_id: many_exp.exp_id,
+        names: None,
+        limit: 10,
+    })?;
+    assert_eq!(capped.len(), 10);
+    assert!(
+        capped
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    let expected_names: Vec<String> = (21..=30).map(|idx| format!("metric_{idx:02}")).collect();
+    let actual_names: Vec<String> = capped.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(actual_names, expected_names);
+    let latest_m30 = capped.last().ok_or("expected metric_30 as newest row")?;
+    assert_eq!(latest_m30.name, "metric_30");
+    assert_eq!(latest_m30.step, Some(51));
+    assert_eq!(latest_m30.value_f64, Some(81.0));
+
+    let unsat_exp = store.create_experiment(&sample_experiment(
+        "ws_metric_retention_edges",
+        "exp_unsat_5",
+        None,
+        1100,
+    )?)?;
+    let unsat_batch = vec![
+        ExtractedMetric::from_f64("train/loss", Some(1), Some(1), 1.2, None, false),
+        ExtractedMetric::from_f64(
+            "val/acc@1",
+            Some(1),
+            Some(1),
+            71.0,
+            Some("%".to_owned()),
+            false,
+        ),
+        ExtractedMetric::from_f64("train/loss", Some(2), Some(1), 0.9, None, false),
+        ExtractedMetric::from_f64("grad_norm", Some(2), Some(1), f64::NAN, None, false),
+        ExtractedMetric::from_f64("train/loss", Some(3), Some(2), 0.7, None, false),
+    ];
+    store.record_metrics(&unsat_exp.exp_id, 1, 2100, &unsat_batch)?;
+
+    let unsat = store.query_metrics(&MetricQuery {
+        exp_id: unsat_exp.exp_id,
+        names: None,
+        limit: 20,
+    })?;
+    assert_eq!(unsat.len(), 5);
+    assert!(
+        unsat
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    assert_eq!(
+        unsat
+            .iter()
+            .map(|m| (m.name.as_str(), m.step))
+            .collect::<Vec<_>>(),
+        vec![
+            ("train/loss", Some(1)),
+            ("val/acc@1", Some(1)),
+            ("train/loss", Some(2)),
+            ("grad_norm", Some(2)),
+            ("train/loss", Some(3)),
+        ]
+    );
+    Ok(())
+}
