@@ -724,6 +724,48 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
             fatal_payload: "OSError: [Errno 30] Read-only file system: '/mnt/ckpt/model.pt'",
             expected_sentinels: &["Read-only file system"],
         },
+        PositiveFatalCase {
+            case_id: "c29_os_eaddrinuse",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 98] Address already in use",
+            expected_sentinels: &["Address already in use"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_emfile",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 24] Too many open files",
+            expected_sentinels: &["Too many open files"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_enomem",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 12] Cannot allocate memory",
+            expected_sentinels: &["Cannot allocate memory"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_sigill",
+            stream: LogStream::Stderr,
+            fatal_payload: "Illegal instruction (core dumped)",
+            expected_sentinels: &["Illegal instruction (core dumped)"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_econnreset",
+            stream: LogStream::Stderr,
+            fatal_payload: "ConnectionResetError: [Errno 104] Connection reset by peer",
+            expected_sentinels: &["Connection reset by peer"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_lander_npm_err_lower",
+            stream: LogStream::Stderr,
+            fatal_payload: "npm err! missing script: build",
+            expected_sentinels: &["npm err! missing script: build"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_lander_slurmstepd_preempted",
+            stream: LogStream::Stderr,
+            fatal_payload: "slurmstepd: job 42 preempted by higher priority partition",
+            expected_sentinels: &["job 42 preempted by higher priority partition"],
+        },
     ]
 }
 
@@ -888,6 +930,26 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             case_id: "c28_read_only_mode_enabled_antifp",
             stream: LogStream::Stdout,
             payload: "read-only mode enabled",
+        },
+        NegativeBenignCase {
+            case_id: "c29_zero_open_files_antifp",
+            stream: LogStream::Stdout,
+            payload: "0 open files",
+        },
+        NegativeBenignCase {
+            case_id: "c29_instruction_count_antifp",
+            stream: LogStream::Stdout,
+            payload: "instruction count: 42",
+        },
+        NegativeBenignCase {
+            case_id: "c29_peer_connected_antifp",
+            stream: LogStream::Stdout,
+            payload: "peer connected",
+        },
+        NegativeBenignCase {
+            case_id: "c29_allocated_memory_antifp",
+            stream: LogStream::Stdout,
+            payload: "allocated memory: 12 GB",
         },
     ]
 }
@@ -3762,4 +3824,472 @@ fn c28_onnx_npm_fs_fatal_parity_lock() -> Result<(), Box<dyn Error>> {
         },
     ];
     assert_c28_fatal_parity_batch("c28_onnx_npm_fs", 93_000, &positives, &negatives)
+}
+
+fn assert_c29_fatal_parity_batch(
+    label: &str,
+    base_ts: i64,
+    positives: &[PositiveFatalCase],
+    negatives: &[NegativeBenignCase],
+) -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new(label)?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    for (idx, case) in positives.iter().enumerate() {
+        let raw = build_padded_fatal_chunk(case.fatal_payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            processed.has_fatal_trace,
+            "DeterministicLogProcessor missed Cycle 29 fatal case '{}'",
+            case.case_id
+        );
+        assert!(
+            processed.compacted_line_count >= 45,
+            "Cycle 29 fatal case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_pos_{idx:02}"),
+            case.case_id,
+            base_ts + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 100 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_pos_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 29 summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(
+            parsed.status,
+            EnvelopeStatus::Ok,
+            "summary query failed for Cycle 29 case '{}'",
+            case.case_id
+        );
+        let summary = parsed
+            .data
+            .ok_or_else(|| format!("missing summary data for Cycle 29 case '{}'", case.case_id))?;
+        assert!(
+            summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace was false for Cycle 29 case '{}'",
+            case.case_id
+        );
+        for &sentinel in case.expected_sentinels {
+            assert!(
+                summary
+                    .log_lines
+                    .iter()
+                    .any(|line| line.text.contains(sentinel)),
+                "split-brain drift on Cycle 29 case '{}': expected sentinel {:?} in summary.log_lines={:?}",
+                case.case_id,
+                sentinel,
+                summary.log_lines
+            );
+        }
+    }
+
+    for (idx, case) in negatives.iter().enumerate() {
+        let raw = build_padded_negative_chunk(case.payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            !processed.has_fatal_trace,
+            "DeterministicLogProcessor false-positived Cycle 29 benign case '{}': {:?}",
+            case.case_id, case.payload
+        );
+        assert!(
+            processed.compacted_line_count >= 36,
+            "Cycle 29 benign case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_neg_{idx:02}"),
+            case.case_id,
+            base_ts + 500 + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 600 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_neg_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 29 anti-FP summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        let summary = parsed.data.ok_or_else(|| {
+            format!(
+                "missing summary data for Cycle 29 benign case '{}'",
+                case.case_id
+            )
+        })?;
+        assert!(
+            !summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace false-positived Cycle 29 benign case '{}'",
+            case.case_id
+        );
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .all(|line| !line.text.contains(case.payload)),
+            "summary.rs promoted Cycle 29 benign case '{}' as fatal ahead of teardown lines: {:?}",
+            case.case_id,
+            summary.log_lines
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c29_hf_logger_compaction_and_signal_preservation_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c29_hf_logger")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let mut raw = String::new();
+    let startup_lines = [
+        "[INFO|configuration_utils.py:728] 2026-12-31 09:10:01,123 >> loading configuration file config.json from cache at /root/.cache/huggingface/hub/models--meta-llama/config.json",
+        "[INFO|configuration_utils.py:796] 2026-12-31 09:10:01,140 >> Model config LlamaConfig { architectures: [LlamaForCausalLM], hidden_size: 4096, num_hidden_layers: 32 }",
+        "[INFO|tokenization_utils_base.py:2163] 2026-12-31 09:10:01,250 >> loading file tokenizer.model from cache at /root/.cache/huggingface/hub/models--meta-llama/tokenizer.model",
+        "[INFO|tokenization_utils_base.py:2163] 2026-12-31 09:10:01,260 >> loading file tokenizer.json from cache at /root/.cache/huggingface/hub/models--meta-llama/tokenizer.json",
+        "[INFO|tokenization_utils_base.py:2163] 2026-12-31 09:10:01,270 >> loading file added_tokens.json from cache at /root/.cache/huggingface/hub/models--meta-llama/added_tokens.json",
+        "[INFO|tokenization_utils_base.py:2163] 2026-12-31 09:10:01,280 >> loading file special_tokens_map.json from cache at /root/.cache/huggingface/hub/models--meta-llama/special_tokens_map.json",
+        "[INFO|tokenization_utils_base.py:2163] 2026-12-31 09:10:01,290 >> loading file tokenizer_config.json from cache at /root/.cache/huggingface/hub/models--meta-llama/tokenizer_config.json",
+        "[INFO|modeling_utils.py:3474] 2026-12-31 09:10:02,100 >> loading weights file model.safetensors.index.json from cache at /root/.cache/huggingface/hub/models--meta-llama/model.safetensors.index.json",
+        "[INFO|modeling_utils.py:3482] 2026-12-31 09:10:02,210 >> Instantiating LlamaForCausalLM model under default dtype torch.bfloat16.",
+        "[INFO|modeling_utils.py:3501] 2026-12-31 09:10:02,320 >> Generate config GenerationConfig { bos_token_id: 128000, eos_token_id: 128001, pad_token_id: 128001 }",
+        "[INFO|modeling_utils.py:4102] 2026-12-31 09:10:03,100 >> Loading checkpoint shard 1 of 4 from /root/.cache/huggingface/hub/models--meta-llama/model-00001-of-00004.safetensors",
+        "[INFO|modeling_utils.py:4102] 2026-12-31 09:10:03,400 >> Loading checkpoint shard 2 of 4 from /root/.cache/huggingface/hub/models--meta-llama/model-00002-of-00004.safetensors",
+        "[INFO|modeling_utils.py:4102] 2026-12-31 09:10:03,700 >> Loading checkpoint shard 3 of 4 from /root/.cache/huggingface/hub/models--meta-llama/model-00003-of-00004.safetensors",
+        "[INFO|modeling_utils.py:4102] 2026-12-31 09:10:04,000 >> Loading checkpoint shard 4 of 4 from /root/.cache/huggingface/hub/models--meta-llama/model-00004-of-00004.safetensors",
+        "[INFO|modeling_utils.py:4289] 2026-12-31 09:10:04,500 >> All model checkpoint weights were used when initializing LlamaForCausalLM.",
+        "[INFO|trainer.py:665] 2026-12-31 09:10:05,000 >> Using auto half precision backend for bf16 training on cuda:0",
+        "[INFO|trainer.py:2128] 2026-12-31 09:10:05,240 >> ***** Running training *****",
+        "[INFO|trainer.py:2129] 2026-12-31 09:10:05,241 >>   Num examples = 52,002",
+        "[INFO|trainer.py:2130] 2026-12-31 09:10:05,242 >>   Num Epochs = 3",
+        "[INFO|trainer.py:2131] 2026-12-31 09:10:05,243 >>   Instantaneous batch size per device = 4",
+        "[INFO|trainer.py:2132] 2026-12-31 09:10:05,244 >>   Total train batch size (w. parallel, distributed & accumulation) = 32",
+        "[INFO|trainer.py:2133] 2026-12-31 09:10:05,245 >>   Gradient Accumulation steps = 8",
+        "[INFO|trainer.py:2134] 2026-12-31 09:10:05,246 >>   Total optimization steps = 4,875",
+        "[INFO|trainer.py:2135] 2026-12-31 09:10:05,247 >>   Number of trainable parameters = 6,815,744",
+    ];
+    for line in startup_lines {
+        let _ = writeln!(raw, "{line}");
+    }
+    for shard in 1..=12usize {
+        let _ = writeln!(
+            raw,
+            "[INFO|modeling_utils.py:4120] 2026-12-31 09:10:06,{shard:03} >> Moving adapter tensor shard {shard:02} onto device cuda:0 with pin_memory enabled"
+        );
+    }
+
+    let metric_line = "[INFO|trainer.py:2200] 2026-12-31 09:12:00,000 >> {'loss': 0.412, 'learning_rate': 5e-5, 'epoch': 1.0}";
+    let warning_line = "[WARNING|modeling_utils.py:4280] 2026-12-31 09:12:01,000 >> Some weights were not initialized";
+    let fatal_line = "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB";
+    let _ = writeln!(raw, "{metric_line}");
+    let _ = writeln!(raw, "{warning_line}");
+    let _ = writeln!(raw, "{fatal_line}");
+
+    let processed = processor.process_chunk(LogStream::Stderr, raw.as_bytes());
+    let stats = CompressionStats::from_totals(
+        processed.raw_bytes as u64,
+        processed.compacted_bytes as u64,
+        processed.has_fatal_trace,
+    );
+
+    assert!(
+        processed.has_fatal_trace,
+        "DeterministicLogProcessor missed CUDA OOM fatal after HF logger stream"
+    );
+    assert!(
+        stats.compression_ratio >= 0.78,
+        "expected >= 0.78 compaction ratio on Cycle 29 HF logger startup stream, got {:.4} ({} -> {} B)\n{}",
+        stats.compression_ratio,
+        processed.raw_bytes,
+        processed.compacted_bytes,
+        processed.compacted_text
+    );
+    assert!(
+        processed.compacted_text.contains("[repeated "),
+        "expected HF logger info lines to fold into [repeated ...]: {}",
+        processed.compacted_text
+    );
+    for preserved in [metric_line, warning_line, fatal_line] {
+        assert!(
+            processed
+                .compacted_text
+                .lines()
+                .any(|line| line == preserved),
+            "signal line missing from compacted text: expected {preserved:?} in {:?}",
+            processed.compacted_text
+        );
+    }
+
+    let loss_metric = processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "loss")
+        .ok_or("missing loss metric from Cycle 29 HF logger trainer line")?;
+    assert!(
+        approx_eq(
+            loss_metric.value_f64.ok_or("missing finite loss value")?,
+            0.412,
+            1e-6
+        ),
+        "unexpected loss value from HF logger stream: {:?}",
+        loss_metric.value_f64
+    );
+
+    let exp_id = register_experiment(&store, "exp_c29_hf_logger", "c29_hf_logger", 94_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 94_001, &processed)?;
+    store.record_metrics(&exp_id, 1, 94_001, &processed.extracted_metrics)?;
+
+    let bounded_tail = worker.query_log_and_metrics_json(
+        RequestId::new("req_c29_hf_logger_tail")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Tail,
+            query: None,
+            stream: Some(LogStream::Stderr),
+            metric_names: None,
+            cursor: None,
+            limit: Some(25),
+        },
+    );
+    assert!(
+        bounded_tail.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 29 HF logger tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_tail.len()
+    );
+    let parsed_tail: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_tail.as_str())?;
+    assert_eq!(parsed_tail.status, EnvelopeStatus::Ok);
+    let tail_data = parsed_tail
+        .data
+        .ok_or("missing Cycle 29 HF logger tail data")?;
+    assert!(
+        tail_data.compression.compression_ratio >= 0.78,
+        "tail compression ratio dropped below 0.78: {:.4}",
+        tail_data.compression.compression_ratio
+    );
+    for preserved in [metric_line, warning_line, fatal_line] {
+        assert!(
+            tail_data
+                .log_lines
+                .iter()
+                .any(|line| line.text == preserved),
+            "expected verbatim signal line {preserved:?} in WorkerRuntime tail: {:?}",
+            tail_data.log_lines
+        );
+    }
+
+    let bounded_metrics = worker.query_log_and_metrics_json(
+        RequestId::new("req_c29_hf_logger_metrics")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: Some(vec!["loss".to_owned()]),
+            cursor: None,
+            limit: Some(10),
+        },
+    );
+    assert!(
+        bounded_metrics.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 29 HF logger metrics exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_metrics.len()
+    );
+    let parsed_metrics: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_metrics.as_str())?;
+    assert_eq!(parsed_metrics.status, EnvelopeStatus::Ok);
+    let metrics_data = parsed_metrics
+        .data
+        .ok_or("missing Cycle 29 HF logger metrics data")?;
+    assert!(
+        metrics_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "loss" && m.value_f64.is_some_and(|v| approx_eq(v, 0.412, 1e-6))),
+        "loss=0.412 missing from WorkerRuntime metrics query: {:?}",
+        metrics_data.metrics
+    );
+
+    let bounded_summary = worker.query_log_and_metrics_json(
+        RequestId::new("req_c29_hf_logger_summary")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_summary.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 29 HF logger summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_summary.len()
+    );
+    let parsed_summary: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_summary.as_str())?;
+    assert_eq!(parsed_summary.status, EnvelopeStatus::Ok);
+    let summary_data = parsed_summary
+        .data
+        .ok_or("missing Cycle 29 HF logger summary data")?;
+    assert!(
+        summary_data.compression.has_fatal_trace,
+        "Cycle 29 HF logger summary.compression.has_fatal_trace was false"
+    );
+    assert!(
+        summary_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("CUDA out of memory")),
+        "CUDA out of memory missing from Cycle 29 HF logger summary.log_lines: {:?}",
+        summary_data.log_lines
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c29_os_fatals_differential_parity_lock() -> Result<(), Box<dyn Error>> {
+    let positives = [
+        PositiveFatalCase {
+            case_id: "c29_os_eaddrinuse",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 98] Address already in use",
+            expected_sentinels: &["Address already in use"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_emfile",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 24] Too many open files",
+            expected_sentinels: &["Too many open files"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_enomem",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 12] Cannot allocate memory",
+            expected_sentinels: &["Cannot allocate memory"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_sigill",
+            stream: LogStream::Stderr,
+            fatal_payload: "Illegal instruction (core dumped)",
+            expected_sentinels: &["Illegal instruction (core dumped)"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_os_econnreset",
+            stream: LogStream::Stderr,
+            fatal_payload: "ConnectionResetError: [Errno 104] Connection reset by peer",
+            expected_sentinels: &["Connection reset by peer"],
+        },
+    ];
+    let negatives = [
+        NegativeBenignCase {
+            case_id: "c29_zero_open_files",
+            stream: LogStream::Stdout,
+            payload: "0 open files",
+        },
+        NegativeBenignCase {
+            case_id: "c29_instruction_count",
+            stream: LogStream::Stdout,
+            payload: "instruction count: 42",
+        },
+        NegativeBenignCase {
+            case_id: "c29_peer_connected",
+            stream: LogStream::Stdout,
+            payload: "peer connected",
+        },
+        NegativeBenignCase {
+            case_id: "c29_allocated_memory",
+            stream: LogStream::Stdout,
+            payload: "allocated memory: 12 GB",
+        },
+    ];
+    assert_c29_fatal_parity_batch("c29_os_fatals", 95_000, &positives, &negatives)
+}
+
+#[test]
+fn c29_lander_parity_npm_and_slurm_preempt_lock() -> Result<(), Box<dyn Error>> {
+    let positives = [
+        PositiveFatalCase {
+            case_id: "c29_lander_npm_err_lower",
+            stream: LogStream::Stderr,
+            fatal_payload: "npm err! missing script: build",
+            expected_sentinels: &["npm err! missing script: build"],
+        },
+        PositiveFatalCase {
+            case_id: "c29_lander_slurmstepd_preempted",
+            stream: LogStream::Stderr,
+            fatal_payload: "slurmstepd: job 42 preempted by higher priority partition",
+            expected_sentinels: &["job 42 preempted by higher priority partition"],
+        },
+    ];
+    let negatives = [
+        NegativeBenignCase {
+            case_id: "c29_lander_npm_err_info_antifp",
+            stream: LogStream::Stdout,
+            payload: "INFO npm err! telemetry check passed",
+        },
+        NegativeBenignCase {
+            case_id: "c29_lander_slurmstepd_info_antifp",
+            stream: LogStream::Stdout,
+            payload: "slurmstepd: info: job 42 completed normally",
+        },
+    ];
+    assert_c29_fatal_parity_batch("c29_lander_parity", 96_000, &positives, &negatives)
 }
