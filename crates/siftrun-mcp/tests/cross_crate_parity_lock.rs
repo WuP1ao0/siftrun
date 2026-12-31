@@ -549,6 +549,136 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
             fatal_payload: "Out of memory: Killed process 18492 (python)",
             expected_sentinels: &["Out of memory: Killed process 18492 (python)"],
         },
+        PositiveFatalCase {
+            case_id: "c25_torchrun_elastic_failed",
+            stream: LogStream::Stderr,
+            fatal_payload: "torch/distributed/elastic/multiprocessing/api.py: failed (exitcode: -9) local_rank: 2",
+            expected_sentinels: &[
+                "torch/distributed/elastic/multiprocessing/api.py: failed (exitcode: -9) local_rank: 2",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c25_rust_cargo_test_case_failed",
+            stream: LogStream::Stdout,
+            fatal_payload: "test engine::tests::bad_shape ... FAILED",
+            expected_sentinels: &["test engine::tests::bad_shape ... FAILED"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_rust_cargo_test_summary_failed",
+            stream: LogStream::Stdout,
+            fatal_payload: "test result: FAILED. 12 passed; 1 failed",
+            expected_sentinels: &["test result: FAILED. 12 passed; 1 failed"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_go_test_fail",
+            stream: LogStream::Stdout,
+            fatal_payload: "--- FAIL: TestTrainLoop (0.14s)",
+            expected_sentinels: &["--- FAIL: TestTrainLoop (0.14s)"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_r_error_in",
+            stream: LogStream::Stderr,
+            fatal_payload: "Error in lm(y ~ x): object 'y' not found",
+            expected_sentinels: &["Error in lm(y ~ x): object 'y' not found"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_r_execution_halted",
+            stream: LogStream::Stderr,
+            fatal_payload: "Execution halted",
+            expected_sentinels: &["Execution halted"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_docker_daemon_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "Error response from daemon: pull access denied for private/image",
+            expected_sentinels: &[
+                "Error response from daemon: pull access denied for private/image",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c25_oci_runtime_create_failed",
+            stream: LogStream::Stderr,
+            fatal_payload: "OCI runtime create failed: container_linux.go:380",
+            expected_sentinels: &["OCI runtime create failed: container_linux.go:380"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_nvml_driver_mismatch",
+            stream: LogStream::Stderr,
+            fatal_payload: "Failed to initialize NVML: Driver/library version mismatch",
+            expected_sentinels: &["Failed to initialize NVML: Driver/library version mismatch"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_bibtex_open_database_file",
+            stream: LogStream::Stdout,
+            fatal_payload: "I couldn't open database file refs.bib",
+            expected_sentinels: &["I couldn't open database file refs.bib"],
+        },
+        PositiveFatalCase {
+            case_id: "c25_latexmk_errors",
+            stream: LogStream::Stderr,
+            fatal_payload: "Latexmk: Errors, so I did not complete making targets",
+            expected_sentinels: &["Latexmk: Errors, so I did not complete making targets"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_glibc_double_free_corruption",
+            stream: LogStream::Stderr,
+            fatal_payload: "double free or corruption (out)",
+            expected_sentinels: &["double free or corruption (out)"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_glibc_malloc_corrupted_top_size",
+            stream: LogStream::Stderr,
+            fatal_payload: "malloc(): corrupted top size",
+            expected_sentinels: &["malloc(): corrupted top size"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_glibc_free_invalid_pointer",
+            stream: LogStream::Stderr,
+            fatal_payload: "free(): invalid pointer",
+            expected_sentinels: &["free(): invalid pointer"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_glibc_munmap_chunk_invalid_pointer",
+            stream: LogStream::Stderr,
+            fatal_payload: "munmap_chunk(): invalid pointer",
+            expected_sentinels: &["munmap_chunk(): invalid pointer"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_glibc_corrupted_size_vs_prev_size",
+            stream: LogStream::Stderr,
+            fatal_payload: "corrupted size vs. prev_size",
+            expected_sentinels: &["corrupted size vs. prev_size"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_cpp_pure_virtual_method_called",
+            stream: LogStream::Stderr,
+            fatal_payload: "pure virtual method called",
+            expected_sentinels: &["pure virtual method called"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_uv_ascii_no_solution",
+            stream: LogStream::Stderr,
+            fatal_payload: "x No solution found when resolving dependencies:",
+            expected_sentinels: &["x No solution found when resolving dependencies:"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_uv_unicode_no_solution",
+            stream: LogStream::Stderr,
+            fatal_payload: "\u{00d7} No solution found when resolving dependencies:",
+            expected_sentinels: &["\u{00d7} No solution found when resolving dependencies:"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_pip_error_no_matching_distribution",
+            stream: LogStream::Stderr,
+            fatal_payload: "ERROR: No matching distribution found for flash-attn==9.9.9",
+            expected_sentinels: &["ERROR: No matching distribution found for flash-attn==9.9.9"],
+        },
+        PositiveFatalCase {
+            case_id: "c26_pip_bare_no_matching_distribution",
+            stream: LogStream::Stderr,
+            fatal_payload: "No matching distribution found for flash-attn==9.9.9",
+            expected_sentinels: &["No matching distribution found for flash-attn==9.9.9"],
+        },
     ]
 }
 
@@ -643,6 +773,41 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             case_id: "c24_zero_killed_processes_and_aborted_jobs",
             stream: LogStream::Stderr,
             payload: "0 killed processes, 0 aborted jobs",
+        },
+        NegativeBenignCase {
+            case_id: "c25_multitask_aborted_trials_antifp",
+            stream: LogStream::Stdout,
+            payload: "INFO multitask eval: 42 aborted trials skipped, acc=0.88",
+        },
+        NegativeBenignCase {
+            case_id: "c25_subtask_killed_workers_antifp",
+            stream: LogStream::Stdout,
+            payload: "INFO subtask runner: 3 killed workers cleaned up",
+        },
+        NegativeBenignCase {
+            case_id: "c25_rust_cargo_test_result_ok",
+            stream: LogStream::Stdout,
+            payload: "test result: ok. 12 passed; 0 failed",
+        },
+        NegativeBenignCase {
+            case_id: "c26_zero_distributions_antifp",
+            stream: LogStream::Stdout,
+            payload: "0 distributions found in local cache",
+        },
+        NegativeBenignCase {
+            case_id: "c26_free_memory_antifp",
+            stream: LogStream::Stdout,
+            payload: "free memory: 24 GB available on GPU 0",
+        },
+        NegativeBenignCase {
+            case_id: "c26_solution_found_antifp",
+            stream: LogStream::Stdout,
+            payload: "solution found in 14 iterations",
+        },
+        NegativeBenignCase {
+            case_id: "c26_malloc_stats_ok_antifp",
+            stream: LogStream::Stdout,
+            payload: "malloc stats ok: 128 MB active",
         },
     ]
 }
@@ -1853,6 +2018,534 @@ fn l2_cycle24_epoch_bracket_coords_notebook_rollup_and_ssh_traversal_lock()
     assert!(
         matches!(root_escape_err, Err(CoreError::PathTraversalDenied(_))),
         "expected PathTraversalDenied for ../outside/evil.sh from '.', got: {root_escape_err:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn l2_cycle25_multiword_markdown_and_deepspeed_vllm_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c25_multiword_ds_vllm")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let metrics_raw = concat!(
+        "Top-1 Acc: 78.4%\n",
+        "Top-5 Acc: 94.2%\n",
+        "Exact Match: 82.3\n",
+        "F1 Score: 86.7\n",
+        "CLIP Score: 31.42\n",
+        "Mean IoU: 64.8%\n",
+        "Total steps: 500\n",
+        "Batch size: 32\n",
+        "Num steps: 1000\n",
+        "| Task | Acc | F1 |\n",
+        "| --- | --- | --- |\n",
+        "| gsm8k | 78.5 | 81.2 |\n",
+        "| mmlu | 69.4 | 71.0 |\n",
+    );
+    let metrics_chunk = processor.process_chunk(LogStream::Stdout, metrics_raw.as_bytes());
+    assert!(!metrics_chunk.has_fatal_trace);
+    assert_eq!(
+        metrics_chunk.extracted_metrics.len(),
+        10,
+        "expected exact 10 Cycle 25 metrics, got: {:?}",
+        metrics_chunk.extracted_metrics
+    );
+
+    let expected_metrics: [(&str, f64, Option<&str>); 10] = [
+        ("top_1_acc", 78.4, Some("%")),
+        ("top_5_acc", 94.2, Some("%")),
+        ("exact_match", 82.3, None),
+        ("f1_score", 86.7, None),
+        ("clip_score", 31.42, None),
+        ("mean_iou", 64.8, Some("%")),
+        ("gsm8k/acc", 78.5, None),
+        ("gsm8k/f1", 81.2, None),
+        ("mmlu/acc", 69.4, None),
+        ("mmlu/f1", 71.0, None),
+    ];
+    for (name, val, unit) in expected_metrics {
+        let metric = metrics_chunk
+            .extracted_metrics
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("missing expected Cycle 25 metric {name}"))?;
+        assert_eq!(
+            metric.unit.as_deref(),
+            unit,
+            "unexpected unit for Cycle 25 metric {name}"
+        );
+        assert!(
+            approx_eq(metric.value_f64.ok_or("finite value")?, val, 1e-6),
+            "unexpected value for Cycle 25 metric {name}: {:?}",
+            metric.value_f64
+        );
+    }
+    for forbidden in [
+        "steps",
+        "size",
+        "total_steps",
+        "batch_size",
+        "num_steps",
+        "acc",
+        "f1",
+        "match",
+        "score",
+        "iou",
+        "task",
+        "gsm8k",
+        "mmlu",
+    ] {
+        assert!(
+            !metrics_chunk
+                .extracted_metrics
+                .iter()
+                .any(|m| m.name == forbidden),
+            "unexpected Cycle 25 false positive metric '{forbidden}': {:?}",
+            metrics_chunk.extracted_metrics
+        );
+    }
+
+    let metrics_exp = register_experiment(
+        &store,
+        "exp_c25_metrics",
+        "c25_multiword_markdown_metrics",
+        60_000,
+    )?;
+    store.record_metrics(&metrics_exp, 1, 60_001, &metrics_chunk.extracted_metrics)?;
+    let metrics_env = worker.query_log_and_metrics(
+        RequestId::new("req_c25_metrics")?,
+        LogAndMetricsInput {
+            exp_id: metrics_exp,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
+    let metrics_data = metrics_env.data.ok_or("missing Cycle 25 metrics data")?;
+    assert_eq!(metrics_data.metrics.len(), 10);
+    for (name, val, unit) in expected_metrics {
+        assert!(
+            metrics_data.metrics.iter().any(|m| {
+                m.name == name
+                    && m.unit.as_deref() == unit
+                    && m.value_f64.is_some_and(|v| approx_eq(v, val, 1e-6))
+            }),
+            "Cycle 25 metric '{name}' missing from WorkerRuntime query: {:?}",
+            metrics_data.metrics
+        );
+    }
+
+    let ds_keys = [
+        "activation_checkpointing_config",
+        "aio_config",
+        "amp_enabled",
+        "autotuning_config",
+        "bfloat16_config",
+        "comms_logger_config",
+        "compression_config",
+        "curriculum_enabled",
+        "data_efficiency_config",
+        "eigenvalue_enabled",
+        "fp16_config",
+        "gradient_accumulation_steps",
+        "gradient_clipping",
+        "monitor_config",
+        "optimizer_params",
+        "scheduler_params",
+        "sparse_attention",
+        "steps_per_print",
+        "tensorboard_config",
+        "zero_optimization",
+    ];
+    let vllm_lines = [
+        "INFO 12-31 07:10:01 llm_engine.py:237] Initializing an LLM engine (v0.6.3) with config: model=meta-llama/Llama-3.1-8B",
+        "INFO 12-31 07:10:02 selector.py:135] Using Flash Attention backend.",
+        "INFO 12-31 07:10:03 pynccl.py:63] vLLM is using nccl==2.20.5",
+        "INFO 12-31 07:10:04 weight_utils.py:243] Using model weights format [*.safetensors]",
+        "(EngineCore_0 pid=18492) INFO 12-31 07:10:05 model_runner.py:1072] Loading model weights took 14.9595 GB",
+        "(RayWorkerWrapper pid=18493) INFO 12-31 07:10:06 worker.py:241] Memory profiling takes 1.23 seconds",
+        "INFO 12-31 07:10:07 [cache_engine.py:52] # GPU blocks: 4096, # CPU blocks: 512",
+        "INFO 12-31 07:10:08 model_runner.py:1415] Capturing cudagraphs for decoding.",
+        "INFO 12-31 07:10:09 model_runner.py:1530] Graph capturing finished in 8 secs, took 0.42 GiB",
+        "INFO 12-31 07:10:10 engine_client.py:112] init engine (profile, create kv cache, warmup model) took 21.45 seconds",
+    ];
+
+    let mut raw = String::new();
+    for (idx, key) in ds_keys.iter().enumerate() {
+        let _ = writeln!(
+            raw,
+            "[2026-12-31 07:10:{idx:02},123] [INFO] [config.py:1004:print]   {key} ..................... {{enabled: False}}"
+        );
+    }
+    for line in vllm_lines {
+        let _ = writeln!(raw, "{line}");
+    }
+    raw.push_str(
+        "WARNING 12-31 07:10:11 worker.py:402] KV cache utilization reached 98.5% before allocation\n",
+    );
+    raw.push_str("RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB\n");
+
+    let processed = processor.process_chunk(LogStream::Stderr, raw.as_bytes());
+    let stats = CompressionStats::from_totals(
+        processed.raw_bytes as u64,
+        processed.compacted_bytes as u64,
+        processed.has_fatal_trace,
+    );
+
+    assert!(processed.has_fatal_trace);
+    assert!(
+        processed.compacted_bytes * 5 <= processed.raw_bytes && stats.compression_ratio >= 0.80,
+        "expected >= 80% compaction for DeepSpeed+vLLM log, got ratio={:.4} ({} -> {})",
+        stats.compression_ratio,
+        processed.raw_bytes,
+        processed.compacted_bytes
+    );
+    assert!(processed.compacted_text.contains(
+        "WARNING 12-31 07:10:11 worker.py:402] KV cache utilization reached 98.5% before allocation"
+    ));
+    assert!(
+        processed
+            .compacted_text
+            .contains("RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB")
+    );
+
+    let compact_exp = register_experiment(
+        &store,
+        "exp_c25_ds_vllm",
+        "c25_deepspeed_vllm_compact",
+        60_100,
+    )?;
+    persist_processed_chunk(&store, &compact_exp, 1, 60_101, &processed)?;
+    let bounded = worker.query_log_and_metrics_json(
+        RequestId::new("req_c25_ds_vllm_summary")?,
+        LogAndMetricsInput {
+            exp_id: compact_exp,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 25 summary response exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded.len()
+    );
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed.data.ok_or("missing Cycle 25 summary data")?;
+    assert!(data.compression.has_fatal_trace);
+    assert!(
+        data.log_lines
+            .iter()
+            .any(|line| line.text.contains("RuntimeError: CUDA out of memory")),
+        "RuntimeError: CUDA out of memory missing from Cycle 25 summary: {:?}",
+        data.log_lines
+    );
+
+    Ok(())
+}
+
+#[test]
+fn l2_cycle26_quoted_phrase_store_parity_metrics_and_ray_lightning_lock()
+-> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c26_phrase_metrics_ray")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let phrase_exp = register_experiment(
+        &store,
+        "exp_c26_quoted_phrase_parity",
+        "c26_quoted_phrase_parity",
+        70_000,
+    )?;
+    for idx in 0..6u64 {
+        let decoy = format!("INFO chunk_{idx} out-of-memory guard enabled on device {idx}");
+        persist_raw_chunk(
+            &store,
+            &phrase_exp,
+            LogStream::Stdout,
+            idx + 1,
+            70_001 + i64::try_from(idx)?,
+            &decoy,
+            false,
+        )?;
+    }
+    persist_raw_chunk(
+        &store,
+        &phrase_exp,
+        LogStream::Stderr,
+        7,
+        70_010,
+        "FATAL real out of memory event REAL_PHRASE_SENTINEL",
+        true,
+    )?;
+
+    let empty_hits = store.search_logs_fts(&phrase_exp, "\"out of memory\"", None, None, 0)?;
+    assert!(empty_hits.is_empty());
+
+    let store_hits = store.search_logs_fts(&phrase_exp, "\"out of memory\"", None, None, 3)?;
+    assert_eq!(
+        store_hits.len(),
+        1,
+        "expected exactly 1 SQLite quoted-phrase hit, got: {store_hits:?}"
+    );
+    assert_eq!(store_hits[0].seq, 7);
+    assert_eq!(store_hits[0].stream, LogStream::Stderr);
+    assert!(store_hits[0].content_text.contains("REAL_PHRASE_SENTINEL"));
+    assert!(
+        store_hits
+            .iter()
+            .all(|chunk| !chunk.content_text.contains("out-of-memory")),
+        "SQLite quoted-phrase search leaked hyphenated decoy: {store_hits:?}"
+    );
+
+    let bounded_search = worker.query_log_and_metrics_json(
+        RequestId::new("req_c26_quoted_phrase_parity")?,
+        LogAndMetricsInput {
+            exp_id: phrase_exp,
+            mode: LogQueryMode::Search,
+            query: Some("\"out of memory\"".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(3),
+        },
+    );
+    assert!(
+        bounded_search.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 26 quoted-phrase search exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_search.len()
+    );
+    let parsed_search: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_search.as_str())?;
+    assert_eq!(parsed_search.status, EnvelopeStatus::Ok);
+    let search_data = parsed_search
+        .data
+        .ok_or("missing Cycle 26 quoted-phrase search data")?;
+    assert_eq!(
+        search_data.log_lines.len(),
+        store_hits.len(),
+        "WorkerRuntime vs SQLite quoted-phrase hit count mismatch: worker={:?} sqlite={:?}",
+        search_data.log_lines,
+        store_hits
+    );
+    assert_eq!(search_data.log_lines[0].seq, store_hits[0].seq);
+    assert_eq!(search_data.log_lines[0].stream, store_hits[0].stream);
+    assert!(
+        search_data.log_lines[0]
+            .text
+            .contains("REAL_PHRASE_SENTINEL")
+    );
+    assert!(
+        search_data
+            .log_lines
+            .iter()
+            .all(|line| !line.text.contains("out-of-memory")),
+        "WorkerRuntime quoted-phrase search leaked hyphenated decoy: {:?}",
+        search_data.log_lines
+    );
+
+    let metrics_raw = concat!(
+        "Best Val Acc = 91.42%\n",
+        "Mean Reward = 412.5\n",
+        "Train Accuracy: 980/1000 (98.00%)\n",
+        "Test Accuracy: 924/1000 (92.40%)\n",
+        "Batch size = 32\n",
+        "Total steps = 500\n",
+    );
+    let metrics_chunk = processor.process_chunk(LogStream::Stdout, metrics_raw.as_bytes());
+    assert!(!metrics_chunk.has_fatal_trace);
+    assert_eq!(
+        metrics_chunk.extracted_metrics.len(),
+        4,
+        "expected exact 4 Cycle 26 metrics, got: {:?}",
+        metrics_chunk.extracted_metrics
+    );
+
+    let expected_metrics: [(&str, f64, Option<&str>); 4] = [
+        ("best_val_acc", 91.42, Some("%")),
+        ("mean_reward", 412.5, None),
+        ("train_accuracy", 98.0, Some("%")),
+        ("test_accuracy", 92.4, Some("%")),
+    ];
+    for (name, val, unit) in expected_metrics {
+        let metric = metrics_chunk
+            .extracted_metrics
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("missing expected Cycle 26 metric {name}"))?;
+        assert_eq!(
+            metric.unit.as_deref(),
+            unit,
+            "unexpected unit for Cycle 26 metric {name}"
+        );
+        assert!(
+            approx_eq(metric.value_f64.ok_or("finite value")?, val, 1e-6),
+            "unexpected value for Cycle 26 metric {name}: {:?}",
+            metric.value_f64
+        );
+    }
+    for forbidden in [
+        "size",
+        "steps",
+        "batch_size",
+        "total_steps",
+        "acc",
+        "accuracy",
+        "reward",
+    ] {
+        assert!(
+            !metrics_chunk
+                .extracted_metrics
+                .iter()
+                .any(|m| m.name == forbidden),
+            "unexpected Cycle 26 false positive metric '{forbidden}': {:?}",
+            metrics_chunk.extracted_metrics
+        );
+    }
+
+    let metrics_exp = register_experiment(
+        &store,
+        "exp_c26_metrics",
+        "c26_multiword_eq_fraction_metrics",
+        70_100,
+    )?;
+    store.record_metrics(&metrics_exp, 1, 70_101, &metrics_chunk.extracted_metrics)?;
+    let metrics_env = worker.query_log_and_metrics(
+        RequestId::new("req_c26_metrics")?,
+        LogAndMetricsInput {
+            exp_id: metrics_exp,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
+    let metrics_data = metrics_env.data.ok_or("missing Cycle 26 metrics data")?;
+    assert_eq!(metrics_data.metrics.len(), 4);
+    for (name, val, unit) in expected_metrics {
+        assert!(
+            metrics_data.metrics.iter().any(|m| {
+                m.name == name
+                    && m.unit.as_deref() == unit
+                    && m.value_f64.is_some_and(|v| approx_eq(v, val, 1e-6))
+            }),
+            "Cycle 26 metric '{name}' missing from WorkerRuntime query: {:?}",
+            metrics_data.metrics
+        );
+    }
+
+    let mut ray_raw = String::new();
+    ray_raw.push_str(
+        "2026-12-31 07:40:01,123\tINFO worker.py:1749 -- Started a local Ray instance. View the dashboard at 127.0.0.1:8265\n",
+    );
+    for idx in 0..10u32 {
+        let pid = 12301 + idx;
+        let _ = writeln!(
+            ray_raw,
+            "(RayWorkerWrapper pid={pid}) INFO 12-31 07:40:02 worker.py:227] Initializing worker rank {idx}"
+        );
+    }
+    ray_raw.push_str("GPU available: True (cuda), used: True\n");
+    ray_raw.push_str("TPU available: False, using: 0 TPU cores\n");
+    ray_raw.push_str("HPU available: False, using: 0 HPUs\n");
+    ray_raw.push_str("MPS available: False, using: 0 MPS devices\n");
+    for rank in 0..8u32 {
+        let member = rank + 1;
+        let _ = writeln!(
+            ray_raw,
+            "Initializing distributed: GLOBAL_RANK: {rank}, MEMBER: {member}/8"
+        );
+    }
+    for rank in 0..8u32 {
+        let _ = writeln!(
+            ray_raw,
+            "LOCAL_RANK: {rank} - CUDA_VISIBLE_DEVICES: [0,1,2,3,4,5,6,7]"
+        );
+    }
+    ray_raw.push_str(
+        "(RayWorkerWrapper pid=12303) WARNING 12-31 07:40:05 worker.py:310] Slow interconnect on rank 2\n",
+    );
+    ray_raw.push_str("RuntimeError: NCCL communicator was aborted on rank 3\n");
+
+    let ray_processed = processor.process_chunk(LogStream::Stderr, ray_raw.as_bytes());
+    let ray_stats = CompressionStats::from_totals(
+        ray_processed.raw_bytes as u64,
+        ray_processed.compacted_bytes as u64,
+        ray_processed.has_fatal_trace,
+    );
+
+    assert!(ray_processed.has_fatal_trace);
+    assert!(
+        ray_processed.compacted_bytes * 5 <= ray_processed.raw_bytes
+            && ray_stats.compression_ratio >= 0.80,
+        "expected >= 80% compaction for Ray+Lightning log, got ratio={:.4} ({} -> {})",
+        ray_stats.compression_ratio,
+        ray_processed.raw_bytes,
+        ray_processed.compacted_bytes
+    );
+    assert!(ray_processed.compacted_text.contains(
+        "(RayWorkerWrapper pid=12303) WARNING 12-31 07:40:05 worker.py:310] Slow interconnect on rank 2"
+    ));
+    assert!(
+        ray_processed
+            .compacted_text
+            .contains("RuntimeError: NCCL communicator was aborted on rank 3")
+    );
+
+    let ray_exp = register_experiment(
+        &store,
+        "exp_c26_ray_lightning",
+        "c26_ray_lightning_compact",
+        70_200,
+    )?;
+    persist_processed_chunk(&store, &ray_exp, 1, 70_201, &ray_processed)?;
+    let bounded_ray = worker.query_log_and_metrics_json(
+        RequestId::new("req_c26_ray_lightning_summary")?,
+        LogAndMetricsInput {
+            exp_id: ray_exp,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_ray.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 26 Ray+Lightning summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_ray.len()
+    );
+    let parsed_ray: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_ray.as_str())?;
+    assert_eq!(parsed_ray.status, EnvelopeStatus::Ok);
+    let ray_data = parsed_ray
+        .data
+        .ok_or("missing Cycle 26 Ray+Lightning summary data")?;
+    assert!(ray_data.compression.has_fatal_trace);
+    assert!(
+        ray_data.log_lines.iter().any(|line| line
+            .text
+            .contains("RuntimeError: NCCL communicator was aborted on rank 3")),
+        "RuntimeError missing from Cycle 26 Ray+Lightning summary: {:?}",
+        ray_data.log_lines
     );
 
     Ok(())
