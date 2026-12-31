@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use siftrun_core::{
     Clock, CommandExecutor, EnvelopeStatus, ExecTargetSpec, ExperimentId, ExperimentStore,
-    ExtractedMetric, LogAndMetricsInput, LogProcessor, LogQueryMode, LogStream, MetricQuery,
-    NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, RequestId, SystemClock,
-    WorkspaceConfig, WorkspaceId,
+    ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogProcessor, LogQueryMode, LogStream,
+    MAX_ENVELOPE_BYTES, MetricQuery, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
+    RequestId, ResponseEnvelope, SystemClock, WorkspaceConfig, WorkspaceId,
 };
 use siftrun_exec::LocalExecutor;
 use siftrun_log::DeterministicLogProcessor;
@@ -480,6 +480,11 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             payload: "0 killed workers",
         },
         NegativeBenignCase {
+            case_id: "zero_aborted_tasks_and_zero_killed_workers",
+            stream: LogStream::Stdout,
+            payload: "0 aborted tasks and 0 killed workers",
+        },
+        NegativeBenignCase {
             case_id: "error_rate_metric",
             stream: LogStream::Stdout,
             payload: "error_rate: 0.02",
@@ -650,6 +655,14 @@ fn l1_diagnostic_and_summary_fatal_parity_across_all_families() -> Result<(), Bo
             summary.log_lines
         );
     }
+
+    let plural_pid0_raw = build_padded_negative_chunk("0 killed processes, 0 aborted jobs");
+    let plural_pid0_processed =
+        processor.process_chunk(LogStream::Stderr, plural_pid0_raw.as_bytes());
+    assert!(
+        !plural_pid0_processed.has_fatal_trace,
+        "DeterministicLogProcessor false-positived benign plural PID-0 phrase"
+    );
 
     Ok(())
 }
@@ -983,6 +996,305 @@ fn sqlite_store_and_worker_search_and_metrics_e2e_parity() -> Result<(), Box<dyn
             .any(|m| m.name == "val/acc@1"
                 && m.value_f64.is_some_and(|v| (v - 89.4).abs() <= 1e-6))
     );
+
+    Ok(())
+}
+
+#[test]
+fn sqlite_and_worker_dual_stream_shared_seq_cursor_pagination_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("dual_stream_shared_seq_cursor")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+
+    let exp_id = register_experiment(
+        &store,
+        "exp_dual_shared_seq_cursor",
+        "dual_stream_shared_seq_cursor",
+        30_000,
+    )?;
+
+    let seeded: [(LogStream, u64, &str); 5] = [
+        (LogStream::Stdout, 0, "SHARED_SEQ_TOKEN out_seq_0"),
+        (LogStream::Stderr, 0, "SHARED_SEQ_TOKEN err_seq_0"),
+        (LogStream::Stdout, 1, "SHARED_SEQ_TOKEN out_seq_1"),
+        (LogStream::Stderr, 1, "SHARED_SEQ_TOKEN err_seq_1"),
+        (LogStream::Stdout, 2, "SHARED_SEQ_TOKEN out_seq_2"),
+    ];
+
+    let mut chunk_ids = Vec::with_capacity(seeded.len());
+    for (idx, (stream, seq, line)) in seeded.iter().enumerate() {
+        let content = format!("{line}\n");
+        let rec = store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: *stream,
+            seq: *seq,
+            raw_bytes: content.len(),
+            compacted_bytes: content.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: content,
+            artifact_ref: None,
+            created_at_ms: 30_001 + i64::try_from(idx)?,
+        })?;
+        chunk_ids.push(rec.chunk_id);
+    }
+    assert!(
+        chunk_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "expected monotonically increasing SQLite chunk_ids, got: {chunk_ids:?}"
+    );
+
+    let expected_search: Vec<(u64, LogStream, String)> = seeded
+        .iter()
+        .map(|(stream, seq, line)| (*seq, *stream, (*line).to_owned()))
+        .collect();
+    let expected_tail: Vec<(u64, LogStream, String)> = seeded[2..]
+        .iter()
+        .map(|(stream, seq, line)| (*seq, *stream, (*line).to_owned()))
+        .collect();
+
+    for (limit, expected_cursors) in [
+        (
+            1u32,
+            vec![
+                Some(format!("seq:0:{}", chunk_ids[0])),
+                Some("seq:0".to_owned()),
+                Some(format!("seq:1:{}", chunk_ids[2])),
+                Some("seq:1".to_owned()),
+                None,
+            ],
+        ),
+        (
+            2u32,
+            vec![Some("seq:0".to_owned()), Some("seq:1".to_owned()), None],
+        ),
+    ] {
+        let mut cursor: Option<String> = None;
+        let mut seen = Vec::new();
+        let mut emitted_cursors = Vec::new();
+        for page_idx in 0..10usize {
+            let bounded = worker.query_log_and_metrics_json(
+                RequestId::new(format!("req_l2_search_l{limit}_p{page_idx}"))?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Search,
+                    query: Some("SHARED_SEQ_TOKEN".to_owned()),
+                    stream: None,
+                    metric_names: None,
+                    cursor: cursor.clone(),
+                    limit: Some(limit),
+                },
+            );
+            assert!(
+                bounded.len() <= MAX_ENVELOPE_BYTES,
+                "search response exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+                bounded.len()
+            );
+            let parsed: ResponseEnvelope<LogAndMetricsData> =
+                serde_json::from_str(bounded.as_str())?;
+            assert_eq!(parsed.status, EnvelopeStatus::Ok);
+            assert!(!parsed.truncated);
+            let data = parsed
+                .data
+                .ok_or("missing dual-stream search page data in L2 parity lock")?;
+            for line in data.log_lines {
+                seen.push((line.seq, line.stream, line.text));
+            }
+            let next_cursor = parsed.truncation_meta.and_then(|meta| meta.next_cursor);
+            emitted_cursors.push(next_cursor.clone());
+            if next_cursor.is_none() {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        assert_eq!(
+            seen, expected_search,
+            "search pagination at limit={limit} lost or duplicated chunks"
+        );
+        assert_eq!(
+            emitted_cursors, expected_cursors,
+            "unexpected cursor sequence for search pagination at limit={limit}"
+        );
+    }
+
+    let mut tail_cursor = Some("seq:0".to_owned());
+    let mut tail_seen = Vec::new();
+    let mut tail_emitted_cursors = Vec::new();
+    for page_idx in 0..10usize {
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_l2_tail_l1_p{page_idx}"))?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Tail,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: tail_cursor.clone(),
+                limit: Some(1),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "tail response exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        assert!(!parsed.truncated);
+        let data = parsed
+            .data
+            .ok_or("missing dual-stream tail page data in L2 parity lock")?;
+        for line in data.log_lines {
+            tail_seen.push((line.seq, line.stream, line.text));
+        }
+        let next_cursor = parsed.truncation_meta.and_then(|meta| meta.next_cursor);
+        tail_emitted_cursors.push(next_cursor.clone());
+        if next_cursor.is_none() {
+            break;
+        }
+        tail_cursor = next_cursor;
+    }
+    assert_eq!(
+        tail_seen, expected_tail,
+        "tail pagination from seq:0 at limit=1 lost or duplicated chunks"
+    );
+    assert_eq!(
+        tail_emitted_cursors,
+        vec![
+            Some(format!("seq:1:{}", chunk_ids[2])),
+            Some("seq:1".to_owned()),
+            None,
+        ],
+        "unexpected cursor sequence for tail pagination from seq:0 at limit=1"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn l2_runtime_chatter_compaction_and_optuna_regression_lock() -> Result<(), Box<dyn Error>> {
+    let processor = DeterministicLogProcessor::new();
+    let nccl_info_msgs = [
+        "Using network IB",
+        "Bootstrap : Using eth0:10.0.0.1<0>",
+        "NET/Plugin : No plugin found (libnccl-net.so), using internal implementation",
+        "NET/IB : Using [0]mlx5_0:1/IB [1]mlx5_1:1/IB [RO]; OOB eth0:10.0.0.1<0>",
+        "comm 0x55a1 rank 0 nranks 8 cudaDev 0 nvmlDev 0 busId 10000 commId 0x9ab1 - Init START",
+        "Setting affinity for GPU 0 to ffff,0000ffff",
+        "Channel 00/16 : 0 1 2 3 4 5 6 7",
+        "Trees [0] 1/-1/-1->0->-1 [1] 1/-1/-1->0->-1",
+        "Connected all rings across 8 GPUs on node gpu01",
+        "Connected all trees across 8 GPUs on node gpu01",
+        "threadThresholds 8/8/64 | 64/8/64 | 512 | 512",
+        "512 coll channels, 512 p2p channels, 32 p2p channels per peer",
+        "comm 0x55a1 rank 0 nranks 8 cudaDev 0 busId 10000 - Init COMPLETE",
+    ];
+    let tf_xla_info_lines = [
+        "I0412 12:00:00.123456 1234 pjrt_client.cc:42] TfrtGpuClient created with 8 devices",
+        "2026-12-31 12:00:00.123456: I tensorflow/core/util/port.cc:153] oneDNN custom operations are on.",
+        "2026-12-31 12:00:00.134567: I tensorflow/core/platform/cpu_feature_guard.cc:210] This TensorFlow binary is optimized with AVX2",
+        "2026-12-31 12:00:00.201111: I external/local_xla/xla/stream_executor/cuda/cuda_executor.cc:901] successful NUMA node read from SysFS had negative value (-1)",
+        "2026-12-31 12:00:00.234567: I external/local_xla/xla/service/service.cc:168] XLA service 0x7f8a1234 initialized for platform CUDA",
+        "2026-12-31 12:00:00.312345: I external/local_xla/xla/service/service.cc:176]   StreamExecutor device (0): NVIDIA A100-SXM4-80GB",
+        "2026-12-31 12:00:00.356789: I tensorflow/compiler/mlir/mlir_graph_optimization_pass.cc:388] MLIR V1 optimization pass is not enabled",
+        "I0412 12:00:00.133456 1234 xla_bridge.py:867] Unable to initialize backend 'rocm': NOT_FOUND",
+        "I0412 12:00:00.143456 1234 xla_bridge.py:867] Unable to initialize backend 'tpu': INTERNAL",
+    ];
+    let wandb_boilerplate_lines = [
+        "wandb: Tracking run with wandb version 0.17.5",
+        "wandb: Currently logged in as: researcher (ml-lab). Use `wandb login --relogin` to force relogin",
+        "wandb: Run data is saved locally in /workspace/wandb/run-20261231_120000-abc123",
+        "wandb: Run `wandb offline` to turn off syncing.",
+        "wandb: Syncing run exp-llama3-lora-seed42",
+        "wandb: View project at https://wandb.ai/ml-lab/paper-repro",
+        "wandb: View run at https://wandb.ai/ml-lab/paper-repro/runs/abc123",
+        "wandb: Waiting for W&B process to finish... (success).",
+        "wandb: Synced 5 W&B file(s), 0 media file(s), 0 artifact file(s) and 0 other file(s)",
+        "wandb: Find logs at: ./wandb/run-20261231_120000-abc123/logs",
+    ];
+
+    let mut raw = String::new();
+    for (idx, msg) in nccl_info_msgs.iter().enumerate() {
+        let _ = writeln!(raw, "gpu01:12345:12345 [{}] NCCL INFO {msg}", idx % 8);
+    }
+    for line in tf_xla_info_lines {
+        let _ = writeln!(raw, "{line}");
+    }
+    for line in wandb_boilerplate_lines {
+        let _ = writeln!(raw, "{line}");
+    }
+    raw.push_str("wandb: Run summary:\n");
+    raw.push_str("wandb: val/acc 0.9185\n");
+    raw.push_str(
+        "[I 2026-12-31 12:00:00,123] Trial 14 finished with value: 0.9142 and parameters: {'lr': 0.001, 'wd': 0.01}. Best is trial 12 with value: 0.9275.\n",
+    );
+    raw.push_str("gpu01:12345:12345 [0] NCCL WARN Call to connect returned Connection refused\n");
+    raw.push_str("gpu01:12345:12345 [0] NCCL ERROR unhandled cuda error\n");
+
+    let processed = processor.process_chunk(LogStream::Stdout, raw.as_bytes());
+    assert!(processed.has_fatal_trace);
+    assert!(
+        processed.compacted_bytes * 5 <= processed.raw_bytes,
+        "expected >= 80% compaction (compacted_bytes * 5 <= raw_bytes), got compacted={} raw={}",
+        processed.compacted_bytes,
+        processed.raw_bytes
+    );
+    assert!(
+        processed.compacted_text.contains(
+            "gpu01:12345:12345 [0] NCCL WARN Call to connect returned Connection refused"
+        ),
+        "expected NCCL WARN to be preserved in compacted_text: {}",
+        processed.compacted_text
+    );
+    assert!(
+        processed
+            .compacted_text
+            .contains("gpu01:12345:12345 [0] NCCL ERROR unhandled cuda error"),
+        "expected NCCL ERROR to be preserved in compacted_text: {}",
+        processed.compacted_text
+    );
+
+    let val_acc = processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "val/acc")
+        .ok_or("missing val/acc metric")?;
+    assert!(
+        (val_acc.value_f64.ok_or("missing val/acc value")? - 0.9185).abs() <= 1e-6,
+        "unexpected val/acc value: {val_acc:?}"
+    );
+
+    let trial_value = processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "trial_value" && m.step == Some(14))
+        .ok_or("missing trial_value at step 14")?;
+    assert!(
+        (trial_value.value_f64.ok_or("missing trial_value")? - 0.9142).abs() <= 1e-6,
+        "unexpected trial_value: {trial_value:?}"
+    );
+
+    let best_value = processed
+        .extracted_metrics
+        .iter()
+        .find(|m| m.name == "best_value" && m.step == Some(14))
+        .ok_or("missing best_value at step 14")?;
+    assert!(
+        (best_value.value_f64.ok_or("missing best_value")? - 0.9275).abs() <= 1e-6,
+        "unexpected best_value: {best_value:?}"
+    );
+
+    for forbidden in ["lr", "wd"] {
+        assert!(
+            !processed
+                .extracted_metrics
+                .iter()
+                .any(|m| m.name == forbidden),
+            "unexpected Optuna hyperparameter hijack metric '{forbidden}': {:?}",
+            processed.extracted_metrics
+        );
+    }
 
     Ok(())
 }
