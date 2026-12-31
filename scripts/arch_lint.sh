@@ -88,7 +88,7 @@ FORBIDDEN_ALLOW_LINTS = (
     "unused_must_use",
 )
 
-SR011_MIN_ENTRIES = 14
+SR011_MIN_ENTRIES = 15
 
 SR011_REQUIRED_GOVERNANCE_FILES = (
     ".github/workflows/ci.yml",
@@ -949,12 +949,13 @@ def write_sha256_manifest(target: pathlib.Path, entries: dict[str, str]) -> None
 
 def build_synthetic_sr011_repo(root: pathlib.Path) -> dict[str, str]:
     root.mkdir(parents=True, exist_ok=True)
+    synthetic_eval_files = SR011_REQUIRED_DAY1_EVAL_FILES + ("evals/baseline_day2.json",)
     seed_files: dict[str, bytes] = {
         ".github/workflows/ci.yml": b"name: synthetic-ci\n",
         "scripts/arch_lint.sh": b"#!/usr/bin/env bash\nexit 0\n",
         "scripts/rsi_eval.sh": b"#!/usr/bin/env bash\nexit 0\n",
     }
-    for rel_path in SR011_REQUIRED_DAY1_EVAL_FILES:
+    for rel_path in synthetic_eval_files:
         seed_files[rel_path] = f"synthetic fixture payload for {rel_path}\n".encode("utf-8")
 
     for rel_path, content in seed_files.items():
@@ -963,7 +964,7 @@ def build_synthetic_sr011_repo(root: pathlib.Path) -> dict[str, str]:
         dest.write_bytes(content)
 
     manifest_entries: dict[str, str] = {}
-    for rel_path in SR011_REQUIRED_DAY1_EVAL_FILES:
+    for rel_path in synthetic_eval_files:
         digest = hashlib.sha256(seed_files[rel_path]).hexdigest()
         manifest_entries[rel_path] = digest
     manifest_path = root / "evals" / "MANIFEST.sha256"
@@ -1039,7 +1040,9 @@ def run_sr011_self_test() -> int:
         has_ratchet = any("SR011 coverage:" in e and "ratchet" in e for e in errs3)
         has_gov = any("SR011 coverage:" in e and "scripts/rsi_eval.sh" in e for e in errs3)
         if has_ratchet and has_gov:
-            print("[PASS] SR011 self-test 3/4: deleted governance entry and <14 ratchet rejected (coverage)")
+            print(
+                f"[PASS] SR011 self-test 3/4: deleted governance entry and <{SR011_MIN_ENTRIES} ratchet rejected (coverage)"
+            )
         else:
             failures += 1
             print(f"[FAIL] SR011 self-test 3/4: expected coverage+ratchet violation, got {errs3}")
@@ -1076,6 +1079,816 @@ def run_sr011_self_test() -> int:
     return 0
 
 
+def extract_balanced_block(
+    text: str, open_pos: int, open_ch: str, close_ch: str
+) -> tuple[str, int] | None:
+    if open_pos < 0 or open_pos >= len(text) or text[open_pos] != open_ch:
+        return None
+    depth = 0
+    idx = open_pos
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[open_pos : idx + 1], idx + 1
+        idx += 1
+    return None
+
+
+def split_call_args(arg_str: str) -> list[str]:
+    args: list[str] = []
+    paren = 0
+    bracket = 0
+    brace = 0
+    start = 0
+    for idx, ch in enumerate(arg_str):
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "," and paren == 0 and bracket == 0 and brace == 0:
+            args.append(arg_str[start:idx].strip())
+            start = idx + 1
+    tail = arg_str[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def find_loop_body_open(prod: str, kw: str, kw_end: int) -> int | None:
+    n = len(prod)
+    idx = kw_end
+    if kw == "loop":
+        while idx < n and prod[idx].isspace():
+            idx += 1
+        return idx if idx < n and prod[idx] == "{" else None
+
+    while idx < n and prod[idx].isspace():
+        idx += 1
+    is_while_let = bool(re.match(r"let\b", prod[idx:]))
+    passed_eq = not is_while_let
+    paren = 0
+    bracket = 0
+    brace = 0
+    while idx < n:
+        ch = prod[idx]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{" and paren == 0 and bracket == 0:
+            if passed_eq and brace == 0:
+                return idx
+            brace += 1
+        elif ch == "}" and paren == 0 and bracket == 0:
+            brace = max(0, brace - 1)
+        elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+            return None
+        elif ch == "=" and not passed_eq and paren == 0 and bracket == 0 and brace == 0:
+            prev_ch = prod[idx - 1] if idx > 0 else ""
+            next_ch = prod[idx + 1] if idx + 1 < n else ""
+            if prev_ch not in ("=", "!", "<", ">") and next_ch not in ("=", ">"):
+                passed_eq = True
+        idx += 1
+    return None
+
+
+def find_loop_blocks(prod: str) -> list[tuple[int, str]]:
+    blocks: list[tuple[int, str]] = []
+    for match in re.finditer(r"\b(loop|while)\b", prod):
+        open_pos = find_loop_body_open(prod, match.group(1), match.end())
+        if open_pos is None:
+            continue
+        extracted = extract_balanced_block(prod, open_pos, "{", "}")
+        if extracted is not None:
+            blocks.append((open_pos, extracted[0]))
+    return blocks
+
+
+def extract_fn_body(prod: str, fn_name: str) -> tuple[int, str] | None:
+    pat = re.compile(rf"\bfn\s+{re.escape(fn_name)}\s*(?:<[^>]*>)?\s*\(")
+    for match in pat.finditer(prod):
+        paren_pos = match.end() - 1
+        params_block = extract_balanced_block(prod, paren_pos, "(", ")")
+        if params_block is None:
+            continue
+        idx = params_block[1]
+        n = len(prod)
+        paren = 0
+        bracket = 0
+        while idx < n:
+            ch = prod[idx]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == ";" and paren == 0 and bracket == 0:
+                break
+            elif ch == "{" and paren == 0 and bracket == 0:
+                body_block = extract_balanced_block(prod, idx, "{", "}")
+                if body_block is not None:
+                    return idx, body_block[0]
+                break
+            idx += 1
+    return None
+
+
+def iter_sr012_production_src_files(root: pathlib.Path) -> list[pathlib.Path]:
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return []
+    result: list[pathlib.Path] = []
+    for path in sorted(crates_dir.rglob("*.rs")):
+        parts = path.relative_to(root).parts
+        if len(parts) < 4 or parts[0] != "crates" or parts[2] != "src":
+            continue
+        if path.name in ("tests.rs", "test_doubles.rs") or path.name.endswith("_tests.rs"):
+            continue
+        result.append(path)
+    return result
+
+
+def extract_test_functions(source: str) -> list[tuple[str, str]]:
+    clean = strip_rust_string_literals(source)
+    pat = re.compile(r"#\s*\[\s*(?:tokio::)?test[^\]]*\]\s*(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
+    funcs: list[tuple[str, str]] = []
+    n = len(clean)
+    for match in pat.finditer(clean):
+        fn_name = match.group(1)
+        paren_pos = match.end() - 1
+        params_block = extract_balanced_block(clean, paren_pos, "(", ")")
+        if params_block is None:
+            continue
+        idx = params_block[1]
+        while idx < n and clean[idx] not in "{;":
+            idx += 1
+        if idx < n and clean[idx] == "{":
+            body_block = extract_balanced_block(clean, idx, "{", "}")
+            if body_block is not None:
+                funcs.append((fn_name, body_block[0]))
+    return funcs
+
+
+def test_fn_has_dual_stream_shared_seq(body: str) -> bool:
+    if "LogStream::Stdout" not in body or "LogStream::Stderr" not in body:
+        return False
+    stdout_seqs: set[int] = set()
+    stderr_seqs: set[int] = set()
+
+    def record(stream: str, seq_val: int) -> None:
+        if stream == "Stdout":
+            stdout_seqs.add(seq_val)
+        else:
+            stderr_seqs.add(seq_val)
+
+    for stream, seq_str in re.findall(
+        r"\bstream\s*:\s*LogStream::(Stdout|Stderr)\s*,\s*seq\s*:\s*(\d+)(?:u64)?\b", body
+    ):
+        record(stream, int(seq_str))
+    for seq_str, stream in re.findall(
+        r"\bseq\s*:\s*(\d+)(?:u64)?\s*,\s*stream\s*:\s*LogStream::(Stdout|Stderr)\b", body
+    ):
+        record(stream, int(seq_str))
+    for stream, seq_str in re.findall(
+        r"\(\s*LogStream::(Stdout|Stderr)\s*,\s*(\d+)(?:u64)?\s*\)", body
+    ):
+        record(stream, int(seq_str))
+    for seq_str, stream in re.findall(
+        r"\(\s*(\d+)(?:u64)?\s*,\s*LogStream::(Stdout|Stderr)\s*\)", body
+    ):
+        record(stream, int(seq_str))
+
+    for match in re.finditer(
+        r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(\d+)\.\.(=?)(\d+)(?:u64)?\s*\{", body
+    ):
+        var_name = match.group(1)
+        lo = int(match.group(2))
+        hi = int(match.group(4)) + (1 if match.group(3) == "=" else 0)
+        loop_block = extract_balanced_block(body, match.end() - 1, "{", "}")
+        if loop_block is None:
+            continue
+        loop_body = loop_block[0]
+        uses_var_as_seq = bool(
+            re.search(rf"\bseq\s*:\s*{re.escape(var_name)}\b", loop_body)
+            or (var_name == "seq" and re.search(r",\s*seq\s*,", loop_body))
+        )
+        if not uses_var_as_seq:
+            continue
+        capped_hi = min(hi, lo + 1000)
+        if re.search(r"\bstream\s*:\s*LogStream::Stdout\b", loop_body):
+            stdout_seqs.update(range(lo, capped_hi))
+        if re.search(r"\bstream\s*:\s*LogStream::Stderr\b", loop_body):
+            stderr_seqs.update(range(lo, capped_hi))
+
+    return bool(stdout_seqs & stderr_seqs)
+
+
+def check_sr012_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+
+    migration_path = root / "crates" / "siftrun-store" / "src" / "migration.rs"
+    if not migration_path.is_file():
+        violations.append(
+            "[FAIL] SR012.1 crates/siftrun-store/src/migration.rs: missing migration schema file"
+        )
+    else:
+        mig_text = migration_path.read_text(encoding="utf-8")
+        table_match = re.search(
+            r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?log_chunks\s*\(",
+            mig_text,
+            re.IGNORECASE,
+        )
+        if not table_match:
+            violations.append(
+                "[FAIL] SR012.1 crates/siftrun-store/src/migration.rs: missing CREATE TABLE log_chunks DDL"
+            )
+        else:
+            ddl_block = extract_balanced_block(mig_text, table_match.end() - 1, "(", ")")
+            if ddl_block is None:
+                violations.append(
+                    "[FAIL] SR012.1 crates/siftrun-store/src/migration.rs: unterminated log_chunks DDL"
+                )
+            else:
+                ddl_sql = ddl_block[0]
+                if not re.search(
+                    r"UNIQUE\s*\(\s*exp_id\s*,\s*stream\s*,\s*seq\s*\)",
+                    ddl_sql,
+                    re.IGNORECASE,
+                ):
+                    violations.append(
+                        "[FAIL] SR012.1 crates/siftrun-store/src/migration.rs: log_chunks must declare UNIQUE(exp_id, stream, seq)"
+                    )
+                if re.search(
+                    r"UNIQUE\s*\(\s*exp_id\s*,\s*seq\s*\)",
+                    ddl_sql,
+                    re.IGNORECASE,
+                ):
+                    violations.append(
+                        "[FAIL] SR012.1 crates/siftrun-store/src/migration.rs: log_chunks must not declare UNIQUE(exp_id, seq)"
+                    )
+
+    narrowed_stream_re = re.compile(r"^(?:Option::)?Some\s*\(")
+    call_re = re.compile(r"\.(list_log_chunks|search_logs_fts)\s*\(")
+    for rs in iter_sr012_production_src_files(root):
+        rel_path = rs.relative_to(root).as_posix()
+        text = rs.read_text(encoding="utf-8")
+        prod = strip_rust_string_literals(strip_cfg_test_blocks(text))
+        reported_offsets: set[int] = set()
+        for body_start, loop_body in find_loop_blocks(prod):
+            loop_has_some = bool(re.search(r"\bSome\s*\(", loop_body))
+            for call_match in call_re.finditer(loop_body):
+                method_name = call_match.group(1)
+                abs_offset = body_start + call_match.start()
+                if abs_offset in reported_offsets:
+                    continue
+                args_block = extract_balanced_block(loop_body, call_match.end() - 1, "(", ")")
+                if args_block is None:
+                    continue
+                args = split_call_args(args_block[0][1:-1])
+                if method_name == "list_log_chunks":
+                    if len(args) < 3:
+                        continue
+                    stream_arg = args[1]
+                    after_seq_arg = args[2]
+                else:
+                    if len(args) < 4:
+                        continue
+                    stream_arg = args[2]
+                    after_seq_arg = args[3]
+
+                if after_seq_arg in ("None", "Option::None"):
+                    continue
+                is_cursor_arg = bool(
+                    re.search(r"\bSome\s*\(", after_seq_arg)
+                    or loop_has_some
+                    or re.search(rf"\b{re.escape(after_seq_arg)}\s*=", loop_body)
+                    or ".replace(" in loop_body
+                )
+                if not is_cursor_arg:
+                    continue
+                if not narrowed_stream_re.match(stream_arg):
+                    reported_offsets.add(abs_offset)
+                    lineno = prod.count("\n", 0, abs_offset) + 1
+                    violations.append(
+                        f"[FAIL] SR012.2 {rel_path}:{lineno}: paging loop invokes .{method_name}() with unnarrowed stream '{stream_arg}' and cursor after_seq '{after_seq_arg}'; must narrow stream to Some(...)"
+                    )
+
+    store_path = root / "crates" / "siftrun-store" / "src" / "store.rs"
+    if not store_path.is_file():
+        violations.append("[FAIL] SR012.3 crates/siftrun-store/src/store.rs: missing store.rs")
+    else:
+        store_prod = strip_rust_string_literals(
+            strip_cfg_test_blocks(store_path.read_text(encoding="utf-8"))
+        )
+        for bad_helper in re.finditer(r"\bcan_skip_fallback\b", store_prod):
+            lineno = store_prod.count("\n", 0, bad_helper.start()) + 1
+            violations.append(
+                f"[FAIL] SR012.3 crates/siftrun-store/src/store.rs:{lineno}: forbidden can_skip_fallback helper/call"
+            )
+        fts_fn = extract_fn_body(store_prod, "search_logs_fts")
+        if fts_fn is None:
+            violations.append(
+                "[FAIL] SR012.3 crates/siftrun-store/src/store.rs: missing production fn search_logs_fts"
+            )
+        else:
+            fts_start, fts_body = fts_fn
+            fallback_match = re.search(r"\bsearch_logs_substring_fallback\s*\(", fts_body)
+            if fallback_match is None:
+                violations.append(
+                    "[FAIL] SR012.3 crates/siftrun-store/src/store.rs: fn search_logs_fts must invoke search_logs_substring_fallback("
+                )
+            else:
+                before_fallback = fts_body[: fallback_match.start()]
+                for early_ret in re.finditer(r"\breturn\s+Ok\s*\(\s*chunks\s*\)", before_fallback):
+                    lineno = store_prod.count("\n", 0, fts_start + early_ret.start()) + 1
+                    violations.append(
+                        f"[FAIL] SR012.3 crates/siftrun-store/src/store.rs:{lineno}: forbidden early return Ok(chunks) before search_logs_substring_fallback("
+                    )
+                for if_match in re.finditer(
+                    r"\bif\b[^{;]*\bchunks\s*\.\s*len\s*\(\s*\)\s*(?:>=|==)\s*limit(?:_usize)?\b[^{;]*\{",
+                    before_fallback,
+                ):
+                    if_block = extract_balanced_block(before_fallback, if_match.end() - 1, "{", "}")
+                    if if_block is not None and re.search(r"\breturn\s+Ok\s*\(", if_block[0]):
+                        lineno = store_prod.count("\n", 0, fts_start + if_match.start()) + 1
+                        violations.append(
+                            f"[FAIL] SR012.3 crates/siftrun-store/src/store.rs:{lineno}: forbidden chunks.len() >= limit early return before search_logs_substring_fallback("
+                        )
+
+    summary_path = root / "crates" / "siftrun-worker" / "src" / "summary.rs"
+    if not summary_path.is_file():
+        violations.append("[FAIL] SR012.3 crates/siftrun-worker/src/summary.rs: missing summary.rs")
+    else:
+        summary_prod = strip_rust_string_literals(
+            strip_cfg_test_blocks(summary_path.read_text(encoding="utf-8"))
+        )
+        merge_fn = extract_fn_body(summary_prod, "merge_summary_chunks")
+        if merge_fn is None:
+            violations.append(
+                "[FAIL] SR012.3 crates/siftrun-worker/src/summary.rs: missing production fn merge_summary_chunks"
+            )
+        else:
+            merge_start, merge_body = merge_fn
+            if re.search(r"\b(?:HashSet|BTreeSet)\s*<\s*u64\s*>", merge_body):
+                lineno = summary_prod.count("\n", 0, merge_start) + 1
+                violations.append(
+                    f"[FAIL] SR012.3 crates/siftrun-worker/src/summary.rs:{lineno}: merge_summary_chunks must not deduplicate chunks with seq-only HashSet<u64>"
+                )
+            if re.search(r"\.\s*insert\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\.\s*seq\s*\)", merge_body):
+                lineno = summary_prod.count("\n", 0, merge_start) + 1
+                violations.append(
+                    f"[FAIL] SR012.3 crates/siftrun-worker/src/summary.rs:{lineno}: merge_summary_chunks must not deduplicate by chunk.seq alone"
+                )
+            has_safe_dedup_key = False
+            for ins_match in re.finditer(r"\.\s*insert\s*\(", merge_body):
+                ins_block = extract_balanced_block(merge_body, ins_match.end() - 1, "(", ")")
+                if ins_block is not None and re.search(
+                    r"\b(?:chunk_id|stream)\b", ins_block[0]
+                ):
+                    has_safe_dedup_key = True
+                    break
+            if not has_safe_dedup_key:
+                lineno = summary_prod.count("\n", 0, merge_start) + 1
+                violations.append(
+                    f"[FAIL] SR012.3 crates/siftrun-worker/src/summary.rs:{lineno}: merge_summary_chunks dedup key must include chunk_id or stream"
+                )
+
+    store_test_paths = [
+        root / "crates" / "siftrun-store" / "src" / "store.rs",
+        root / "crates" / "siftrun-store" / "tests" / "store_integration.rs",
+    ]
+    store_test_funcs: list[tuple[str, str]] = []
+    for st_path in store_test_paths:
+        if st_path.is_file():
+            store_test_funcs.extend(extract_test_functions(st_path.read_text(encoding="utf-8")))
+    store_has_dual_shared = any(
+        test_fn_has_dual_stream_shared_seq(body) for _, body in store_test_funcs
+    )
+    store_has_seq_zero = any(
+        bool(re.search(r"\bseq\s*:\s*0\b", body))
+        and ("LogStream::Stdout" in body or "LogStream::Stderr" in body)
+        for _, body in store_test_funcs
+    )
+    if not store_has_dual_shared:
+        violations.append(
+            "[FAIL] SR012.4 crates/siftrun-store/: missing dual-stream shared-seq regression test referencing both LogStream::Stdout and LogStream::Stderr"
+        )
+    if not store_has_seq_zero:
+        violations.append(
+            "[FAIL] SR012.4 crates/siftrun-store/: missing seq: 0 log_chunks regression test"
+        )
+
+    worker_tests_path = root / "crates" / "siftrun-worker" / "src" / "tests.rs"
+    if not worker_tests_path.is_file():
+        violations.append(
+            "[FAIL] SR012.4 crates/siftrun-worker/src/tests.rs: missing worker tests.rs"
+        )
+    else:
+        worker_test_funcs = extract_test_functions(worker_tests_path.read_text(encoding="utf-8"))
+        worker_has_dual_shared = any(
+            test_fn_has_dual_stream_shared_seq(body) for _, body in worker_test_funcs
+        )
+        if not worker_has_dual_shared:
+            violations.append(
+                "[FAIL] SR012.4 crates/siftrun-worker/src/tests.rs: missing dual-stream shared-seq regression test referencing both LogStream::Stdout and LogStream::Stderr"
+            )
+
+    return violations
+
+
+def check_sr012() -> list[str]:
+    return check_sr012_in_root(REPO_ROOT)
+
+
+def build_synthetic_sr012_repo(root: pathlib.Path) -> None:
+    files = {
+        "crates/siftrun-store/src/migration.rs": """
+const DDL_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS log_chunks (
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exp_id TEXT NOT NULL,
+    stream TEXT NOT NULL CHECK (stream IN ('stdout', 'stderr')),
+    seq INTEGER NOT NULL,
+    content_text TEXT NOT NULL,
+    UNIQUE(exp_id, stream, seq)
+);
+"#;
+""",
+        "crates/siftrun-store/src/store.rs": """
+impl ExperimentStore for SqliteExperimentStore {
+    fn search_logs_fts(
+        &self,
+        exp_id: &ExperimentId,
+        query: &str,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let mut chunks = Vec::new();
+        let max_seq = if chunks.len() >= limit_usize {
+            chunks.last().map(|c| c.seq)
+        } else {
+            None
+        };
+        let fallback_hits = search_logs_substring_fallback(&conn, &fallback_params)?;
+        chunks.extend(fallback_hits);
+        Ok(chunks)
+    }
+}
+""",
+        "crates/siftrun-store/tests/store_integration.rs": """
+#[test]
+fn unrelated_single_stream_test() {
+    let a = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 10,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 20,
+    };
+}
+
+#[test]
+fn dual_stream_shared_seq_regression() {
+    let a = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 1,
+    };
+    for seq in 1..=5u64 {
+        let b = NewLogChunk {
+            stream: LogStream::Stdout,
+            seq,
+        };
+    }
+}
+
+#[test]
+fn zero_seq_regression() {
+    let a = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 0,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 1,
+    };
+}
+""",
+        "crates/siftrun-worker/src/runtime.rs": """
+impl WorkerRuntime {
+    fn recover_stream_fatal_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: LogStream,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let mut page_after_seq = after_seq;
+        while scanned < 100 {
+            let page = self.store.list_log_chunks(
+                exp_id,
+                Some(stream),
+                page_after_seq,
+                50,
+                false,
+            )?;
+            page_after_seq = Some(next_after);
+        }
+        Ok(Vec::new())
+    }
+}
+""",
+        "crates/siftrun-worker/src/summary.rs": """
+pub(crate) fn merge_summary_chunks(
+    tail_chunks: Vec<LogChunkRecord>,
+    stderr_chunks: Vec<LogChunkRecord>,
+) -> Vec<LogChunkRecord> {
+    let mut seen: HashSet<(i64, u64)> = HashSet::new();
+    let mut merged = Vec::new();
+    for chunk in tail_chunks.into_iter().chain(stderr_chunks) {
+        if seen.insert((chunk.chunk_id, chunk.seq)) {
+            merged.push(chunk);
+        }
+    }
+    merged
+}
+""",
+        "crates/siftrun-worker/src/tests.rs": """
+#[test]
+fn unrelated_worker_streams() {
+    let a = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 10,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 20,
+    };
+}
+
+#[test]
+fn worker_dual_stream_shared_seq_regression() {
+    let a = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 21,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 21,
+    };
+}
+""",
+    }
+    for rel_path, content in files.items():
+        dest = root / pathlib.Path(*pathlib.PurePosixPath(rel_path).parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content.lstrip("\n").encode("utf-8"))
+
+
+def run_sr012_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr012_selftest_"))
+    failures = 0
+    try:
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr012_repo(base_dir)
+        base_errs = check_sr012_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR012 self-test baseline: expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR012 self-test baseline: clean synthetic repo passes")
+
+        schema_dir = sandbox_root / "case0_schema_unique"
+        build_synthetic_sr012_repo(schema_dir)
+        mig_file = schema_dir / "crates" / "siftrun-store" / "src" / "migration.rs"
+        mig_file.write_bytes(
+            mig_file.read_text(encoding="utf-8")
+            .replace("UNIQUE(exp_id, stream, seq)", "UNIQUE(exp_id, seq)")
+            .encode("utf-8")
+        )
+        errs_schema = check_sr012_in_root(schema_dir)
+        if any("SR012.1" in e for e in errs_schema):
+            print("[PASS] SR012 self-test schema: weakened UNIQUE(exp_id, seq) rejected")
+        else:
+            failures += 1
+            print(f"[FAIL] SR012 self-test schema: expected SR012.1 violation, got {errs_schema}")
+
+        case1a_dir = sandbox_root / "case1a_can_skip_fallback"
+        build_synthetic_sr012_repo(case1a_dir)
+        store1a = case1a_dir / "crates" / "siftrun-store" / "src" / "store.rs"
+        store1a.write_bytes(
+            store1a.read_text(encoding="utf-8")
+            .replace(
+                "let fallback_hits = search_logs_substring_fallback",
+                "if can_skip_fallback(&chunks, limit_usize) { return Ok(chunks); }\n        let fallback_hits = search_logs_substring_fallback",
+            )
+            .encode("utf-8")
+        )
+        errs1a = check_sr012_in_root(case1a_dir)
+
+        case1b_dir = sandbox_root / "case1b_early_return_limit"
+        build_synthetic_sr012_repo(case1b_dir)
+        store1b = case1b_dir / "crates" / "siftrun-store" / "src" / "store.rs"
+        store1b.write_bytes(
+            store1b.read_text(encoding="utf-8")
+            .replace(
+                "let fallback_hits = search_logs_substring_fallback",
+                "if chunks.len() >= limit_usize { return Ok(chunks); }\n        let fallback_hits = search_logs_substring_fallback",
+            )
+            .encode("utf-8")
+        )
+        errs1b = check_sr012_in_root(case1b_dir)
+        if any("SR012.3" in e and "can_skip_fallback" in e for e in errs1a) and any(
+            "SR012.3" in e and "early return" in e for e in errs1b
+        ):
+            print(
+                "[PASS] SR012 self-test 1/4: search_logs_fts fallback skip (can_skip_fallback + early return) rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR012 self-test 1/4: expected SR012.3 violations, got 1a={errs1a} 1b={errs1b}"
+            )
+
+        case2a_dir = sandbox_root / "case2a_loop_none"
+        build_synthetic_sr012_repo(case2a_dir)
+        rt2a = case2a_dir / "crates" / "siftrun-worker" / "src" / "runtime.rs"
+        rt2a.write_bytes(
+            rt2a.read_text(encoding="utf-8")
+            .replace("while scanned < 100 {", "loop {")
+            .replace("Some(stream),", "None,")
+            .encode("utf-8")
+        )
+        errs2a = check_sr012_in_root(case2a_dir)
+
+        case2b_dir = sandbox_root / "case2b_loop_input_stream"
+        build_synthetic_sr012_repo(case2b_dir)
+        rt2b = case2b_dir / "crates" / "siftrun-worker" / "src" / "runtime.rs"
+        rt2b.write_bytes(
+            rt2b.read_text(encoding="utf-8")
+            .replace("while scanned < 100 {", "loop {")
+            .replace("Some(stream),", "input.stream,")
+            .encode("utf-8")
+        )
+        errs2b = check_sr012_in_root(case2b_dir)
+
+        case2c_dir = sandbox_root / "case2c_loop_fts_none"
+        build_synthetic_sr012_repo(case2c_dir)
+        rt2c = case2c_dir / "crates" / "siftrun-worker" / "src" / "runtime.rs"
+        rt2c.write_bytes(
+            rt2c.read_text(encoding="utf-8")
+            .replace(
+                "self.store.list_log_chunks(\n                exp_id,\n                Some(stream),\n                page_after_seq,\n                50,\n                false,\n            )",
+                "self.store.search_logs_fts(\n                exp_id,\n                query,\n                None,\n                page_after_seq,\n                50,\n            )",
+            )
+            .encode("utf-8")
+        )
+        errs2c = check_sr012_in_root(case2c_dir)
+        if (
+            any("SR012.2" in e and "'None'" in e and "list_log_chunks" in e for e in errs2a)
+            and any("SR012.2" in e and "'input.stream'" in e and "list_log_chunks" in e for e in errs2b)
+            and any("SR012.2" in e and "'None'" in e and "search_logs_fts" in e for e in errs2c)
+        ):
+            print(
+                "[PASS] SR012 self-test 2/4: unnarrowed multi-stream paging loops (None + input.stream + search_logs_fts) rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR012 self-test 2/4: expected SR012.2 violations, got 2a={errs2a} 2b={errs2b} 2c={errs2c}"
+            )
+
+        case3_dir = sandbox_root / "case3_seq_only_dedup"
+        build_synthetic_sr012_repo(case3_dir)
+        sum3 = case3_dir / "crates" / "siftrun-worker" / "src" / "summary.rs"
+        sum3.write_bytes(
+            sum3.read_text(encoding="utf-8")
+            .replace("HashSet<(i64, u64)>", "HashSet<u64>")
+            .replace("seen.insert((chunk.chunk_id, chunk.seq))", "seen.insert(chunk.seq)")
+            .encode("utf-8")
+        )
+        errs3 = check_sr012_in_root(case3_dir)
+        if any("SR012.3" in e and "HashSet<u64>" in e for e in errs3) and any(
+            "SR012.3" in e and "chunk.seq" in e for e in errs3
+        ):
+            print(
+                "[PASS] SR012 self-test 3/4: merge_summary_chunks seq-only dedup (HashSet<u64> + seen.insert(chunk.seq)) rejected"
+            )
+        else:
+            failures += 1
+            print(f"[FAIL] SR012 self-test 3/4: expected SR012.3 dedup violations, got {errs3}")
+
+        case4a_dir = sandbox_root / "case4a_delete_store_dual"
+        build_synthetic_sr012_repo(case4a_dir)
+        st4a = case4a_dir / "crates" / "siftrun-store" / "tests" / "store_integration.rs"
+        st4a.write_bytes(
+            """
+#[test]
+fn unrelated_single_stream_test() {
+    let a = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 10,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 20,
+    };
+}
+
+#[test]
+fn zero_seq_regression() {
+    let a = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 0,
+    };
+}
+""".lstrip("\n").encode("utf-8")
+        )
+        errs4a = check_sr012_in_root(case4a_dir)
+
+        case4b_dir = sandbox_root / "case4b_delete_store_seq0"
+        build_synthetic_sr012_repo(case4b_dir)
+        st4b = case4b_dir / "crates" / "siftrun-store" / "tests" / "store_integration.rs"
+        st4b.write_bytes(
+            """
+#[test]
+fn dual_stream_shared_seq_regression() {
+    let a = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 1,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 1,
+    };
+}
+""".lstrip("\n").encode("utf-8")
+        )
+        errs4b = check_sr012_in_root(case4b_dir)
+
+        case4c_dir = sandbox_root / "case4c_delete_worker_dual"
+        build_synthetic_sr012_repo(case4c_dir)
+        wk4c = case4c_dir / "crates" / "siftrun-worker" / "src" / "tests.rs"
+        wk4c.write_bytes(
+            """
+#[test]
+fn unrelated_worker_streams() {
+    let a = NewLogChunk {
+        stream: LogStream::Stdout,
+        seq: 10,
+    };
+    let b = NewLogChunk {
+        stream: LogStream::Stderr,
+        seq: 20,
+    };
+}
+""".lstrip("\n").encode("utf-8")
+        )
+        errs4c = check_sr012_in_root(case4c_dir)
+
+        if (
+            any("SR012.4" in e and "dual-stream shared-seq" in e for e in errs4a)
+            and any("SR012.4" in e and "seq: 0" in e for e in errs4b)
+            and any("SR012.4" in e and "dual-stream shared-seq" in e for e in errs4c)
+        ):
+            print(
+                "[PASS] SR012 self-test 4/4: deleted dual-stream shared-seq / seq:0 regression tests (store + worker) rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR012 self-test 4/4: expected SR012.4 violations, got 4a={errs4a} 4b={errs4b} 4c={errs4c}"
+            )
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr012 self-test failed with {failures} failure(s)")
+        return 1
+    print("sr012 self-test passed: baseline clean + all 4 negative regression cases rejected")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[1] == "--sr001-file":
         target = pathlib.Path(argv[2])
@@ -1088,6 +1901,9 @@ def main(argv: list[str]) -> int:
 
     if len(argv) == 2 and argv[1] == "--sr011-self-test":
         return run_sr011_self_test()
+
+    if len(argv) == 2 and argv[1] == "--sr012-self-test":
+        return run_sr012_self_test()
 
     if len(argv) > 1:
         print(f"[FAIL] SR000: unrecognized arguments: {argv[1:]}", file=sys.stderr)
@@ -1106,6 +1922,7 @@ def main(argv: list[str]) -> int:
         ("SR009", "Ratchet anti-regression", lambda: check_sr009(rs_files)),
         ("SR010", "Cargo.lock tracked and clean", check_sr010),
         ("SR011", "Immutable eval and governance lock", check_sr011),
+        ("SR012", "Multi-stream log_chunks UNIQUE(exp_id, stream, seq) invariant", check_sr012),
     ]
 
     total_failures = 0
@@ -1121,7 +1938,7 @@ def main(argv: list[str]) -> int:
     if total_failures > 0:
         print(f"arch_lint failed with {total_failures} violation(s)")
         return 1
-    print("arch_lint passed: all 11 rules (SR001-SR011) green")
+    print("arch_lint passed: all 12 rules (SR001-SR012) green")
     return 0
 
 
