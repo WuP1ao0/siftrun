@@ -1068,6 +1068,142 @@ fn ssh_command_quoting_escapes_metacharacters_safely() -> Result<(), Box<dyn Err
     Ok(())
 }
 
+#[test]
+fn ssh_build_remote_exec_command_allows_bare_absolute_and_in_workspace_relative_programs()
+-> Result<(), Box<dyn Error>> {
+    let empty_env = BTreeMap::new();
+
+    for (cwd_rel, program, expected_cd) in [
+        (".", "python", "cd -- '/workspace/siftrun'"),
+        (".", "python3", "cd -- '/workspace/siftrun'"),
+        ("exp_sub", "torchrun", "cd -- '/workspace/siftrun/exp_sub'"),
+        ("exp_sub", "bash", "cd -- '/workspace/siftrun/exp_sub'"),
+        ("exp_sub", "env", "cd -- '/workspace/siftrun/exp_sub'"),
+        (".", "/usr/bin/python3", "cd -- '/workspace/siftrun'"),
+        (
+            "exp_sub",
+            "/opt/conda/bin/python",
+            "cd -- '/workspace/siftrun/exp_sub'",
+        ),
+        (".", "./run.sh", "cd -- '/workspace/siftrun'"),
+        (".", "scripts/train.sh", "cd -- '/workspace/siftrun'"),
+        (".", ".venv/bin/python", "cd -- '/workspace/siftrun'"),
+        ("exp_sub", "./run.sh", "cd -- '/workspace/siftrun/exp_sub'"),
+        (
+            "exp_sub",
+            "../shared/run.sh",
+            "cd -- '/workspace/siftrun/exp_sub'",
+        ),
+        (
+            "exp_sub",
+            "./sub/../shared/run.sh",
+            "cd -- '/workspace/siftrun/exp_sub'",
+        ),
+        ("a/b", "../../top.sh", "cd -- '/workspace/siftrun/a/b'"),
+        (
+            "a/b",
+            "../../scripts/train.sh",
+            "cd -- '/workspace/siftrun/a/b'",
+        ),
+    ] {
+        let cmd = vec![program.to_owned(), "--flag".to_owned()];
+        let built = build_remote_exec_command("/workspace/siftrun", cwd_rel, &empty_env, &cmd)?;
+        assert_eq!(
+            built,
+            format!("{expected_cd} && exec -- '{program}' '--flag'"),
+            "cwd_rel='{cwd_rel}', program='{program}'"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ssh_build_remote_exec_command_rejects_relative_executable_traversal()
+-> Result<(), Box<dyn Error>> {
+    let empty_env = BTreeMap::new();
+
+    for (cwd_rel, program) in [
+        (".", ".."),
+        (".", "./.."),
+        (".", "../outside.sh"),
+        (".", "sub/../../outside.sh"),
+        ("exp_sub", "../../outside/evil.sh"),
+        ("exp_sub", "../../"),
+        ("exp_sub", "../../workspace/exp_sub/run.sh"),
+        ("exp_sub", "sub/../../../outside/evil.sh"),
+        ("a/b", "../../../outside.sh"),
+    ] {
+        let cmd = vec![program.to_owned()];
+        let err = build_remote_exec_command("/workspace/siftrun", cwd_rel, &empty_env, &cmd)
+            .err()
+            .ok_or_else(|| {
+                format!("expected PathTraversalDenied for cwd_rel='{cwd_rel}', program='{program}'")
+            })?;
+        assert_eq!(
+            err.code(),
+            ErrorCode::PathTraversalDenied,
+            "cwd_rel='{cwd_rel}', program='{program}'"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ssh_build_remote_exec_command_rejects_invalid_remote_program_inputs()
+-> Result<(), Box<dyn Error>> {
+    let empty_env = BTreeMap::new();
+
+    for (cwd_rel, program) in [
+        (".", ""),
+        (".", "   "),
+        (".", "python\0bad"),
+        (".", "./run\0.sh"),
+        (".", "."),
+        (".", "./"),
+        (".", "scripts/"),
+        (".", r".\run.sh"),
+        (".", r"sub\run.sh"),
+        (".", "sub/."),
+        (".", "a/.."),
+        (".", "a/b/.."),
+        (".", "/"),
+        (".", "/usr/bin/"),
+        (".", r"/usr/bin\"),
+        ("exp_sub", ""),
+        ("exp_sub", "   "),
+        ("exp_sub", "python\0bad"),
+        ("exp_sub", "./run\0.sh"),
+        ("exp_sub", "."),
+        ("exp_sub", ".."),
+        ("exp_sub", "./"),
+        ("exp_sub", "scripts/"),
+        ("exp_sub", r".\run.sh"),
+        ("exp_sub", "sub/."),
+        ("exp_sub", "a/.."),
+        ("exp_sub", "a/b/.."),
+        ("exp_sub", "./.."),
+        ("exp_sub", "/"),
+        ("exp_sub", "/usr/bin/"),
+        ("exp_sub", r"/usr/bin\"),
+    ] {
+        let cmd = vec![program.to_owned()];
+        let err = build_remote_exec_command("/workspace/siftrun", cwd_rel, &empty_env, &cmd)
+            .err()
+            .ok_or_else(|| {
+                format!("expected InvalidInput for cwd_rel='{cwd_rel}', program='{program}'")
+            })?;
+        assert_eq!(
+            err.code(),
+            ErrorCode::InvalidInput,
+            "cwd_rel='{cwd_rel}', program='{program}'"
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "ssh")]
 #[test]
 fn ssh_executor_feature_compiles_and_rejects_invalid_profile_cleanly() -> Result<(), Box<dyn Error>>

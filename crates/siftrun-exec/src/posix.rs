@@ -35,6 +35,91 @@ pub fn is_valid_posix_env_key(key: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+pub fn validate_remote_program(normalized_cwd: &str, program: &str) -> Result<(), CoreError> {
+    if program.contains('\0') {
+        return Err(CoreError::InvalidInput(
+            "command executable must not contain NUL byte".to_owned(),
+        ));
+    }
+    if program.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "command must contain a non-empty executable".to_owned(),
+        ));
+    }
+
+    if !program.contains('/') && !program.contains('\\') {
+        if program == "." {
+            return Err(CoreError::InvalidInput(format!(
+                "relative executable '{program}' must specify a file name"
+            )));
+        }
+        if program == ".." {
+            if normalized_cwd.is_empty() || normalized_cwd == "." {
+                return Err(CoreError::PathTraversalDenied(format!(
+                    "relative executable '{program}' resolves outside remote_workdir"
+                )));
+            }
+            return Err(CoreError::InvalidInput(format!(
+                "relative executable '{program}' must specify a file name"
+            )));
+        }
+        return Ok(());
+    }
+
+    if program.starts_with('/') {
+        if program.ends_with('/') || program.ends_with('\\') {
+            return Err(CoreError::InvalidInput(format!(
+                "absolute executable '{program}' must specify a file name"
+            )));
+        }
+        return Ok(());
+    }
+
+    if program.contains('\\') {
+        return Err(CoreError::InvalidInput(format!(
+            "relative executable '{program}' must not contain backslash in POSIX path"
+        )));
+    }
+
+    let mut depth = if normalized_cwd.is_empty() || normalized_cwd == "." {
+        0usize
+    } else {
+        normalized_cwd
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .count()
+    };
+
+    let mut last_segment: Option<&str> = None;
+    for segment in program.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        last_segment = Some(segment);
+        if segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if depth == 0 {
+                return Err(CoreError::PathTraversalDenied(format!(
+                    "relative executable '{program}' resolves outside remote_workdir"
+                )));
+            }
+            depth -= 1;
+            continue;
+        }
+        depth += 1;
+    }
+
+    if program.ends_with('/') || matches!(last_segment, None | Some(".") | Some("..")) {
+        return Err(CoreError::InvalidInput(format!(
+            "relative executable '{program}' must specify a file name"
+        )));
+    }
+
+    Ok(())
+}
+
 pub fn build_remote_exec_command(
     remote_workdir: &str,
     cwd_rel: &str,
@@ -59,6 +144,7 @@ pub fn build_remote_exec_command(
     }
 
     let normalized_cwd = validate_relative_path(cwd_rel)?;
+    validate_remote_program(&normalized_cwd, &command[0])?;
     validate_env_map(env)?;
 
     let effective_dir = if normalized_cwd == "." {

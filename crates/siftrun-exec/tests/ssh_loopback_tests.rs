@@ -383,6 +383,11 @@ impl Handler for LoopbackSessionHandler {
             session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
         } else if command.contains("SIFTRUN_TEST_HANG") {
             session.data(channel, HANG_READY_LINE.as_bytes().to_vec())?;
+        } else if command.ends_with("&& exec -- './run.sh'") {
+            session.data(channel, b"relative-exec-ok\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
         } else {
             session.extended_data(channel, 1, b"unexpected test command\n".to_vec())?;
             session.exit_status_request(channel, 127)?;
@@ -1266,6 +1271,129 @@ fn ssh_loopback_flushes_stderr_on_graceful_sigterm_without_sigkill() -> Result<(
         assert!(sink.stderr_string().contains(GRACEFUL_TERM_STDERR_LINE));
         assert!(server.state().signal_term_received());
         assert!(!server.state().signal_kill_received());
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_loopback_rejects_relative_executable_traversal_and_allows_in_workspace_relative()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("rel_exec_guard")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+        let executor = build_executor(server.port(), key_path, known_hosts_path);
+
+        let escape_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_rel_escape")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "exp_sub".to_owned(),
+            command: vec!["../../outside/evil.sh".to_owned()],
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let escape_sink = Arc::new(RecordingSink::default());
+        let escape_err = executor
+            .execute(&escape_req, CancelToken::new(), escape_sink)
+            .await
+            .err()
+            .ok_or("expected PathTraversalDenied for escaping relative SSH executable")?;
+        assert_eq!(escape_err.code(), ErrorCode::PathTraversalDenied);
+        assert_eq!(server.state().auth_attempts(), 0);
+        assert_eq!(server.state().exec_attempts(), 0);
+        assert!(server.state().last_command().is_none());
+
+        let root_escape_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_root_rel_escape")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: ".".to_owned(),
+            command: vec!["../outside.sh".to_owned()],
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let root_escape_sink = Arc::new(RecordingSink::default());
+        let root_escape_err = executor
+            .execute(&root_escape_req, CancelToken::new(), root_escape_sink)
+            .await
+            .err()
+            .ok_or("expected PathTraversalDenied for root escaping relative SSH executable")?;
+        assert_eq!(root_escape_err.code(), ErrorCode::PathTraversalDenied);
+        assert_eq!(server.state().auth_attempts(), 0);
+        assert_eq!(server.state().exec_attempts(), 0);
+        assert!(server.state().last_command().is_none());
+
+        let allowed_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_rel_allowed")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "exp_sub".to_owned(),
+            command: vec!["./run.sh".to_owned()],
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let allowed_sink = Arc::new(RecordingSink::default());
+        let allowed_outcome = executor
+            .execute(&allowed_req, CancelToken::new(), allowed_sink.clone())
+            .await?;
+        assert_eq!(allowed_outcome.termination, ExecTermination::Completed);
+        assert_eq!(allowed_outcome.exit_code, Some(0));
+        assert_eq!(allowed_sink.stdout_string(), "relative-exec-ok\n");
+        assert!(allowed_sink.stderr_string().is_empty());
+        assert_eq!(server.state().exec_attempts(), 1);
+        let allowed_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record allowed relative executable command")?;
+        assert!(allowed_cmd.contains("cd -- '/workspace/remote/exp_sub'"));
+        assert!(allowed_cmd.ends_with("&& exec -- './run.sh'"));
+
+        let sibling_req = ExecRequest {
+            exp_id: ExperimentId::new("exp_ssh_rel_sibling")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: "exp_sub".to_owned(),
+            command: vec![
+                "../shared/run.sh".to_owned(),
+                "SIFTRUN_TEST_STREAM_OK".to_owned(),
+            ],
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Ssh {
+                profile: "loopback".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        let sibling_sink = Arc::new(RecordingSink::default());
+        let sibling_outcome = executor
+            .execute(&sibling_req, CancelToken::new(), sibling_sink.clone())
+            .await?;
+        assert_eq!(sibling_outcome.termination, ExecTermination::Completed);
+        assert_eq!(sibling_outcome.exit_code, Some(0));
+        assert_eq!(server.state().exec_attempts(), 2);
+        let sibling_cmd = server
+            .state()
+            .last_command()
+            .ok_or("expected server to record sibling relative executable command")?;
+        assert!(sibling_cmd.contains("cd -- '/workspace/remote/exp_sub'"));
+        assert!(sibling_cmd.ends_with("&& exec -- '../shared/run.sh' 'SIFTRUN_TEST_STREAM_OK'"));
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())
