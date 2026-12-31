@@ -326,7 +326,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'a', b'd') => {
-                if starts_with_ascii_ci(rest, b"addresssanitizer:") {
+                if starts_with_ascii_ci(rest, b"addresssanitizer:")
+                    || starts_with_ascii_ci(rest, b"address already in use")
+                {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -368,6 +370,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'c', b'o') => {
                 if starts_with_ascii_ci(rest, b"collective operation timeout")
+                    || starts_with_ascii_ci(rest, b"connection reset by peer")
                     || starts_with_ascii_ci(rest, b"core dumped")
                     || starts_with_ascii_ci(rest, b"corrupt archive")
                     || starts_with_ascii_ci(rest, b"corrupted size vs. prev_size")
@@ -384,6 +387,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     || starts_with_ascii_ci(rest, b"caused by:")
                     || starts_with_ascii_ci(rest, b"cannot find -l")
                     || starts_with_ascii_ci(rest, b"cannot find zipfile directory")
+                    || starts_with_ascii_ci(rest, b"cannot allocate memory")
                     || (starts_with_ascii_ci(rest, b"can't open file '")
                         && i >= 2
                         && bytes[i - 2] == b':'
@@ -501,6 +505,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             }
             (b'h', b'y') => {
                 if starts_with_ascii_ci(rest, b"hydra_full_error=1") {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'i', b'l') => {
+                if starts_with_ascii_ci(rest, b"illegal instruction") {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -742,11 +751,12 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b't', b'o') => {
-                if starts_with_ascii_ci(rest, b"torch.distributed.elastic")
-                    && (starts_with_ascii_ci(
-                        rest,
-                        b"torch.distributed.elastic.multiprocessing.errors",
-                    ) || has_torch_elastic_indicator(bytes))
+                if starts_with_ascii_ci(rest, b"too many open files")
+                    || (starts_with_ascii_ci(rest, b"torch.distributed.elastic")
+                        && (starts_with_ascii_ci(
+                            rest,
+                            b"torch.distributed.elastic.multiprocessing.errors",
+                        ) || has_torch_elastic_indicator(bytes)))
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -913,10 +923,10 @@ fn is_apt_error_prefix(trimmed: &str) -> bool {
 }
 
 fn is_npm_error_prefix(trimmed: &str) -> bool {
-    if trimmed.starts_with("npm ERR!") {
+    let bytes = trimmed.as_bytes();
+    if starts_with_ascii_ci(bytes, b"npm err!") {
         return true;
     }
-    let bytes = trimmed.as_bytes();
     if starts_with_ascii_ci(bytes, b"npm error") {
         return bytes
             .get(9)

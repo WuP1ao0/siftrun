@@ -649,15 +649,20 @@ fn canonical_boilerplate_template(line: &str) -> Option<&'static str> {
         b'H' | b'M' | b'T' if is_lightning_init_boilerplate_line(trimmed) => {
             return Some("<LIGHTNING_INIT>");
         }
-        b'[' if !contains_build_error_keyword(bytes) => {
-            if is_deepspeed_info_chatter_line(trimmed) {
-                return Some("<DEEPSPEED_INFO>");
+        b'[' => {
+            if is_hf_logger_info_line(trimmed) {
+                return Some("<HF_LOGGER_INFO>");
             }
-            if is_prefixed_build_step(trimmed) {
-                return Some("<BUILD_STEP>");
-            }
-            if starts_with_ascii_ci(bytes, b"[notice] ") {
-                return Some("<PIP_NOTICE>");
+            if !contains_build_error_keyword(bytes) {
+                if is_deepspeed_info_chatter_line(trimmed) {
+                    return Some("<DEEPSPEED_INFO>");
+                }
+                if is_prefixed_build_step(trimmed) {
+                    return Some("<BUILD_STEP>");
+                }
+                if starts_with_ascii_ci(bytes, b"[notice] ") {
+                    return Some("<PIP_NOTICE>");
+                }
             }
         }
         b'(' => {
@@ -777,6 +782,7 @@ fn is_head_only_boilerplate_template(tmpl: &str) -> bool {
             | "<RAY_INFO>"
             | "<LIGHTNING_INIT>"
             | "<NN_MODULE_LAYER>"
+            | "<HF_LOGGER_INFO>"
     )
 }
 
@@ -1092,6 +1098,66 @@ fn is_vllm_info_chatter_line(trimmed: &str) -> bool {
     }
 
     !contains_deepspeed_vllm_excluded_keyword(trimmed.as_bytes())
+}
+
+fn is_hf_logger_info_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if !bytes.starts_with(b"[INFO|") {
+        return false;
+    }
+    let mut i = 6;
+    let file_start = i;
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !matches!(bytes[i], b':' | b']' | b'[')
+    {
+        i += 1;
+    }
+    if i == file_start || i >= bytes.len() || bytes[i] != b':' {
+        return false;
+    }
+    i += 1;
+    let line_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == line_start || i >= bytes.len() || bytes[i] != b']' {
+        return false;
+    }
+    let after_bracket = &trimmed[i + 1..];
+    let Some((_, payload)) = after_bracket.split_once(" >> ") else {
+        return false;
+    };
+    !contains_hf_logger_excluded_payload(payload.as_bytes())
+}
+
+fn contains_hf_logger_excluded_payload(payload: &[u8]) -> bool {
+    contains_ascii_ci(payload, b"error")
+        || contains_ascii_ci(payload, b"warn")
+        || contains_ascii_ci(payload, b"fatal")
+        || contains_ascii_ci(payload, b"exception")
+        || contains_ascii_ci(payload, b"traceback")
+        || contains_ascii_ci(payload, b"failed")
+        || contains_alnum_word_ci(payload, b"oom")
+        || contains_alnum_word_ci(payload, b"nan")
+        || contains_alnum_word_ci(payload, b"inf")
+        || contains_ascii_ci(payload, b"'loss'")
+        || contains_ascii_ci(payload, b"\"loss\"")
+        || contains_ascii_ci(payload, b"loss=")
+        || contains_ascii_ci(payload, b"loss:")
+        || contains_ascii_ci(payload, b"'eval_")
+        || contains_ascii_ci(payload, b"\"eval_")
+        || contains_ascii_ci(payload, b"eval_loss")
+        || contains_ascii_ci(payload, b"val_loss")
+        || contains_ascii_ci(payload, b"accuracy")
+        || contains_ascii_ci(payload, b"acc=")
+        || contains_ascii_ci(payload, b"acc:")
+        || contains_ascii_ci(payload, b"f1=")
+        || contains_ascii_ci(payload, b"f1:")
+        || contains_ascii_ci(payload, b"perplexity")
+        || contains_ascii_ci(payload, b"bleu")
+        || contains_ascii_ci(payload, b"rouge")
+        || contains_ascii_ci(payload, b"learning_rate")
 }
 
 fn contains_deepspeed_vllm_excluded_keyword(bytes: &[u8]) -> bool {
@@ -2828,6 +2894,51 @@ mod tests {
             assert_ne!(
                 tmpl, "<NN_MODULE_LAYER>",
                 "must NOT fold non-module or error line: {preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn buckets_hf_logger_info_chatter_without_folding_metrics_or_alerts() {
+        let mut tmpl = String::new();
+        for hf_line in [
+            "[INFO|configuration_utils.py:728] 2026-12-31 09:10:01,123 >> loading configuration file config.json from cache at /root/.cache/hf/config.json",
+            "[INFO|modeling_utils.py:3474] 2026-12-31 09:10:02,456 >> loading weights file model.safetensors.index.json from cache at /root/.cache/hf/idx.json",
+            "[INFO|trainer.py:2134] 2026-12-31 09:10:05,244 >>   Gradient Accumulation steps = 8",
+            "[INFO|trainer.py:2128] 2026-12-31 09:10:05,240 >> ***** Running training *****",
+            "  [INFO|modeling_bloom.py:42] 2026-12-31 09:10:05,245 >> Instantiating BloomForCausalLM information config",
+        ] {
+            line_template_into(hf_line, &mut tmpl);
+            assert_eq!(
+                tmpl, "<HF_LOGGER_INFO>",
+                "expected <HF_LOGGER_INFO> for: {hf_line}"
+            );
+        }
+
+        for preserved in [
+            "[WARNING|modeling_utils.py:4300] 2026-12-31 09:10:05,900 >> Some weights were not initialized",
+            "[ERROR|trainer.py:100] 2026-12-31 09:10:05,901 >> training aborted",
+            "[CRITICAL|trainer.py:101] 2026-12-31 09:10:05,902 >> unrecoverable state",
+            "[INFO|trainer.py:2200] 2026-12-31 09:12:00,000 >> {'loss': 0.412, 'learning_rate': 5e-5, 'epoch': 1.0}",
+            "[INFO|trainer.py:2201] 2026-12-31 09:12:01,000 >> {\"loss\": 0.391, \"eval_f1\": 0.91}",
+            "[INFO|trainer.py:2202] 2026-12-31 09:12:02,000 >> step=50 loss=0.380 acc=0.92 f1=0.88",
+            "[INFO|trainer.py:2203] 2026-12-31 09:12:03,000 >> eval_loss = 0.41 val_loss = 0.43",
+            "[INFO|trainer.py:2204] 2026-12-31 09:12:04,000 >> perplexity 12.4 bleu 31.2 rouge 44.1 accuracy 0.91",
+            "[INFO|trainer.py:2205] 2026-12-31 09:12:05,000 >> grad norm is NaN",
+            "[INFO|trainer.py:2206] 2026-12-31 09:12:06,000 >> grad norm is inf",
+            "[INFO|trainer.py:2207] 2026-12-31 09:12:07,000 >> CUDA OOM during backward",
+            "[INFO|trainer.py:2208] 2026-12-31 09:12:08,000 >> error loading checkpoint shard",
+            "[INFO|trainer.py:2209] 2026-12-31 09:12:09,000 >> checkpoint save failed",
+            "[INFO|trainer.py:2210] 2026-12-31 09:12:10,000 >> warning: slow dataloader",
+            "[INFO|trainer.py] 2026-12-31 09:12:11,000 >> missing line number",
+            "[INFO|:12] 2026-12-31 09:12:12,000 >> missing filename",
+            "[INFO|trainer.py:abc] 2026-12-31 09:12:13,000 >> non-numeric line number",
+            "[INFO|trainer.py:12] 2026-12-31 09:12:14,000 missing arrow separator",
+        ] {
+            line_template_into(preserved, &mut tmpl);
+            assert_ne!(
+                tmpl, "<HF_LOGGER_INFO>",
+                "must NOT fold HF alert/metric/malformed line: {preserved}"
             );
         }
     }
