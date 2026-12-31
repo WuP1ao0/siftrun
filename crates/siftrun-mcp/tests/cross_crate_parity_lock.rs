@@ -1,0 +1,988 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use siftrun_core::{
+    Clock, CommandExecutor, EnvelopeStatus, ExecTargetSpec, ExperimentId, ExperimentStore,
+    ExtractedMetric, LogAndMetricsInput, LogProcessor, LogQueryMode, LogStream, MetricQuery,
+    NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, RequestId, SystemClock,
+    WorkspaceConfig, WorkspaceId,
+};
+use siftrun_exec::LocalExecutor;
+use siftrun_log::DeterministicLogProcessor;
+use siftrun_store::SqliteExperimentStore;
+use siftrun_worker::{NoopPaperAuditor, WorkerConfig, WorkerRuntime, executors_from_iter};
+
+static TEMP_WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const WARMUP_TOKENS: [&str; 10] = [
+    "amber", "birch", "cedar", "delta", "ember", "flint", "grove", "hazel", "ivory", "jasper",
+];
+
+const TEARDOWN_TOKENS: [&str; 35] = [
+    "acorn", "basalt", "canyon", "drift", "elmwood", "fjord", "glacier", "harbor", "islet",
+    "juniper", "kelp", "lagoon", "meadow", "nebula", "orchard", "pebble", "quartz", "ridge",
+    "spruce", "thicket", "upland", "valley", "willow", "xylem", "yarrow", "zephyr", "alder",
+    "boulder", "clover", "dune", "estuary", "fern", "granite", "heather", "larch",
+];
+
+struct PositiveFatalCase {
+    case_id: &'static str,
+    stream: LogStream,
+    fatal_payload: &'static str,
+    expected_sentinel: &'static str,
+}
+
+struct NegativeBenignCase {
+    case_id: &'static str,
+    stream: LogStream,
+    payload: &'static str,
+}
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let seq = TEMP_WORKSPACE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "siftrun_parity_lock_{label}_{}_{seq}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        for _ in 0..10 {
+            if !self.path.exists() || std::fs::remove_dir_all(&self.path).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn make_worker(
+    ws_root: &Path,
+    store: Arc<dyn ExperimentStore>,
+) -> Result<WorkerRuntime, Box<dyn Error>> {
+    let ws_cfg = WorkspaceConfig::default_for_workspace(WorkspaceId::new("default")?);
+    let worker_cfg = WorkerConfig::from_workspace(ws_root.to_path_buf(), ws_cfg);
+    let executors =
+        executors_from_iter([Arc::new(LocalExecutor::new()) as Arc<dyn CommandExecutor>]);
+    let log_processor: Arc<dyn LogProcessor> = Arc::new(DeterministicLogProcessor::new());
+    let auditor: Arc<dyn PaperAuditor> = Arc::new(NoopPaperAuditor);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    Ok(WorkerRuntime::new(
+        store,
+        executors,
+        log_processor,
+        auditor,
+        clock,
+        worker_cfg,
+    )?)
+}
+
+fn register_experiment(
+    store: &SqliteExperimentStore,
+    exp_id_raw: &str,
+    name: &str,
+    created_at_ms: i64,
+) -> Result<ExperimentId, Box<dyn Error>> {
+    let exp_id = ExperimentId::new(exp_id_raw)?;
+    store.create_experiment(&NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id: WorkspaceId::new("default")?,
+        name: name.to_owned(),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms,
+    })?;
+    Ok(exp_id)
+}
+
+fn persist_processed_chunk(
+    store: &SqliteExperimentStore,
+    exp_id: &ExperimentId,
+    seq: u64,
+    created_at_ms: i64,
+    processed: &ProcessedLogChunk,
+) -> Result<(), Box<dyn Error>> {
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: processed.stream,
+        seq,
+        raw_bytes: processed.raw_bytes,
+        compacted_bytes: processed.compacted_bytes,
+        raw_line_count: processed.raw_line_count,
+        compacted_line_count: processed.compacted_line_count,
+        has_fatal_trace: processed.has_fatal_trace,
+        content_text: processed.compacted_text.clone(),
+        artifact_ref: None,
+        created_at_ms,
+    })?;
+    Ok(())
+}
+
+fn persist_raw_chunk(
+    store: &SqliteExperimentStore,
+    exp_id: &ExperimentId,
+    stream: LogStream,
+    seq: u64,
+    created_at_ms: i64,
+    content: &str,
+    has_fatal_trace: bool,
+) -> Result<(), Box<dyn Error>> {
+    let line_count = content.lines().count();
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream,
+        seq,
+        raw_bytes: content.len(),
+        compacted_bytes: content.len(),
+        raw_line_count: line_count,
+        compacted_line_count: line_count,
+        has_fatal_trace,
+        content_text: content.to_owned(),
+        artifact_ref: None,
+        created_at_ms,
+    })?;
+    Ok(())
+}
+
+fn build_padded_fatal_chunk(fatal_payload: &str) -> String {
+    let mut raw = String::with_capacity(2048);
+    for token in WARMUP_TOKENS {
+        let _ = writeln!(raw, "warmup_stage {token} ready_ok");
+    }
+    raw.push_str(fatal_payload.trim_end_matches('\n'));
+    raw.push('\n');
+    for token in TEARDOWN_TOKENS {
+        let _ = writeln!(raw, "teardown_stage {token} flush_ok");
+    }
+    raw
+}
+
+fn build_padded_negative_chunk(payload: &str) -> String {
+    let mut raw = String::with_capacity(1536);
+    raw.push_str(payload.trim_end_matches('\n'));
+    raw.push('\n');
+    for token in TEARDOWN_TOKENS {
+        let _ = writeln!(raw, "teardown_stage {token} flush_ok");
+    }
+    raw
+}
+
+fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
+    vec![
+        PositiveFatalCase {
+            case_id: "python_traceback_runtime_error",
+            stream: LogStream::Stderr,
+            fatal_payload: concat!(
+                "Traceback (most recent call last):\n",
+                "  File \"train.py\", line 12, in <module>\n",
+                "    out = layer(x)\n",
+                "RuntimeError: shape mismatch",
+            ),
+            expected_sentinel: "RuntimeError: shape mismatch",
+        },
+        PositiveFatalCase {
+            case_id: "torch_cuda_oom",
+            stream: LogStream::Stderr,
+            fatal_payload: "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.00 GiB",
+            expected_sentinel: "CUDA out of memory. Tried to allocate 4.00 GiB",
+        },
+        PositiveFatalCase {
+            case_id: "cuda_assertion_failed",
+            stream: LogStream::Stderr,
+            fatal_payload: "Assertion `srcIndex < srcSelectDimSize` failed.",
+            expected_sentinel: "Assertion `srcIndex < srcSelectDimSize` failed.",
+        },
+        PositiveFatalCase {
+            case_id: "libstdcxx_terminate_what",
+            stream: LogStream::Stderr,
+            fatal_payload: concat!(
+                "terminate called after throwing an instance of 'c10::Error'\n",
+                "  what():  CUDA allocator failed",
+            ),
+            expected_sentinel: "what():  CUDA allocator failed",
+        },
+        PositiveFatalCase {
+            case_id: "torch_dynamo_backend_compiler_failed",
+            stream: LogStream::Stderr,
+            fatal_payload: concat!(
+                "torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:\n",
+                "  Lowering failure",
+            ),
+            expected_sentinel: "BackendCompilerFailed",
+        },
+        PositiveFatalCase {
+            case_id: "llvm_asan_heap_buffer_overflow",
+            stream: LogStream::Stderr,
+            fatal_payload: concat!(
+                "==12345==ERROR: AddressSanitizer: heap-buffer-overflow\n",
+                "    #0 0x7f12 in kernel csrc/op.cu:88",
+            ),
+            expected_sentinel: "AddressSanitizer: heap-buffer-overflow",
+        },
+        PositiveFatalCase {
+            case_id: "llvm_ubsan_deadlysignal",
+            stream: LogStream::Stderr,
+            fatal_payload: concat!(
+                "src/math.cpp:42:12: runtime error: signed integer overflow\n",
+                "==23456==ERROR: UndefinedBehaviorSanitizer:DEADLYSIGNAL",
+            ),
+            expected_sentinel: "UndefinedBehaviorSanitizer:DEADLYSIGNAL",
+        },
+        PositiveFatalCase {
+            case_id: "curl_dns_error_6",
+            stream: LogStream::Stderr,
+            fatal_payload: "curl: (6) Could not resolve host: example.invalid",
+            expected_sentinel: "curl: (6) Could not resolve host: example.invalid",
+        },
+        PositiveFatalCase {
+            case_id: "curl_http_error_22",
+            stream: LogStream::Stderr,
+            fatal_payload: "curl: (22) The requested URL returned error: 404",
+            expected_sentinel: "curl: (22) The requested URL returned error: 404",
+        },
+        PositiveFatalCase {
+            case_id: "enospc_no_space_left",
+            stream: LogStream::Stderr,
+            fatal_payload: "No space left on device",
+            expected_sentinel: "No space left on device",
+        },
+        PositiveFatalCase {
+            case_id: "edquot_disk_quota_exceeded",
+            stream: LogStream::Stdout,
+            fatal_payload: "Disk quota exceeded",
+            expected_sentinel: "Disk quota exceeded",
+        },
+        PositiveFatalCase {
+            case_id: "ssh_permission_denied_publickey",
+            stream: LogStream::Stderr,
+            fatal_payload: "git@github.com: Permission denied (publickey).",
+            expected_sentinel: "Permission denied (publickey).",
+        },
+        PositiveFatalCase {
+            case_id: "fs_permission_denied_path",
+            stream: LogStream::Stderr,
+            fatal_payload: "/mnt/data/train.pt: Permission denied",
+            expected_sentinel: "/mnt/data/train.pt: Permission denied",
+        },
+        PositiveFatalCase {
+            case_id: "bare_aborted",
+            stream: LogStream::Stderr,
+            fatal_payload: "Aborted",
+            expected_sentinel: "Aborted",
+        },
+        PositiveFatalCase {
+            case_id: "shell_line_pid_aborted",
+            stream: LogStream::Stderr,
+            fatal_payload: "run.sh: line 12: 4512 Aborted   python train.py",
+            expected_sentinel: "4512 Aborted",
+        },
+        PositiveFatalCase {
+            case_id: "openmpi_rank_signal_9_killed",
+            stream: LogStream::Stderr,
+            fatal_payload: "mpirun noticed that process rank 3 with PID 0 on node gpu01 exited on signal 9 (Killed).",
+            expected_sentinel: "exited on signal 9 (Killed).",
+        },
+        PositiveFatalCase {
+            case_id: "shell_line_pid_killed",
+            stream: LogStream::Stderr,
+            fatal_payload: "run_train.sh: line 42: 18492 Killed   python train.py",
+            expected_sentinel: "18492 Killed",
+        },
+        PositiveFatalCase {
+            case_id: "floating_point_exception",
+            stream: LogStream::Stderr,
+            fatal_payload: "Floating point exception (core dumped)",
+            expected_sentinel: "Floating point exception (core dumped)",
+        },
+        PositiveFatalCase {
+            case_id: "sigfpe_signal",
+            stream: LogStream::Stdout,
+            fatal_payload: "worker rank 0 terminated with SIGFPE during scaling",
+            expected_sentinel: "SIGFPE",
+        },
+        PositiveFatalCase {
+            case_id: "sigsegv_signal",
+            stream: LogStream::Stderr,
+            fatal_payload: "worker rank 0 crashed with SIGSEGV at 0x0",
+            expected_sentinel: "SIGSEGV",
+        },
+        PositiveFatalCase {
+            case_id: "segmentation_fault_core_dumped",
+            stream: LogStream::Stderr,
+            fatal_payload: "Segmentation fault (core dumped)",
+            expected_sentinel: "Segmentation fault (core dumped)",
+        },
+        PositiveFatalCase {
+            case_id: "bus_error_core_dumped",
+            stream: LogStream::Stdout,
+            fatal_payload: "Bus error (core dumped)",
+            expected_sentinel: "Bus error (core dumped)",
+        },
+        PositiveFatalCase {
+            case_id: "hydra_could_not_override",
+            stream: LogStream::Stderr,
+            fatal_payload: "Could not override 'model.lr'.",
+            expected_sentinel: "Could not override 'model.lr'.",
+        },
+        PositiveFatalCase {
+            case_id: "omegaconf_key_not_in_struct",
+            stream: LogStream::Stderr,
+            fatal_payload: "Key 'foo' is not in struct",
+            expected_sentinel: "Key 'foo' is not in struct",
+        },
+        PositiveFatalCase {
+            case_id: "cmake_error_at",
+            stream: LogStream::Stderr,
+            fatal_payload: "CMake Error at CMakeLists.txt:12 (find_package):",
+            expected_sentinel: "CMake Error at CMakeLists.txt:12",
+        },
+        PositiveFatalCase {
+            case_id: "linker_ld_returned_1",
+            stream: LogStream::Stderr,
+            fatal_payload: "collect2: error: ld returned 1 exit status",
+            expected_sentinel: "ld returned 1 exit status",
+        },
+        PositiveFatalCase {
+            case_id: "ninja_build_stopped",
+            stream: LogStream::Stdout,
+            fatal_payload: "ninja: build stopped: subcommand failed.",
+            expected_sentinel: "ninja: build stopped: subcommand failed.",
+        },
+        PositiveFatalCase {
+            case_id: "gnu_make_error_2",
+            stream: LogStream::Stderr,
+            fatal_payload: "make: *** [Makefile:10: all] Error 2",
+            expected_sentinel: "make: *** [Makefile:10: all] Error 2",
+        },
+        PositiveFatalCase {
+            case_id: "rustc_error_code_e0308",
+            stream: LogStream::Stderr,
+            fatal_payload: "error[E0308]: mismatched types",
+            expected_sentinel: "error[E0308]: mismatched types",
+        },
+        PositiveFatalCase {
+            case_id: "einops_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "einops.EinopsError: Error while processing rearrange-reduction pattern",
+            expected_sentinel: "einops.EinopsError:",
+        },
+        PositiveFatalCase {
+            case_id: "pydantic_validation_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "pydantic_core._pydantic_core.ValidationError: 1 validation error for Config",
+            expected_sentinel: "ValidationError: 1 validation error for Config",
+        },
+        PositiveFatalCase {
+            case_id: "abseil_check_failed",
+            stream: LogStream::Stderr,
+            fatal_payload: "F0101 12:00:00.000000 1234 op.cc:42] Check failed: x > 0",
+            expected_sentinel: "Check failed: x > 0",
+        },
+        PositiveFatalCase {
+            case_id: "xla_tf_failed_precondition",
+            stream: LogStream::Stderr,
+            fatal_payload: "FAILED_PRECONDITION: DNN library is not found.",
+            expected_sentinel: "FAILED_PRECONDITION: DNN library is not found.",
+        },
+        PositiveFatalCase {
+            case_id: "tar_error_not_recoverable",
+            stream: LogStream::Stderr,
+            fatal_payload: "tar: Error is not recoverable: exiting now",
+            expected_sentinel: "tar: Error is not recoverable: exiting now",
+        },
+        PositiveFatalCase {
+            case_id: "pytest_failed_line",
+            stream: LogStream::Stdout,
+            fatal_payload: "FAILED tests/test_x.py::test_y - AssertionError",
+            expected_sentinel: "FAILED tests/test_x.py::test_y - AssertionError",
+        },
+        PositiveFatalCase {
+            case_id: "pytest_assertion_diff",
+            stream: LogStream::Stdout,
+            fatal_payload: "E       assert 1 == 2",
+            expected_sentinel: "E       assert 1 == 2",
+        },
+        PositiveFatalCase {
+            case_id: "siftrun_execution_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "[siftrun] execution_error: failed to spawn process",
+            expected_sentinel: "[siftrun] execution_error: failed to spawn process",
+        },
+    ]
+}
+
+fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
+    vec![
+        NegativeBenignCase {
+            case_id: "info_step_metrics",
+            stream: LogStream::Stdout,
+            payload: "INFO step 100 loss=0.412 val_acc=0.91",
+        },
+        NegativeBenignCase {
+            case_id: "test_assertion_passed",
+            stream: LogStream::Stdout,
+            payload: "test assertion passed cleanly",
+        },
+        NegativeBenignCase {
+            case_id: "user_aborted_cleanly",
+            stream: LogStream::Stderr,
+            payload: "user aborted training cleanly",
+        },
+        NegativeBenignCase {
+            case_id: "operation_aborted_by_user",
+            stream: LogStream::Stdout,
+            payload: "operation aborted by user request",
+        },
+        NegativeBenignCase {
+            case_id: "permission_denied_retry_prose",
+            stream: LogStream::Stderr,
+            payload: "permission denied errors are caught by retry handler",
+        },
+        NegativeBenignCase {
+            case_id: "permission_denied_count_zero",
+            stream: LogStream::Stderr,
+            payload: "INFO: permission denied_count=0",
+        },
+        NegativeBenignCase {
+            case_id: "zero_aborted_tasks",
+            stream: LogStream::Stdout,
+            payload: "0 aborted tasks",
+        },
+        NegativeBenignCase {
+            case_id: "zero_killed_workers",
+            stream: LogStream::Stdout,
+            payload: "0 killed workers",
+        },
+        NegativeBenignCase {
+            case_id: "error_rate_metric",
+            stream: LogStream::Stdout,
+            payload: "error_rate: 0.02",
+        },
+        NegativeBenignCase {
+            case_id: "nan_count_zero",
+            stream: LogStream::Stdout,
+            payload: "nan_count: 0",
+        },
+        NegativeBenignCase {
+            case_id: "warning_deprecated_api",
+            stream: LogStream::Stderr,
+            payload: "WARNING deprecated api will be removed in v2.0",
+        },
+        NegativeBenignCase {
+            case_id: "info_downloaded_checkpoint",
+            stream: LogStream::Stdout,
+            payload: "INFO downloaded 100% of checkpoint weights cleanly",
+        },
+    ]
+}
+
+#[test]
+fn l1_diagnostic_and_summary_fatal_parity_across_all_families() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("fatal_parity")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let positives = positive_fatal_corpus();
+    assert!(
+        positives.len() >= 30,
+        "expected >= 30 positive fatal cases, got {}",
+        positives.len()
+    );
+
+    for (idx, case) in positives.iter().enumerate() {
+        let raw = build_padded_fatal_chunk(case.fatal_payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            processed.has_fatal_trace,
+            "DeterministicLogProcessor missed fatal case '{}'",
+            case.case_id
+        );
+        assert!(
+            processed.compacted_line_count >= 45,
+            "case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_pos_{idx:02}"),
+            case.case_id,
+            1_000 + i64::try_from(idx).unwrap_or(0),
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            2_000 + i64::try_from(idx).unwrap_or(0),
+            &processed,
+        )?;
+
+        let envelope = worker.query_log_and_metrics(
+            RequestId::new(format!("req_pos_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert_eq!(
+            envelope.status,
+            EnvelopeStatus::Ok,
+            "summary query failed for case '{}'",
+            case.case_id
+        );
+        let summary = envelope
+            .data
+            .ok_or_else(|| format!("missing summary data for case '{}'", case.case_id))?;
+        assert!(
+            summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace was false for case '{}'",
+            case.case_id
+        );
+        let preserved = summary
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains(case.expected_sentinel));
+        assert!(
+            preserved,
+            "split-brain drift on case '{}': expected sentinel {:?} in summary.log_lines={:?}",
+            case.case_id, case.expected_sentinel, summary.log_lines
+        );
+    }
+
+    let negatives = negative_benign_corpus();
+    assert!(
+        negatives.len() >= 10,
+        "expected >= 10 negative anti-FP cases, got {}",
+        negatives.len()
+    );
+
+    for (idx, case) in negatives.iter().enumerate() {
+        let raw = build_padded_negative_chunk(case.payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            !processed.has_fatal_trace,
+            "DeterministicLogProcessor false-positived benign case '{}': {:?}",
+            case.case_id, case.payload
+        );
+        assert!(
+            processed.compacted_line_count >= 36,
+            "benign case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_neg_{idx:02}"),
+            case.case_id,
+            5_000 + i64::try_from(idx).unwrap_or(0),
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            6_000 + i64::try_from(idx).unwrap_or(0),
+            &processed,
+        )?;
+
+        let envelope = worker.query_log_and_metrics(
+            RequestId::new(format!("req_neg_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert_eq!(envelope.status, EnvelopeStatus::Ok);
+        let summary = envelope
+            .data
+            .ok_or_else(|| format!("missing summary data for benign case '{}'", case.case_id))?;
+        assert!(
+            !summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace false-positived benign case '{}'",
+            case.case_id
+        );
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .all(|line| !line.text.contains(case.payload)),
+            "summary.rs promoted benign case '{}' as fatal ahead of teardown lines: {:?}",
+            case.case_id,
+            summary.log_lines
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn l1_diagnostic_and_summary_linear_time_on_adversarial_inputs() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("adversarial_linear")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let adversarial_cases: [(&str, String, bool); 6] = [
+        ("repeated_assertion", "assertion ".repeat(4096), false),
+        ("repeated_colon_error_colon", ": error:".repeat(2048), false),
+        ("repeated_colon_error", ": error".repeat(2048), true),
+        ("repeated_file_prefix", "  File \"".repeat(512), false),
+        (
+            "repeated_info_aborted",
+            format!("INFO {}", "1 aborted ".repeat(2048)),
+            false,
+        ),
+        (
+            "repeated_info_killed",
+            format!("INFO {}", "1 killed ".repeat(4096)),
+            false,
+        ),
+    ];
+
+    let started = Instant::now();
+    for (idx, (case_id, payload, expected_fatal)) in adversarial_cases.iter().enumerate() {
+        let processed = processor.process_chunk(LogStream::Stderr, payload.as_bytes());
+        assert_eq!(
+            processed.has_fatal_trace, *expected_fatal,
+            "unexpected has_fatal_trace on adversarial input '{case_id}'"
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_adv_{idx:02}"),
+            case_id,
+            10_000 + i64::try_from(idx).unwrap_or(0),
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            11_000 + i64::try_from(idx).unwrap_or(0),
+            &processed,
+        )?;
+
+        let envelope = worker.query_log_and_metrics(
+            RequestId::new(format!("req_adv_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert_eq!(
+            envelope.status,
+            EnvelopeStatus::Ok,
+            "summary failed on adversarial input '{case_id}'"
+        );
+        let summary = envelope
+            .data
+            .ok_or_else(|| format!("missing summary data for adversarial input '{case_id}'"))?;
+        assert_eq!(
+            summary.compression.has_fatal_trace, processed.has_fatal_trace,
+            "summary/diagnostic parity mismatch on adversarial input '{case_id}'"
+        );
+    }
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "cross_crate_parity_lock_adversarial_elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "adversarial inputs exceeded linear-time budget: elapsed={}ms",
+        elapsed.as_millis()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn sqlite_store_and_worker_search_and_metrics_e2e_parity() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("search_metrics_e2e")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+
+    let cpp_exp = register_experiment(&store, "exp_e2e_cpp", "cpp_symbol_search", 20_000)?;
+    for i in 1..=15u64 {
+        let line = format!("build step {i}: gcc -c src/module_{i}.c -o build/module_{i}.o");
+        persist_raw_chunk(
+            &store,
+            &cpp_exp,
+            LogStream::Stdout,
+            i,
+            20_000 + i64::try_from(i).unwrap_or(0),
+            &line,
+            false,
+        )?;
+    }
+    persist_raw_chunk(
+        &store,
+        &cpp_exp,
+        LogStream::Stderr,
+        16,
+        20_016,
+        "fatal: C++ ABI mismatch (_GLIBCXX_USE_CXX11_ABI=0) REAL_CPP_SENTINEL",
+        true,
+    )?;
+
+    let cpp_env = worker.query_log_and_metrics(
+        RequestId::new("req_e2e_cpp")?,
+        LogAndMetricsInput {
+            exp_id: cpp_exp,
+            mode: LogQueryMode::Search,
+            query: Some("C++".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert_eq!(cpp_env.status, EnvelopeStatus::Ok);
+    let cpp_data = cpp_env.data.ok_or("missing C++ search data")?;
+    assert!(
+        cpp_data
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains("REAL_CPP_SENTINEL")),
+        "expected REAL_CPP_SENTINEL in C++ search results: {:?}",
+        cpp_data.log_lines
+    );
+    assert!(
+        cpp_data
+            .log_lines
+            .iter()
+            .all(|line| !line.text.contains("gcc -c")),
+        "unexpected gcc -c false positive in C++ search results: {:?}",
+        cpp_data.log_lines
+    );
+
+    let phrase_exp = register_experiment(&store, "exp_e2e_phrase", "quoted_phrase_search", 21_000)?;
+    let phrase_chunk = concat!(
+        "INFO startup header line 0\n",
+        "INFO unrelated CUDA memory note out of order\n",
+        "INFO middle separator line 1\n",
+        "RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB\n",
+        "INFO middle separator line 3",
+    );
+    persist_raw_chunk(
+        &store,
+        &phrase_exp,
+        LogStream::Stderr,
+        1,
+        21_001,
+        phrase_chunk,
+        true,
+    )?;
+
+    let phrase_env = worker.query_log_and_metrics(
+        RequestId::new("req_e2e_phrase")?,
+        LogAndMetricsInput {
+            exp_id: phrase_exp,
+            mode: LogQueryMode::Search,
+            query: Some("\"CUDA out of memory\"".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(10),
+        },
+    );
+    assert_eq!(phrase_env.status, EnvelopeStatus::Ok);
+    let phrase_data = phrase_env.data.ok_or("missing quoted phrase search data")?;
+    let first_phrase_line = phrase_data
+        .log_lines
+        .first()
+        .ok_or("expected non-empty quoted phrase search results")?;
+    assert!(
+        first_phrase_line
+            .text
+            .contains("RuntimeError: CUDA out of memory"),
+        "expected first search hit to contain exact CUDA out of memory line, got: {:?}",
+        first_phrase_line
+    );
+    assert!(
+        phrase_data
+            .log_lines
+            .iter()
+            .all(|line| !line.text.contains("out of order")),
+        "unexpected out-of-order match in quoted phrase search: {:?}",
+        phrase_data.log_lines
+    );
+
+    let dual_exp = register_experiment(&store, "exp_e2e_dual_seq0", "dual_stream_seq0", 22_000)?;
+    persist_raw_chunk(
+        &store,
+        &dual_exp,
+        LogStream::Stdout,
+        0,
+        22_001,
+        "stdout_seq0_marker torch.cuda.OutOfMemoryError: allocation failed",
+        true,
+    )?;
+    persist_raw_chunk(
+        &store,
+        &dual_exp,
+        LogStream::Stderr,
+        0,
+        22_002,
+        "stderr_seq0_marker torch.cuda.OutOfMemoryError: allocation failed",
+        true,
+    )?;
+
+    let dual_env = worker.query_log_and_metrics(
+        RequestId::new("req_e2e_dual_seq0")?,
+        LogAndMetricsInput {
+            exp_id: dual_exp,
+            mode: LogQueryMode::Search,
+            query: Some("OutOfMemoryError".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(10),
+        },
+    );
+    assert_eq!(dual_env.status, EnvelopeStatus::Ok);
+    let dual_data = dual_env.data.ok_or("missing dual-stream search data")?;
+    assert!(
+        dual_data.log_lines.iter().any(|line| line.seq == 0
+            && line.stream == LogStream::Stdout
+            && line.text.contains("stdout_seq0_marker")),
+        "missing stdout seq=0 OutOfMemoryError hit: {:?}",
+        dual_data.log_lines
+    );
+    assert!(
+        dual_data.log_lines.iter().any(|line| line.seq == 0
+            && line.stream == LogStream::Stderr
+            && line.text.contains("stderr_seq0_marker")),
+        "missing stderr seq=0 OutOfMemoryError hit: {:?}",
+        dual_data.log_lines
+    );
+
+    let metrics_exp =
+        register_experiment(&store, "exp_e2e_metrics", "case_trimmed_metrics", 23_000)?;
+    let recorded = vec![
+        ExtractedMetric::from_f64("train/loss", Some(100), Some(1), 0.312, None, false),
+        ExtractedMetric::from_f64(
+            "val/acc@1",
+            Some(100),
+            Some(1),
+            89.4,
+            Some("%".to_owned()),
+            false,
+        ),
+        ExtractedMetric::from_f64("train/lr", Some(100), Some(1), 1e-4, None, false),
+    ];
+    store.record_metrics(&metrics_exp, 1, 23_001, &recorded)?;
+
+    let filter_names = vec![
+        "  Train/Loss ".to_owned(),
+        "  ".to_owned(),
+        " Val/Acc@1 ".to_owned(),
+    ];
+
+    let store_metrics = store.query_metrics(&MetricQuery {
+        exp_id: metrics_exp.clone(),
+        names: Some(filter_names.clone()),
+        limit: 20,
+    })?;
+    assert_eq!(
+        store_metrics.len(),
+        2,
+        "expected exactly 2 filtered store metrics, got: {:?}",
+        store_metrics
+    );
+    let store_loss = store_metrics
+        .iter()
+        .find(|m| m.name == "train/loss")
+        .ok_or("missing train/loss from store.query_metrics")?;
+    assert!((store_loss.value_f64.ok_or("missing loss value")? - 0.312).abs() <= 1e-6);
+    let store_acc = store_metrics
+        .iter()
+        .find(|m| m.name == "val/acc@1")
+        .ok_or("missing val/acc@1 from store.query_metrics")?;
+    assert!((store_acc.value_f64.ok_or("missing acc value")? - 89.4).abs() <= 1e-6);
+
+    let worker_metrics_env = worker.query_log_and_metrics(
+        RequestId::new("req_e2e_metrics")?,
+        LogAndMetricsInput {
+            exp_id: metrics_exp,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: Some(filter_names),
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert_eq!(worker_metrics_env.status, EnvelopeStatus::Ok);
+    let worker_metrics_data = worker_metrics_env
+        .data
+        .ok_or("missing worker metrics data")?;
+    assert_eq!(
+        worker_metrics_data.metrics.len(),
+        2,
+        "expected exactly 2 filtered worker metrics, got: {:?}",
+        worker_metrics_data.metrics
+    );
+    assert!(
+        worker_metrics_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "train/loss"
+                && m.value_f64.is_some_and(|v| (v - 0.312).abs() <= 1e-6))
+    );
+    assert!(
+        worker_metrics_data
+            .metrics
+            .iter()
+            .any(|m| m.name == "val/acc@1"
+                && m.value_f64.is_some_and(|v| (v - 89.4).abs() <= 1e-6))
+    );
+
+    Ok(())
+}
