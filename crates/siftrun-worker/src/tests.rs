@@ -11265,3 +11265,283 @@ fn summary_prioritizes_latex_fatals_and_line_pointer_over_35_distinct_teardown_l
 
     Ok(())
 }
+
+#[test]
+fn summary_task_prefix_word_boundary_rejects_multitask_and_subtask_prose()
+-> Result<(), Box<dyn Error>> {
+    let anti_fp_lines = [
+        "INFO multitask eval: 42 aborted trials skipped, acc=0.88",
+        "INFO subtask runner: 3 killed workers cleaned up",
+        "INFO rapid eval: 42 aborted trials skipped",
+        "INFO stupid runner: 3 killed workers cleaned up",
+        "INFO pidfile check: 3 killed workers cleaned up",
+        "INFO baseline runner: 3 killed workers cleaned up",
+        "INFO crash: 3 killed workers cleaned up",
+        "INFO multitask: 42 aborted trials skipped",
+        "INFO 评测 multitask 任务: 42 aborted trials skipped",
+    ];
+    for line in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(line),
+            "anti-FP task/pid/shell prefix line unexpectedly classified as fatal: '{line}'"
+        );
+    }
+
+    let exp_antifp = ExperimentId::new("exp_c25_v23d1_task_prefix_antifp")?;
+    let mut antifp_log = vec![
+        "INFO multitask eval: 42 aborted trials skipped, acc=0.88".to_owned(),
+        "INFO subtask runner: 3 killed workers cleaned up".to_owned(),
+    ];
+    antifp_log.extend(
+        distinct_teardown_35_lines("INFO completed_stage")
+            .into_iter()
+            .take(20),
+    );
+    let antifp_chunk = make_chunk_record(
+        &exp_antifp,
+        1,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", antifp_log.join("\n")),
+    );
+    let (antifp_selected, antifp_bytes) =
+        assemble_summary_bounded_envelope(&exp_antifp, &[antifp_chunk], 12)?;
+    assert!(antifp_bytes <= MAX_ENVELOPE_BYTES);
+    let antifp_joined = antifp_selected.join("\n");
+    assert!(
+        !antifp_joined.contains("INFO multitask eval:"),
+        "multitask prose jumped above trailing lines:\n{antifp_joined}"
+    );
+    assert!(
+        !antifp_joined.contains("INFO subtask runner:"),
+        "subtask prose jumped above trailing lines:\n{antifp_joined}"
+    );
+    assert!(
+        antifp_selected
+            .last()
+            .is_some_and(|line| line.contains("subsystem_tango"))
+    );
+
+    let positive_cases: [(&str, &str); 7] = [
+        ("slurmstepd_task_killed", "slurmstepd: task 12345 killed"),
+        ("task_colon_aborted", "task: 12345 aborted"),
+        ("task_colon_tight_aborted", "task:12345 aborted"),
+        ("bash_line_killed", "bash: line 12: 8812 Killed"),
+        ("pid_eq_killed", "worker pid=8812 killed"),
+        ("pid_bracket_aborted", "worker pid[8812] aborted"),
+        (
+            "multitask_then_real_task_killed",
+            "INFO multitask runner: task 12345 killed",
+        ),
+    ];
+    for (idx, (name, fatal_line)) in positive_cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "positive shell/task fatal line missed: '{fatal_line}'"
+        );
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c25_v23d1_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO warmup_step_{i} ok"))
+                .collect();
+            lines.push((*fatal_line).to_owned());
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            assert!(
+                joined.contains(fatal_line),
+                "positive case {name} (has_fatal={has_fatal_flag}) evicted from summary:\n{joined}"
+            );
+        }
+    }
+
+    let repeated_aborted = format!("{}{}", "multitask ".repeat(4096), "1 aborted ".repeat(128));
+    assert!(!is_fatal_diagnostic_line(&repeated_aborted));
+
+    let repeated_killed = format!("{}{}", "subtask ".repeat(4096), "1 killed ".repeat(128));
+    assert!(!is_fatal_diagnostic_line(&repeated_killed));
+
+    let repeated_then_real = format!("{}task 12345 killed", "multitask ".repeat(4096));
+    assert!(is_fatal_diagnostic_line(&repeated_then_real));
+
+    Ok(())
+}
+
+#[test]
+fn summary_prioritizes_cycle25_polyglot_and_infra_fatals_over_35_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &[&str], &[&str]); 12] = [
+        (
+            "torchrun_elastic_local_rank",
+            &[
+                "E1231 07:10:05.412000 12345 api.py:869] failed (exitcode: 1) local_rank: 0 (pid: 4821) of binary: /usr/bin/python3",
+            ],
+            &["failed (exitcode: 1) local_rank: 0"],
+        ),
+        (
+            "torchrun_elastic_path",
+            &[
+                "W1231 07:10:05.412000 12345 torch/distributed/elastic/multiprocessing/api.py:869] failed (exitcode: -9) of binary: /opt/conda/bin/python",
+            ],
+            &["torch/distributed/elastic/multiprocessing/api.py:869] failed (exitcode: -9)"],
+        ),
+        (
+            "rust_cargo_test_item_failed",
+            &["test training::tests::test_step ... FAILED"],
+            &["test training::tests::test_step ... FAILED"],
+        ),
+        (
+            "rust_cargo_test_result_failed",
+            &[
+                "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s",
+            ],
+            &["test result: FAILED. 3 passed; 1 failed"],
+        ),
+        (
+            "go_test_fail",
+            &["--- FAIL: TestTrain (0.42s)"],
+            &["--- FAIL: TestTrain (0.42s)"],
+        ),
+        (
+            "r_error_in",
+            &["Error in lm(y ~ x): object 'y' not found"],
+            &["Error in lm(y ~ x): object 'y' not found"],
+        ),
+        (
+            "r_execution_halted",
+            &["Execution halted"],
+            &["Execution halted"],
+        ),
+        (
+            "docker_daemon_error",
+            &[
+                "docker: Error response from daemon: pull access denied for myorg/private-img, repository does not exist.",
+            ],
+            &["Error response from daemon: pull access denied"],
+        ),
+        (
+            "oci_runtime_create_failed",
+            &[
+                "OCI runtime create failed: container_linux.go:380: starting container process caused: exec: \"python\": executable file not found in $PATH: unknown",
+            ],
+            &["OCI runtime create failed: container_linux.go:380"],
+        ),
+        (
+            "nvml_driver_mismatch",
+            &["Failed to initialize NVML: Driver/library version mismatch"],
+            &["Failed to initialize NVML: Driver/library version mismatch"],
+        ),
+        (
+            "bibtex_missing_database",
+            &[
+                "I couldn't open database file refs.bib",
+                "I couldn't open file name `paper.aux'",
+            ],
+            &[
+                "I couldn't open database file refs.bib",
+                "I couldn't open file name `paper.aux'",
+            ],
+        ),
+        (
+            "latexmk_errors",
+            &["Latexmk: Errors, so I did not complete making targets"],
+            &["Latexmk: Errors, so I did not complete making targets"],
+        ),
+    ];
+
+    for (idx, (name, fatal_lines, expected_needles)) in cases.iter().enumerate() {
+        for &fl in *fatal_lines {
+            assert!(
+                is_fatal_diagnostic_line(fl),
+                "Cycle 25 fatal case {name} missed is_fatal_diagnostic_line: '{fl}'"
+            );
+        }
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c25_v23c_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                .collect();
+            for &fl in *fatal_lines {
+                lines.push(fl.to_owned());
+            }
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            for &needle in *expected_needles {
+                assert!(
+                    joined.contains(needle),
+                    "Cycle 25 case {name} (has_fatal={has_fatal_flag}) missing '{needle}' in summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    let anti_fp_lines = [
+        "test result: ok.",
+        "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+        "test foo ... ok",
+        "0 failed",
+        "INFO multitask eval: 42 aborted trials skipped, acc=0.88",
+        "INFO subtask runner: 3 killed workers cleaned up",
+        "Error in progress without colon",
+        "INFO Execution halted cleanly",
+        "failed (exitcode: 1) standalone without elastic marker",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "Cycle 25 anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c25_v23c_antifp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "Cycle 25 anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    Ok(())
+}

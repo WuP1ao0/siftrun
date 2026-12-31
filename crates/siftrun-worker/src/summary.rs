@@ -2257,6 +2257,30 @@ fn advance_fatal_continuation(
     false
 }
 
+fn is_cargo_test_fatal_line(trimmed: &str) -> bool {
+    (trimmed.starts_with("test ") && trimmed.ends_with(" ... FAILED"))
+        || trimmed.starts_with("test result: FAILED.")
+}
+
+fn is_go_test_fatal_line(trimmed: &str) -> bool {
+    trimmed.starts_with("--- FAIL: ")
+}
+
+fn is_r_bioconductor_fatal_line(trimmed: &str) -> bool {
+    (trimmed.starts_with("Error in ") && trimmed.contains(':')) || trimmed == "Execution halted"
+}
+
+fn is_bibtex_or_latexmk_fatal_line(trimmed: &str) -> bool {
+    trimmed.starts_with("I couldn't open database file ")
+        || trimmed.starts_with("I couldn't open file name ")
+        || trimmed.starts_with("Latexmk: Errors,")
+}
+
+fn is_torchrun_elastic_fatal(lower: &str) -> bool {
+    lower.contains("failed (exitcode:")
+        && (lower.contains("local_rank:") || lower.contains("torch/distributed/elastic/"))
+}
+
 pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     let (body, _) = strip_rank_prefix(line);
     let trimmed = body.trim();
@@ -2281,6 +2305,10 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     if trimmed.starts_with("ERROR collecting ")
         || is_apt_error_line(trimmed)
         || has_conda_resolve_package_not_found(trimmed)
+        || is_cargo_test_fatal_line(trimmed)
+        || is_go_test_fatal_line(trimmed)
+        || is_r_bioconductor_fatal_line(trimmed)
+        || is_bibtex_or_latexmk_fatal_line(trimmed)
     {
         return true;
     }
@@ -2355,6 +2383,9 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "unexpected end of file",
         "cannot find zipfile directory",
         "corrupt archive",
+        "error response from daemon:",
+        "oci runtime create failed:",
+        "failed to initialize nvml:",
     ];
     for needle in fatal_substrings {
         if lower.contains(needle) {
@@ -2372,6 +2403,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         || is_cpp_terminate_line(&lower)
         || has_backend_compiler_failed(&lower)
         || is_sanitizer_fatal_line(&lower)
+        || is_torchrun_elastic_fatal(&lower)
         || has_standalone_word(&lower, "floating point exception")
         || has_standalone_word(&lower, "sigfpe")
         || has_permission_denied_fatal(&lower)
@@ -2600,11 +2632,35 @@ fn has_permission_denied_fatal(lower: &str) -> bool {
 }
 
 fn earliest_shell_prefix_end(lower: &str) -> Option<usize> {
-    const PREFIXES: [&str; 5] = ["line ", "bash:", "sh:", "pid", "task"];
-    PREFIXES
-        .iter()
-        .filter_map(|needle| lower.find(needle).map(|pos| pos + needle.len()))
-        .min()
+    const PREFIXES: [&str; 6] = ["line ", "bash:", "sh:", "pid", "task ", "task:"];
+    let bytes = lower.as_bytes();
+    let mut earliest: Option<usize> = None;
+    for needle in PREFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(needle) {
+            let pos = search_from + rel;
+            let end = pos + needle.len();
+            if let Some(best) = earliest
+                && end >= best
+            {
+                break;
+            }
+            let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+            let right_ok = if needle == "pid" {
+                bytes
+                    .get(end)
+                    .is_some_and(|&b| matches!(b, b' ' | b':' | b'=' | b'[' | b'('))
+            } else {
+                true
+            };
+            if left_ok && right_ok {
+                earliest = Some(end);
+                break;
+            }
+            search_from = end;
+        }
+    }
+    earliest
 }
 
 fn matches_shell_pid_termination_at(
