@@ -21,7 +21,10 @@ use crate::auditor::{NO_EXTERNAL_AUDITOR_REASON, NOOP_AUDITOR_ID, NoopPaperAudit
 use crate::config::{DEFAULT_MAX_RAW_ARTIFACT_BYTES, WorkerConfig};
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::{StreamCoalescer, find_frame_split};
-use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
+use crate::runtime::{
+    ParsedLogCursor, WorkerRuntime, describe_silent_exit_hint, encode_chunk_cursor,
+    executors_from_iter, parse_log_cursor,
+};
 use crate::summary::{
     ParsedSearchTerm, SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
     has_assertion_failed, is_fatal_diagnostic_line, line_matches_parsed_term,
@@ -10194,6 +10197,579 @@ fn in_memory_store_search_logs_fts_sorts_by_seq_and_chunk_id_before_limit()
     assert_eq!(all_three.len(), 3);
     assert_eq!(all_three[2].seq, 2);
     assert_eq!(all_three[2].stream, LogStream::Stdout);
+
+    Ok(())
+}
+
+#[test]
+fn parse_log_cursor_handles_legacy_composite_and_invalid_inputs() -> Result<(), Box<dyn Error>> {
+    assert_eq!(parse_log_cursor("seq:0")?, ParsedLogCursor::AfterSeq(0));
+    assert_eq!(parse_log_cursor("seq:42")?, ParsedLogCursor::AfterSeq(42));
+    assert_eq!(
+        parse_log_cursor("seq:0:0")?,
+        ParsedLogCursor::AfterSeqChunk {
+            seq: 0,
+            chunk_id: 0
+        }
+    );
+    assert_eq!(
+        parse_log_cursor("seq:0:1")?,
+        ParsedLogCursor::AfterSeqChunk {
+            seq: 0,
+            chunk_id: 1
+        }
+    );
+    assert_eq!(
+        parse_log_cursor("seq:1:2")?,
+        ParsedLogCursor::AfterSeqChunk {
+            seq: 1,
+            chunk_id: 2
+        }
+    );
+    assert_eq!(
+        parse_log_cursor("seq:9223372036854775807")?,
+        ParsedLogCursor::AfterSeq(9_223_372_036_854_775_807)
+    );
+    assert_eq!(
+        parse_log_cursor("seq:9223372036854775807:0")?,
+        ParsedLogCursor::AfterSeqChunk {
+            seq: 9_223_372_036_854_775_807,
+            chunk_id: 0
+        }
+    );
+
+    assert_eq!(encode_chunk_cursor(0, 1, true), "seq:0:1");
+    assert_eq!(encode_chunk_cursor(0, 1, false), "seq:0");
+    assert_eq!(encode_chunk_cursor(7, 19, true), "seq:7:19");
+    assert_eq!(encode_chunk_cursor(7, 19, false), "seq:7");
+
+    for bad in [
+        "seq:1:-1",
+        "seq:1:2:3",
+        "seq:",
+        "seq:1:",
+        "seq::1",
+        "seq:-1",
+        "seq:+1",
+        "seq:1:+2",
+        "seq:abc",
+        "seq:1:abc",
+        "seq:9223372036854775808",
+        "seq:18446744073709551615",
+        "seq:9223372036854775809:0",
+        "bad",
+        "",
+    ] {
+        let err = parse_log_cursor(bad);
+        assert!(
+            matches!(err, Err(CoreError::InvalidInput(_))),
+            "expected InvalidInput for cursor '{bad}', got {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn dual_stream_shared_seq_cursor_walk_is_lossless_for_search_and_tail() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempWorkspace::new("dual_stream_shared_seq_cursor")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9601)));
+    let clock = Arc::new(FakeClock::new(1_700_000_960_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_dual_stream_shared_seq")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "dual_stream_shared_seq")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_dual_stream_shared_seq.raw.log")?;
+    let seeded = [
+        (LogStream::Stdout, 0u64, "SHARED_SEQ_TOKEN out_seq_0"),
+        (LogStream::Stderr, 0u64, "SHARED_SEQ_TOKEN err_seq_0"),
+        (LogStream::Stdout, 1u64, "SHARED_SEQ_TOKEN out_seq_1"),
+        (LogStream::Stderr, 1u64, "SHARED_SEQ_TOKEN err_seq_1"),
+        (LogStream::Stdout, 2u64, "SHARED_SEQ_TOKEN out_seq_2"),
+    ];
+    let mut chunk_ids = Vec::with_capacity(seeded.len());
+    for (idx, (stream, seq, line)) in seeded.iter().enumerate() {
+        let text = format!("{line}\n");
+        let rec = store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: *stream,
+            seq: *seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: Some(artifact_ref.clone()),
+            created_at_ms: 1_700_000_960_001 + i64::try_from(idx)?,
+        })?;
+        chunk_ids.push(rec.chunk_id);
+    }
+
+    let expected_search: Vec<(u64, LogStream, String)> = seeded
+        .iter()
+        .map(|(stream, seq, line)| (*seq, *stream, (*line).to_owned()))
+        .collect();
+    let expected_tail: Vec<(u64, LogStream, String)> = seeded[2..]
+        .iter()
+        .map(|(stream, seq, line)| (*seq, *stream, (*line).to_owned()))
+        .collect();
+
+    for (limit, expected_cursors) in [
+        (
+            1u32,
+            vec![
+                Some(format!("seq:0:{}", chunk_ids[0])),
+                Some("seq:0".to_owned()),
+                Some(format!("seq:1:{}", chunk_ids[2])),
+                Some("seq:1".to_owned()),
+                None,
+            ],
+        ),
+        (
+            2u32,
+            vec![Some("seq:0".to_owned()), Some("seq:1".to_owned()), None],
+        ),
+    ] {
+        let mut cursor: Option<String> = None;
+        let mut seen = Vec::new();
+        let mut emitted_cursors = Vec::new();
+        for page_idx in 0..10usize {
+            let bounded = runtime.query_log_and_metrics_json(
+                RequestId::new(format!("req_ds_search_l{limit}_p{page_idx}"))?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Search,
+                    query: Some("SHARED_SEQ_TOKEN".to_owned()),
+                    stream: None,
+                    metric_names: None,
+                    cursor: cursor.clone(),
+                    limit: Some(limit),
+                },
+            );
+            assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+            let parsed: ResponseEnvelope<LogAndMetricsData> =
+                serde_json::from_str(bounded.as_str())?;
+            assert_eq!(parsed.status, EnvelopeStatus::Ok);
+            assert!(!parsed.truncated);
+            let data = parsed.data.ok_or("missing dual-stream search page data")?;
+            for line in data.log_lines {
+                seen.push((line.seq, line.stream, line.text));
+            }
+            let next_cur = parsed.truncation_meta.and_then(|meta| meta.next_cursor);
+            emitted_cursors.push(next_cur.clone());
+            if next_cur.is_none() {
+                break;
+            }
+            cursor = next_cur;
+        }
+        assert_eq!(seen, expected_search);
+        assert_eq!(emitted_cursors, expected_cursors);
+    }
+
+    for (limit, expected_cursors) in [
+        (
+            1u32,
+            vec![
+                Some(format!("seq:1:{}", chunk_ids[2])),
+                Some("seq:1".to_owned()),
+                None,
+            ],
+        ),
+        (2u32, vec![Some("seq:1".to_owned()), None]),
+    ] {
+        let mut cursor = Some("seq:0".to_owned());
+        let mut seen = Vec::new();
+        let mut emitted_cursors = Vec::new();
+        for page_idx in 0..10usize {
+            let bounded = runtime.query_log_and_metrics_json(
+                RequestId::new(format!("req_ds_tail_l{limit}_p{page_idx}"))?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Tail,
+                    query: None,
+                    stream: None,
+                    metric_names: None,
+                    cursor: cursor.clone(),
+                    limit: Some(limit),
+                },
+            );
+            assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+            let parsed: ResponseEnvelope<LogAndMetricsData> =
+                serde_json::from_str(bounded.as_str())?;
+            assert_eq!(parsed.status, EnvelopeStatus::Ok);
+            assert!(!parsed.truncated);
+            let data = parsed.data.ok_or("missing dual-stream tail page data")?;
+            for line in data.log_lines {
+                seen.push((line.seq, line.stream, line.text));
+            }
+            let next_cur = parsed.truncation_meta.and_then(|meta| meta.next_cursor);
+            emitted_cursors.push(next_cur.clone());
+            if next_cur.is_none() {
+                break;
+            }
+            cursor = next_cur;
+        }
+        assert_eq!(seen, expected_tail);
+        assert_eq!(emitted_cursors, expected_cursors);
+    }
+
+    let multi_exp = ExperimentId::new("exp_dual_stream_multiline_shared")?;
+    seed_experiment_for_summary_test(&store, &multi_exp, "dual_stream_multiline_shared")?;
+    let c_out = store.append_log_chunk(&NewLogChunk {
+        exp_id: multi_exp.clone(),
+        stream: LogStream::Stdout,
+        seq: 0,
+        raw_bytes: 52,
+        compacted_bytes: 52,
+        raw_line_count: 2,
+        compacted_line_count: 2,
+        has_fatal_trace: false,
+        content_text: "MULTI_SHARED out_a\nMULTI_SHARED out_b\n".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_961_001,
+    })?;
+    let _c_err = store.append_log_chunk(&NewLogChunk {
+        exp_id: multi_exp.clone(),
+        stream: LogStream::Stderr,
+        seq: 0,
+        raw_bytes: 26,
+        compacted_bytes: 26,
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: "MULTI_SHARED err_a\n".to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_961_002,
+    })?;
+    let page1_env = runtime.query_log_and_metrics(
+        RequestId::new("req_ds_multi_p1")?,
+        LogAndMetricsInput {
+            exp_id: multi_exp.clone(),
+            mode: LogQueryMode::Search,
+            query: Some("MULTI_SHARED".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(2),
+        },
+    );
+    assert_eq!(page1_env.status, EnvelopeStatus::Ok);
+    let page1_lines = page1_env.data.ok_or("missing multi p1 data")?.log_lines;
+    assert_eq!(page1_lines.len(), 2);
+    assert!(page1_lines.iter().all(|l| l.stream == LogStream::Stdout));
+    let page1_cursor = page1_env
+        .truncation_meta
+        .and_then(|m| m.next_cursor)
+        .ok_or("expected composite next_cursor when stdout filled limit at shared seq=0")?;
+    assert_eq!(page1_cursor, format!("seq:0:{}", c_out.chunk_id));
+
+    let page2_env = runtime.query_log_and_metrics(
+        RequestId::new("req_ds_multi_p2")?,
+        LogAndMetricsInput {
+            exp_id: multi_exp,
+            mode: LogQueryMode::Search,
+            query: Some("MULTI_SHARED".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: Some(page1_cursor),
+            limit: Some(2),
+        },
+    );
+    assert_eq!(page2_env.status, EnvelopeStatus::Ok);
+    assert!(page2_env.truncation_meta.is_none());
+    let page2_lines = page2_env.data.ok_or("missing multi p2 data")?.log_lines;
+    assert_eq!(page2_lines.len(), 1);
+    assert_eq!(page2_lines[0].stream, LogStream::Stderr);
+    assert_eq!(page2_lines[0].seq, 0);
+    assert_eq!(page2_lines[0].text, "MULTI_SHARED err_a");
+
+    Ok(())
+}
+
+#[test]
+fn dual_stream_4kb_overflow_preserves_composite_cursor_for_search_and_tail()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("dual_stream_4kb_overflow")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9602)));
+    let clock = Arc::new(FakeClock::new(1_700_000_962_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_dual_4kb_overflow")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "dual_4kb_overflow")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_dual_4kb_overflow.raw.log")?;
+    let mut expected_all = Vec::new();
+    let pad = "P".repeat(240);
+    for seq in 1..=10u64 {
+        for (stream, label) in [(LogStream::Stdout, "out"), (LogStream::Stderr, "err")] {
+            let line = format!("DUAL_4KB_TOKEN {label}_seq_{seq:02} {pad}");
+            let text = format!("{line}\n");
+            store.append_log_chunk(&NewLogChunk {
+                exp_id: exp_id.clone(),
+                stream,
+                seq,
+                raw_bytes: text.len(),
+                compacted_bytes: text.len(),
+                raw_line_count: 1,
+                compacted_line_count: 1,
+                has_fatal_trace: false,
+                content_text: text,
+                artifact_ref: Some(artifact_ref.clone()),
+                created_at_ms: 1_700_000_962_000 + i64::try_from(expected_all.len())?,
+            })?;
+            expected_all.push((seq, stream, line));
+        }
+    }
+
+    let mut search_cursor: Option<String> = None;
+    let mut search_seen = Vec::new();
+    let mut search_saw_overflow = false;
+    let mut search_saw_composite = false;
+    for page_idx in 0..10usize {
+        let bounded = runtime.query_log_and_metrics_json(
+            RequestId::new(format!("req_ds4kb_search_p{page_idx}"))?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Search,
+                query: Some("DUAL_4KB_TOKEN".to_owned()),
+                stream: None,
+                metric_names: None,
+                cursor: search_cursor.clone(),
+                limit: Some(100),
+            },
+        );
+        assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        let data = parsed.data.ok_or("missing dual 4kb search data")?;
+        for line in data.log_lines {
+            search_seen.push((line.seq, line.stream, line.text));
+        }
+        if parsed.truncated {
+            search_saw_overflow = true;
+            let meta = parsed
+                .truncation_meta
+                .ok_or("missing truncation_meta on dual 4kb search overflow")?;
+            assert!(meta.total_bytes > MAX_ENVELOPE_BYTES);
+            assert!(meta.omitted_items > 0);
+            assert_eq!(meta.artifact_ref, Some(artifact_ref.clone()));
+            let next_cur = meta
+                .next_cursor
+                .ok_or("missing next_cursor on dual 4kb search overflow")?;
+            if matches!(
+                parse_log_cursor(&next_cur)?,
+                ParsedLogCursor::AfterSeqChunk { .. }
+            ) {
+                search_saw_composite = true;
+            }
+            search_cursor = Some(next_cur);
+        } else {
+            assert!(parsed.truncation_meta.is_none());
+            break;
+        }
+    }
+    assert!(search_saw_overflow);
+    assert!(search_saw_composite);
+    assert_eq!(search_seen, expected_all);
+
+    for (run_label, initial_cursor) in [
+        ("tail_from_seq0", Some("seq:0".to_owned())),
+        ("tail_from_none", None),
+    ] {
+        let mut tail_cursor = initial_cursor;
+        let mut tail_seen = Vec::new();
+        let mut tail_saw_overflow = false;
+        let mut tail_saw_composite = false;
+        for page_idx in 0..10usize {
+            let bounded = runtime.query_log_and_metrics_json(
+                RequestId::new(format!("req_ds4kb_{run_label}_p{page_idx}"))?,
+                LogAndMetricsInput {
+                    exp_id: exp_id.clone(),
+                    mode: LogQueryMode::Tail,
+                    query: None,
+                    stream: None,
+                    metric_names: None,
+                    cursor: tail_cursor.clone(),
+                    limit: Some(100),
+                },
+            );
+            assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+            let parsed: ResponseEnvelope<LogAndMetricsData> =
+                serde_json::from_str(bounded.as_str())?;
+            assert_eq!(parsed.status, EnvelopeStatus::Ok);
+            let data = parsed.data.ok_or("missing dual 4kb tail data")?;
+            for line in data.log_lines {
+                tail_seen.push((line.seq, line.stream, line.text));
+            }
+            if parsed.truncated {
+                tail_saw_overflow = true;
+                let meta = parsed
+                    .truncation_meta
+                    .ok_or("missing truncation_meta on dual 4kb tail overflow")?;
+                assert!(meta.total_bytes > MAX_ENVELOPE_BYTES);
+                assert!(meta.omitted_items > 0);
+                assert_eq!(meta.artifact_ref, Some(artifact_ref.clone()));
+                let next_cur = meta
+                    .next_cursor
+                    .ok_or("missing next_cursor on dual 4kb tail overflow")?;
+                if matches!(
+                    parse_log_cursor(&next_cur)?,
+                    ParsedLogCursor::AfterSeqChunk { .. }
+                ) {
+                    tail_saw_composite = true;
+                }
+                tail_cursor = Some(next_cur);
+            } else {
+                assert!(parsed.truncation_meta.is_none());
+                break;
+            }
+        }
+        assert!(tail_saw_overflow);
+        assert!(tail_saw_composite);
+        assert_eq!(tail_seen, expected_all);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn multiline_chunk_4kb_overflow_preserves_shared_seq_composite_cursor() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempWorkspace::new("multiline_4kb_shared_seq")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9603)));
+    let clock = Arc::new(FakeClock::new(1_700_000_963_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_multiline_4kb_shared")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "multiline_4kb_shared")?;
+    let artifact_ref = ArtifactRef::new(".siftrun/artifacts/exp_multiline_4kb_shared.raw.log")?;
+    let line_pad = "M".repeat(220);
+    let mut stdout_content = String::new();
+    for idx in 0..20usize {
+        stdout_content.push_str(&format!("SHARED_1B_TOKEN out_line_{idx:02} {line_pad}\n"));
+    }
+    let c_out = store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stdout,
+        seq: 0,
+        raw_bytes: stdout_content.len(),
+        compacted_bytes: stdout_content.len(),
+        raw_line_count: 20,
+        compacted_line_count: 20,
+        has_fatal_trace: false,
+        content_text: stdout_content,
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_963_001,
+    })?;
+    let stderr_content = "SHARED_1B_TOKEN err_sibling_seq_0\n".to_owned();
+    let _c_err = store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 0,
+        raw_bytes: stderr_content.len(),
+        compacted_bytes: stderr_content.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: stderr_content,
+        artifact_ref: Some(artifact_ref.clone()),
+        created_at_ms: 1_700_000_963_002,
+    })?;
+
+    for mode in [LogQueryMode::Search, LogQueryMode::Tail] {
+        let query = if mode == LogQueryMode::Search {
+            Some("SHARED_1B_TOKEN".to_owned())
+        } else {
+            None
+        };
+        let p1_json = runtime.query_log_and_metrics_json(
+            RequestId::new(format!("req_1b_{mode:?}_p1"))?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode,
+                query: query.clone(),
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(20),
+            },
+        );
+        assert!(p1_json.len() <= MAX_ENVELOPE_BYTES);
+        let p1: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(p1_json.as_str())?;
+        assert_eq!(p1.status, EnvelopeStatus::Ok);
+        assert!(p1.truncated);
+        let p1_data = p1.data.ok_or("missing 1b page 1 data")?;
+        assert!(!p1_data.log_lines.is_empty());
+        assert!(p1_data.log_lines.len() < 20);
+        assert!(
+            p1_data
+                .log_lines
+                .iter()
+                .all(|l| l.seq == 0 && l.stream == LogStream::Stdout)
+        );
+        let p1_meta = p1
+            .truncation_meta
+            .ok_or("missing truncation_meta on 1b page 1")?;
+        assert!(p1_meta.total_bytes > MAX_ENVELOPE_BYTES);
+        assert!(p1_meta.omitted_items > 0);
+        assert_eq!(p1_meta.artifact_ref, Some(artifact_ref.clone()));
+        let expected_cur = format!("seq:0:{}", c_out.chunk_id);
+        assert_eq!(p1_meta.next_cursor.as_deref(), Some(expected_cur.as_str()));
+
+        let p2_json = runtime.query_log_and_metrics_json(
+            RequestId::new(format!("req_1b_{mode:?}_p2"))?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode,
+                query,
+                stream: None,
+                metric_names: None,
+                cursor: p1_meta.next_cursor,
+                limit: Some(20),
+            },
+        );
+        assert!(p2_json.len() <= MAX_ENVELOPE_BYTES);
+        let p2: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(p2_json.as_str())?;
+        assert_eq!(p2.status, EnvelopeStatus::Ok);
+        assert!(!p2.truncated);
+        assert!(p2.truncation_meta.is_none());
+        let p2_data = p2.data.ok_or("missing 1b page 2 data")?;
+        assert_eq!(p2_data.log_lines.len(), 1);
+        assert_eq!(p2_data.log_lines[0].seq, 0);
+        assert_eq!(p2_data.log_lines[0].stream, LogStream::Stderr);
+        assert_eq!(
+            p2_data.log_lines[0].text,
+            "SHARED_1B_TOKEN err_sibling_seq_0"
+        );
+    }
 
     Ok(())
 }

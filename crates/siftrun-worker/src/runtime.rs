@@ -15,9 +15,9 @@ use siftrun_core::{
     LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES,
     MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery,
     NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, StatusTransition,
-    TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor,
-    encode_seq_cursor, truncate_utf8_bytes, validate_env_map, validate_experiment_name,
-    validate_relative_path, validate_timeout_secs, validate_wait_secs,
+    TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, encode_seq_cursor,
+    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
+    validate_timeout_secs, validate_wait_secs,
 };
 use tokio::sync::Notify;
 
@@ -51,6 +51,61 @@ const MAX_FLUSH_TICKER_INTERVAL_MS: u64 = 250;
 const FATAL_RECOVERY_PAGE_SIZE: u32 = 200;
 const MAX_FATAL_RECOVERY_CHUNKS: usize = 2_000;
 const MAX_RECOVERED_FATAL_CHUNKS: usize = 16;
+const INVALID_CURSOR_MSG: &str =
+    "invalid cursor format; expected 'seq:<u64>' or 'seq:<u64>:<chunk_id>'";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedLogCursor {
+    AfterSeq(u64),
+    AfterSeqChunk { seq: u64, chunk_id: i64 },
+}
+
+pub(crate) fn parse_log_cursor(cursor: &str) -> Result<ParsedLogCursor, CoreError> {
+    let rest = cursor
+        .strip_prefix("seq:")
+        .ok_or_else(|| CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()))?;
+    if let Some((seq_part, chunk_id_part)) = rest.split_once(':') {
+        if seq_part.is_empty()
+            || chunk_id_part.is_empty()
+            || !seq_part.bytes().all(|b| b.is_ascii_digit())
+            || !chunk_id_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()));
+        }
+        let seq = seq_part
+            .parse::<u64>()
+            .map_err(|_| CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()))?;
+        if i64::try_from(seq).is_err() {
+            return Err(CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()));
+        }
+        let chunk_id = chunk_id_part
+            .parse::<i64>()
+            .map_err(|_| CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()))?;
+        if chunk_id < 0 {
+            return Err(CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()));
+        }
+        Ok(ParsedLogCursor::AfterSeqChunk { seq, chunk_id })
+    } else {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()));
+        }
+        let seq = rest
+            .parse::<u64>()
+            .map_err(|_| CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()))?;
+        if i64::try_from(seq).is_err() {
+            return Err(CoreError::InvalidInput(INVALID_CURSOR_MSG.to_owned()));
+        }
+        Ok(ParsedLogCursor::AfterSeq(seq))
+    }
+}
+
+pub(crate) fn encode_chunk_cursor(seq: u64, chunk_id: i64, next_chunk_shares_seq: bool) -> String {
+    if next_chunk_shares_seq {
+        format!("seq:{seq}:{chunk_id}")
+    } else {
+        encode_seq_cursor(seq)
+    }
+}
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -498,7 +553,7 @@ impl WorkerRuntime {
             max_data_bytes,
         )
         .ok()
-        .map(|(data, _)| data)
+        .map(|outcome| outcome.data)
     }
 
     pub async fn shutdown(&self) {
@@ -1223,11 +1278,20 @@ impl WorkerRuntime {
         request_id: RequestId,
         input: LogAndMetricsInput,
     ) -> ResponseEnvelope<LogAndMetricsData> {
+        let mode = input.mode;
         match self.query_log_and_metrics_inner(input) {
-            Ok((data, page_meta)) => {
-                let mut envelope = ResponseEnvelope::ok(TOOL_LOG_AND_METRICS, request_id, data);
-                if let Some(meta) = page_meta {
+            Ok(outcome) => {
+                let mut envelope =
+                    ResponseEnvelope::ok(TOOL_LOG_AND_METRICS, request_id, outcome.data);
+                if let Some(meta) = outcome.page_meta {
                     envelope.truncation_meta = Some(meta);
+                }
+                if matches!(mode, LogQueryMode::Search | LogQueryMode::Tail) {
+                    fit_paged_log_envelope_to_budget(
+                        &mut envelope,
+                        &outcome.fetched_chunks,
+                        outcome.max_items,
+                    );
                 }
                 envelope
             }
@@ -1249,7 +1313,7 @@ impl WorkerRuntime {
     fn query_log_and_metrics_inner(
         &self,
         input: LogAndMetricsInput,
-    ) -> Result<(LogAndMetricsData, Option<TruncationMeta>), CoreError> {
+    ) -> Result<LogQueryOutcome, CoreError> {
         self.query_log_and_metrics_with_budget(input, None)
     }
 
@@ -1257,7 +1321,7 @@ impl WorkerRuntime {
         &self,
         input: LogAndMetricsInput,
         max_data_bytes: Option<usize>,
-    ) -> Result<(LogAndMetricsData, Option<TruncationMeta>), CoreError> {
+    ) -> Result<LogQueryOutcome, CoreError> {
         if self.store.get_experiment(&input.exp_id)?.is_none() {
             return Err(CoreError::NotFound(format!(
                 "experiment not found: {}",
@@ -1265,9 +1329,14 @@ impl WorkerRuntime {
             )));
         }
         let limit = validate_bounded_limit(input.limit, DEFAULT_LOG_LIMIT, MAX_LOG_LIMIT, "limit")?;
-        let after_seq = match input.cursor.as_deref() {
-            Some(cursor) => Some(decode_seq_cursor(cursor)?),
+        let parsed_cursor = match input.cursor.as_deref() {
+            Some(cursor) => Some(parse_log_cursor(cursor)?),
             None => None,
+        };
+        let (store_after_seq, extra_lookahead) = match parsed_cursor {
+            None => (None, 1u32),
+            Some(ParsedLogCursor::AfterSeq(seq)) => (Some(seq), 1u32),
+            Some(ParsedLogCursor::AfterSeqChunk { seq, .. }) => (seq.checked_sub(1), 3u32),
         };
         let compression = self.store.log_compression_stats(&input.exp_id)?;
 
@@ -1277,7 +1346,7 @@ impl WorkerRuntime {
             let tail_chunks = self.store.list_log_chunks(
                 &input.exp_id,
                 input.stream,
-                after_seq,
+                store_after_seq,
                 chunk_scan_limit,
                 true,
             )?;
@@ -1286,7 +1355,7 @@ impl WorkerRuntime {
                 let stderr_chunks = self.store.list_log_chunks(
                     &input.exp_id,
                     Some(LogStream::Stderr),
-                    after_seq,
+                    store_after_seq,
                     chunk_scan_limit,
                     true,
                 )?;
@@ -1295,6 +1364,9 @@ impl WorkerRuntime {
             } else {
                 (tail_chunks, false)
             };
+            if let Some(ParsedLogCursor::AfterSeqChunk { seq, chunk_id }) = parsed_cursor {
+                chunks.retain(|chunk| (chunk.seq, chunk.chunk_id) > (seq, chunk_id));
+            }
             if compression.has_fatal_trace
                 && (tail_saturated || stderr_saturated)
                 && !chunks.iter().any(|chunk| chunk.has_fatal_trace)
@@ -1302,12 +1374,15 @@ impl WorkerRuntime {
                 let recovered = self.recover_earlier_fatal_chunks(
                     &input.exp_id,
                     input.stream,
-                    after_seq,
+                    store_after_seq,
                     &chunks,
                     stderr_saturated,
                 )?;
                 if !recovered.is_empty() {
                     chunks = merge_summary_chunks(chunks, recovered);
+                    if let Some(ParsedLogCursor::AfterSeqChunk { seq, chunk_id }) = parsed_cursor {
+                        chunks.retain(|chunk| (chunk.seq, chunk.chunk_id) > (seq, chunk_id));
+                    }
                 }
             }
             let metric_records = self.store.query_metrics(&MetricQuery {
@@ -1335,8 +1410,8 @@ impl WorkerRuntime {
                 metric_limit: max_items,
                 max_data_bytes,
             });
-            return Ok((
-                LogAndMetricsData {
+            return Ok(LogQueryOutcome {
+                data: LogAndMetricsData {
                     exp_id: input.exp_id,
                     mode: input.mode,
                     compression,
@@ -1345,8 +1420,10 @@ impl WorkerRuntime {
                     anomalies_detected: assembled.anomalies_detected,
                     artifact_ref,
                 },
-                None,
-            ));
+                page_meta: None,
+                fetched_chunks: Vec::new(),
+                max_items,
+            });
         }
 
         let (fetched_chunks, metric_records) = match input.mode {
@@ -1360,25 +1437,35 @@ impl WorkerRuntime {
                     .ok_or_else(|| {
                         CoreError::InvalidInput("query is required for search mode".to_owned())
                     })?;
-                let chunks = self.store.search_logs_fts(
+                let mut chunks = self.store.search_logs_fts(
                     &input.exp_id,
                     query,
                     input.stream,
-                    after_seq,
-                    limit.saturating_add(1),
+                    store_after_seq,
+                    limit.saturating_add(extra_lookahead),
                 )?;
+                if let Some(ParsedLogCursor::AfterSeqChunk { seq, chunk_id }) = parsed_cursor {
+                    chunks.retain(|chunk| (chunk.seq, chunk.chunk_id) > (seq, chunk_id));
+                }
                 (chunks, Vec::new())
             }
             LogQueryMode::Tail => {
-                let tail = after_seq.is_none();
-                let fetch_limit = if tail { limit } else { limit.saturating_add(1) };
-                let chunks = self.store.list_log_chunks(
+                let tail = parsed_cursor.is_none();
+                let fetch_limit = if tail {
+                    limit
+                } else {
+                    limit.saturating_add(extra_lookahead)
+                };
+                let mut chunks = self.store.list_log_chunks(
                     &input.exp_id,
                     input.stream,
-                    after_seq,
+                    store_after_seq,
                     fetch_limit,
                     tail,
                 )?;
+                if let Some(ParsedLogCursor::AfterSeqChunk { seq, chunk_id }) = parsed_cursor {
+                    chunks.retain(|chunk| (chunk.seq, chunk.chunk_id) > (seq, chunk_id));
+                }
                 (chunks, Vec::new())
             }
             LogQueryMode::Metrics => {
@@ -1411,26 +1498,25 @@ impl WorkerRuntime {
             _ => chunks_to_line_views(page_chunks, max_items),
         };
         let page_meta = match input.mode {
-            LogQueryMode::Search | LogQueryMode::Tail => log_lines
-                .iter()
-                .map(|line| line.seq)
-                .max()
-                .and_then(|last_seq| {
-                    let remaining_chunks = fetched_chunks
-                        .iter()
-                        .filter(|chunk| chunk.seq > last_seq)
-                        .count();
-                    if remaining_chunks > 0 {
-                        Some(TruncationMeta {
-                            total_bytes: 0,
-                            omitted_items: remaining_chunks,
-                            next_cursor: Some(encode_seq_cursor(last_seq)),
-                            artifact_ref: artifact_ref.clone(),
-                        })
-                    } else {
-                        None
-                    }
-                }),
+            LogQueryMode::Search | LogQueryMode::Tail => {
+                let last_emitted_idx = last_emitted_chunk_index(page_chunks, &log_lines);
+                last_emitted_idx.and_then(|idx| {
+                    let last_chunk = fetched_chunks.get(idx)?;
+                    let next_remaining = fetched_chunks.get(idx + 1..)?;
+                    let first_remaining = next_remaining.first()?;
+                    let next_shares_seq = first_remaining.seq == last_chunk.seq;
+                    Some(TruncationMeta {
+                        total_bytes: 0,
+                        omitted_items: next_remaining.len(),
+                        next_cursor: Some(encode_chunk_cursor(
+                            last_chunk.seq,
+                            last_chunk.chunk_id,
+                            next_shares_seq,
+                        )),
+                        artifact_ref: artifact_ref.clone(),
+                    })
+                })
+            }
             LogQueryMode::Summary | LogQueryMode::Metrics => None,
         };
         let metrics: Vec<MetricPointView> = metric_records
@@ -1462,8 +1548,8 @@ impl WorkerRuntime {
                 .count(),
         };
 
-        Ok((
-            LogAndMetricsData {
+        Ok(LogQueryOutcome {
+            data: LogAndMetricsData {
                 exp_id: input.exp_id,
                 mode: input.mode,
                 compression,
@@ -1473,7 +1559,9 @@ impl WorkerRuntime {
                 artifact_ref,
             },
             page_meta,
-        ))
+            fetched_chunks,
+            max_items,
+        })
     }
 
     fn recover_earlier_fatal_chunks(
@@ -1856,6 +1944,166 @@ impl WorkerRuntime {
             u64::try_from(delta).unwrap_or(fallback_ms)
         } else {
             fallback_ms
+        }
+    }
+}
+
+struct LogQueryOutcome {
+    data: LogAndMetricsData,
+    page_meta: Option<TruncationMeta>,
+    fetched_chunks: Vec<LogChunkRecord>,
+    max_items: usize,
+}
+
+fn last_emitted_chunk_index(
+    page_chunks: &[LogChunkRecord],
+    log_lines: &[LogLineView],
+) -> Option<usize> {
+    page_chunks
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, chunk)| {
+            log_lines
+                .iter()
+                .any(|line| line.seq == chunk.seq && line.stream == chunk.stream)
+        })
+        .map(|(idx, _)| idx)
+        .or_else(|| page_chunks.len().checked_sub(1))
+}
+
+fn build_paged_truncation_meta(
+    fetched_chunks: &[LogChunkRecord],
+    retained_end: Option<usize>,
+    total_bytes: usize,
+    omitted_items: usize,
+    artifact_ref: &Option<ArtifactRef>,
+    last_popped_seq: Option<u64>,
+) -> TruncationMeta {
+    let next_cursor = match retained_end.and_then(|idx| fetched_chunks.get(idx).map(|c| (idx, c))) {
+        Some((idx, last_chunk)) => {
+            let next_shares_seq = fetched_chunks
+                .get(idx + 1)
+                .is_some_and(|next| next.seq == last_chunk.seq);
+            Some(encode_chunk_cursor(
+                last_chunk.seq,
+                last_chunk.chunk_id,
+                next_shares_seq,
+            ))
+        }
+        None => last_popped_seq.map(encode_seq_cursor),
+    };
+    TruncationMeta {
+        total_bytes,
+        omitted_items,
+        next_cursor,
+        artifact_ref: artifact_ref.clone(),
+    }
+}
+
+fn fit_paged_log_envelope_to_budget(
+    envelope: &mut ResponseEnvelope<LogAndMetricsData>,
+    fetched_chunks: &[LogChunkRecord],
+    max_items: usize,
+) {
+    let initial_bytes = match serde_json::to_vec(envelope) {
+        Ok(bytes) => bytes.len(),
+        Err(_) => return,
+    };
+    if initial_bytes <= MAX_ENVELOPE_BYTES {
+        return;
+    }
+
+    let page_chunks = &fetched_chunks[..fetched_chunks.len().min(max_items)];
+    let artifact_ref = envelope
+        .truncation_meta
+        .as_ref()
+        .and_then(|meta| meta.artifact_ref.clone())
+        .or_else(|| {
+            envelope
+                .data
+                .as_ref()
+                .and_then(|data| data.artifact_ref.clone())
+        });
+    let initial_omitted = envelope
+        .truncation_meta
+        .as_ref()
+        .map_or(0, |meta| meta.omitted_items);
+
+    let mut retained_end = envelope
+        .data
+        .as_ref()
+        .and_then(|data| last_emitted_chunk_index(page_chunks, &data.log_lines));
+    let mut dropped_lines = 0usize;
+    let mut dropped_metrics = 0usize;
+    let mut last_popped_seq: Option<u64> = None;
+
+    for _ in 0..4096 {
+        let mut progressed = false;
+        if let Some(data) = envelope.data.as_mut() {
+            if let Some(end_idx) = retained_end
+                && end_idx > 0
+                && let Some(end_chunk) = page_chunks.get(end_idx)
+                && page_chunks[..end_idx].iter().any(|chunk| {
+                    data.log_lines
+                        .iter()
+                        .any(|line| line.seq == chunk.seq && line.stream == chunk.stream)
+                })
+            {
+                let target_seq = end_chunk.seq;
+                let target_stream = end_chunk.stream;
+                let before_len = data.log_lines.len();
+                data.log_lines
+                    .retain(|line| !(line.seq == target_seq && line.stream == target_stream));
+                let removed = before_len.saturating_sub(data.log_lines.len());
+                dropped_lines = dropped_lines.saturating_add(removed);
+                if removed > 0 {
+                    last_popped_seq = Some(target_seq);
+                }
+                retained_end = last_emitted_chunk_index(&page_chunks[..end_idx], &data.log_lines);
+                progressed = true;
+            } else if data.log_lines.len() > 1 {
+                if let Some(removed) = data.log_lines.pop() {
+                    dropped_lines = dropped_lines.saturating_add(1);
+                    last_popped_seq = Some(removed.seq);
+                    progressed = true;
+                }
+            } else if data.metrics.pop().is_some() {
+                dropped_metrics = dropped_metrics.saturating_add(1);
+                progressed = true;
+            } else if let Some(removed) = data.log_lines.pop() {
+                dropped_lines = dropped_lines.saturating_add(1);
+                last_popped_seq = Some(removed.seq);
+                progressed = true;
+            }
+        }
+
+        if !progressed {
+            break;
+        }
+
+        let remaining_chunks_len =
+            retained_end.map_or(0, |idx| fetched_chunks.len().saturating_sub(idx + 1));
+        let omitted_items = dropped_lines
+            .saturating_add(dropped_metrics)
+            .saturating_add(initial_omitted)
+            .max(remaining_chunks_len)
+            .max(1);
+
+        envelope.truncated = true;
+        envelope.truncation_meta = Some(build_paged_truncation_meta(
+            fetched_chunks,
+            retained_end,
+            initial_bytes,
+            omitted_items,
+            &artifact_ref,
+            last_popped_seq,
+        ));
+
+        if let Ok(candidate) = serde_json::to_vec(envelope)
+            && candidate.len() <= MAX_ENVELOPE_BYTES
+        {
+            return;
         }
     }
 }
