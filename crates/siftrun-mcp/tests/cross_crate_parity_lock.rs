@@ -822,6 +822,48 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
             fatal_payload: "[rank0]: SystemExit: 1",
             expected_sentinels: &["SystemExit: 1"],
         },
+        PositiveFatalCase {
+            case_id: "c31_cuda_driver_insufficient",
+            stream: LogStream::Stderr,
+            fatal_payload: "RuntimeError: CUDA driver version is insufficient for CUDA runtime version",
+            expected_sentinels: &["CUDA driver version is insufficient for CUDA runtime version"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_no_nvidia_driver",
+            stream: LogStream::Stderr,
+            fatal_payload: "RuntimeError: Found no NVIDIA driver on your system",
+            expected_sentinels: &["Found no NVIDIA driver on your system"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_hf_gated_repo_401",
+            stream: LogStream::Stderr,
+            fatal_payload: "GatedRepoError: 401 Client Error: Cannot access gated repo for url https://huggingface.co/meta-llama/Llama-3-8B",
+            expected_sentinels: &["Cannot access gated repo for url"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_http_429_too_many_requests",
+            stream: LogStream::Stderr,
+            fatal_payload: "HTTPError: 429 Too Many Requests",
+            expected_sentinels: &["429 Too Many Requests"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_python_keyboard_interrupt",
+            stream: LogStream::Stderr,
+            fatal_payload: "KeyboardInterrupt",
+            expected_sentinels: &["KeyboardInterrupt"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_python_rank0_keyboard_interrupt",
+            stream: LogStream::Stderr,
+            fatal_payload: "[rank0]: KeyboardInterrupt: user abort",
+            expected_sentinels: &["KeyboardInterrupt: user abort"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_nccl_cpp_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "[E1231 09:10:05.123456 ProcessGroupNCCL.cpp:1538] [Rank 3] Caught collective operation error on device 3",
+            expected_sentinels: &["Caught collective operation error on device 3"],
+        },
     ]
 }
 
@@ -1031,6 +1073,36 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             case_id: "c30_system_exit_handler_antifp",
             stream: LogStream::Stdout,
             payload: "SystemExitHandler initialized",
+        },
+        NegativeBenignCase {
+            case_id: "c31_nccl_info_init_options_antifp",
+            stream: LogStream::Stderr,
+            payload: "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL initialization options: size: 8",
+        },
+        NegativeBenignCase {
+            case_id: "c31_nvidia_driver_version_antifp",
+            stream: LogStream::Stdout,
+            payload: "nvidia driver version: 550.54",
+        },
+        NegativeBenignCase {
+            case_id: "c31_gated_attention_layer_antifp",
+            stream: LogStream::Stdout,
+            payload: "gated attention layer",
+        },
+        NegativeBenignCase {
+            case_id: "c31_zero_requests_antifp",
+            stream: LogStream::Stdout,
+            payload: "0 requests",
+        },
+        NegativeBenignCase {
+            case_id: "c31_catching_keyboard_interrupt_antifp",
+            stream: LogStream::Stdout,
+            payload: "catching KeyboardInterrupt cleanly",
+        },
+        NegativeBenignCase {
+            case_id: "c31_keyboard_interrupt_handler_antifp",
+            stream: LogStream::Stdout,
+            payload: "KeyboardInterruptHandler ready",
         },
     ]
 }
@@ -5000,4 +5072,819 @@ fn c30_cuda_abi_fatals_differential_parity_lock() -> Result<(), Box<dyn Error>> 
         },
     ];
     assert_c30_fatal_parity_batch("c30_cuda_abi_fatals", 99_000, &positives, &negatives)
+}
+
+fn assert_c31_fatal_parity_batch(
+    label: &str,
+    base_ts: i64,
+    positives: &[PositiveFatalCase],
+    negatives: &[NegativeBenignCase],
+) -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new(label)?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    for (idx, case) in positives.iter().enumerate() {
+        let raw = build_padded_fatal_chunk(case.fatal_payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            processed.has_fatal_trace,
+            "DeterministicLogProcessor missed Cycle 31 fatal case '{}'",
+            case.case_id
+        );
+        assert!(
+            processed.compacted_line_count >= 45,
+            "Cycle 31 fatal case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_pos_{idx:02}"),
+            case.case_id,
+            base_ts + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 100 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_pos_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 31 summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(
+            parsed.status,
+            EnvelopeStatus::Ok,
+            "summary query failed for Cycle 31 case '{}'",
+            case.case_id
+        );
+        let summary = parsed
+            .data
+            .ok_or_else(|| format!("missing summary data for Cycle 31 case '{}'", case.case_id))?;
+        assert!(
+            summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace was false for Cycle 31 case '{}'",
+            case.case_id
+        );
+        for &sentinel in case.expected_sentinels {
+            assert!(
+                summary
+                    .log_lines
+                    .iter()
+                    .any(|line| line.text.contains(sentinel)),
+                "split-brain drift on Cycle 31 case '{}': expected sentinel {:?} in summary.log_lines={:?}",
+                case.case_id,
+                sentinel,
+                summary.log_lines
+            );
+        }
+    }
+
+    for (idx, case) in negatives.iter().enumerate() {
+        let raw = build_padded_negative_chunk(case.payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            !processed.has_fatal_trace,
+            "DeterministicLogProcessor false-positived Cycle 31 benign case '{}': {:?}",
+            case.case_id, case.payload
+        );
+        assert!(
+            processed.compacted_line_count >= 36,
+            "Cycle 31 benign case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_neg_{idx:02}"),
+            case.case_id,
+            base_ts + 500 + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 600 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_neg_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 31 anti-FP summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        let summary = parsed.data.ok_or_else(|| {
+            format!(
+                "missing summary data for Cycle 31 benign case '{}'",
+                case.case_id
+            )
+        })?;
+        assert!(
+            !summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace false-positived Cycle 31 benign case '{}'",
+            case.case_id
+        );
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .all(|line| !line.text.contains(case.payload)),
+            "summary.rs promoted Cycle 31 benign case '{}' as fatal ahead of teardown lines: {:?}",
+            case.case_id,
+            summary.log_lines
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c31_nccl_info_antifp_differential_parity_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c31_nccl_info_antifp")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let benign_nccl_line = "[I1231 09:10:01.000000 ProcessGroupNCCL.cpp:915] [Rank 0] ProcessGroupNCCL initialization options: size: 8";
+    let mut raw_same_stream = String::with_capacity(2048);
+    raw_same_stream.push_str(benign_nccl_line);
+    raw_same_stream.push('\n');
+    for token in TEARDOWN_TOKENS {
+        let _ = writeln!(raw_same_stream, "INFO completed_stage_{token} ok");
+    }
+
+    let processed_same_stream =
+        processor.process_chunk(LogStream::Stderr, raw_same_stream.as_bytes());
+    assert!(
+        !processed_same_stream.has_fatal_trace,
+        "DeterministicLogProcessor false-positived benign ProcessGroupNCCL info line"
+    );
+    assert!(
+        processed_same_stream.compacted_line_count >= 36,
+        "benign INFO completed_stage_* lines unexpectedly folded: compacted_line_count={}",
+        processed_same_stream.compacted_line_count
+    );
+
+    let exp_same = register_experiment(
+        &store,
+        "exp_c31_nccl_info_antifp_same",
+        "c31_nccl_info_antifp_same",
+        101_000,
+    )?;
+    persist_processed_chunk(&store, &exp_same, 1, 101_001, &processed_same_stream)?;
+
+    let bounded_same = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_nccl_info_antifp_same")?,
+        LogAndMetricsInput {
+            exp_id: exp_same,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_same.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 31 NCCL info anti-FP summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_same.len()
+    );
+    let parsed_same: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_same.as_str())?;
+    assert_eq!(parsed_same.status, EnvelopeStatus::Ok);
+    let summary_same = parsed_same
+        .data
+        .ok_or("missing Cycle 31 NCCL info anti-FP summary data")?;
+    assert!(
+        !summary_same.compression.has_fatal_trace,
+        "summary.compression.has_fatal_trace false-positived benign ProcessGroupNCCL info line"
+    );
+    assert!(
+        summary_same
+            .log_lines
+            .iter()
+            .all(|line| !line.text.contains("ProcessGroupNCCL.cpp:915")),
+        "benign [I1231 ... ProcessGroupNCCL.cpp:915] line was promoted in summary.log_lines: {:?}",
+        summary_same.log_lines
+    );
+
+    let processed_stderr_only = processor.process_chunk(
+        LogStream::Stderr,
+        format!("{benign_nccl_line}\n").as_bytes(),
+    );
+    assert!(!processed_stderr_only.has_fatal_trace);
+    let mut raw_stdout_tail = String::with_capacity(1536);
+    for token in TEARDOWN_TOKENS {
+        let _ = writeln!(raw_stdout_tail, "INFO completed_stage_{token} ok");
+    }
+    let processed_stdout_tail =
+        processor.process_chunk(LogStream::Stdout, raw_stdout_tail.as_bytes());
+    assert!(!processed_stdout_tail.has_fatal_trace);
+    assert!(processed_stdout_tail.compacted_line_count >= 35);
+
+    let exp_split = register_experiment(
+        &store,
+        "exp_c31_nccl_info_antifp_split",
+        "c31_nccl_info_antifp_split",
+        101_010,
+    )?;
+    persist_processed_chunk(&store, &exp_split, 1, 101_011, &processed_stderr_only)?;
+    persist_processed_chunk(&store, &exp_split, 2, 101_012, &processed_stdout_tail)?;
+
+    let bounded_split = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_nccl_info_antifp_split")?,
+        LogAndMetricsInput {
+            exp_id: exp_split,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_split.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 31 dual-stream NCCL info anti-FP summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_split.len()
+    );
+    let parsed_split: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_split.as_str())?;
+    assert_eq!(parsed_split.status, EnvelopeStatus::Ok);
+    let summary_split = parsed_split
+        .data
+        .ok_or("missing Cycle 31 dual-stream NCCL info anti-FP summary data")?;
+    assert!(!summary_split.compression.has_fatal_trace);
+    assert!(
+        summary_split
+            .log_lines
+            .iter()
+            .all(|line| !line.text.contains("ProcessGroupNCCL.cpp:915")),
+        "benign [I1231 ... ProcessGroupNCCL.cpp:915] line on stderr was promoted ahead of stdout tail: {:?}",
+        summary_split.log_lines
+    );
+
+    let fatal_nccl_line = "[E1231 09:10:05.123456 ProcessGroupNCCL.cpp:1538] [Rank 3] Caught collective operation error on device 3";
+    let raw_fatal = build_padded_fatal_chunk(fatal_nccl_line);
+    let processed_fatal = processor.process_chunk(LogStream::Stderr, raw_fatal.as_bytes());
+    assert!(
+        processed_fatal.has_fatal_trace,
+        "DeterministicLogProcessor missed real [E1231 ... ProcessGroupNCCL.cpp:1538] fatal"
+    );
+    assert!(
+        processed_fatal.compacted_line_count >= 45,
+        "real NCCL fatal case unexpectedly folded teardown lines: compacted_line_count={}",
+        processed_fatal.compacted_line_count
+    );
+
+    let exp_fatal = register_experiment(
+        &store,
+        "exp_c31_nccl_error_fatal",
+        "c31_nccl_error_fatal",
+        101_020,
+    )?;
+    persist_processed_chunk(&store, &exp_fatal, 1, 101_021, &processed_fatal)?;
+
+    let bounded_fatal = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_nccl_error_fatal")?,
+        LogAndMetricsInput {
+            exp_id: exp_fatal,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_fatal.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 31 NCCL error summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_fatal.len()
+    );
+    let parsed_fatal: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_fatal.as_str())?;
+    assert_eq!(parsed_fatal.status, EnvelopeStatus::Ok);
+    let summary_fatal = parsed_fatal
+        .data
+        .ok_or("missing Cycle 31 NCCL error summary data")?;
+    assert!(
+        summary_fatal.compression.has_fatal_trace,
+        "summary.compression.has_fatal_trace was false for real [E1231 ... ProcessGroupNCCL.cpp:1538] fatal"
+    );
+    assert!(
+        summary_fatal
+            .log_lines
+            .iter()
+            .any(|line| line.text.contains(fatal_nccl_line)),
+        "real [E1231 ... ProcessGroupNCCL.cpp:1538] fatal missing from summary.log_lines: {:?}",
+        summary_fatal.log_lines
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c31_split_metrics_zero_collision_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c31_split_metrics")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let split_raw = concat!(
+        "Val BLEU-4: 34.81\n",
+        "Test ROUGE-L: 41.52\n",
+        "Val mAP@0.5:0.95: 0.395\n",
+        "Test mAP@0.5:0.95: 0.412\n",
+    );
+    let processed = processor.process_chunk(LogStream::Stdout, split_raw.as_bytes());
+    assert!(!processed.has_fatal_trace);
+
+    let expected: [(&str, f64); 4] = [
+        ("val_bleu_4", 34.81),
+        ("test_rouge_l", 41.52),
+        ("val_map@0.5:0.95", 0.395),
+        ("test_map@0.5:0.95", 0.412),
+    ];
+    assert_eq!(
+        processed.extracted_metrics.len(),
+        expected.len(),
+        "unexpected metric count or collision in Cycle 31 split metrics: {:?}",
+        processed.extracted_metrics
+    );
+    for (name, exp_val) in expected {
+        let metric = processed
+            .extracted_metrics
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "missing Cycle 31 split metric {name}: {:?}",
+                    processed.extracted_metrics
+                )
+            })?;
+        assert!(
+            approx_eq(metric.value_f64.ok_or("finite value")?, exp_val, 1e-6),
+            "Cycle 31 split metric {name}: expected {exp_val}, got {:?}",
+            metric.value_f64
+        );
+    }
+    for bare in ["bleu-4", "rouge-l", "map@0.5:0.95"] {
+        assert!(
+            processed.extracted_metrics.iter().all(|m| m.name != bare),
+            "bare metric {bare} leaked into DeterministicLogProcessor output: {:?}",
+            processed.extracted_metrics
+        );
+    }
+
+    let exp_id = register_experiment(
+        &store,
+        "exp_c31_split_metrics",
+        "c31_split_metrics",
+        102_000,
+    )?;
+    persist_processed_chunk(&store, &exp_id, 1, 102_001, &processed)?;
+    store.record_metrics(&exp_id, 1, 102_001, &processed.extracted_metrics)?;
+
+    let store_metrics = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: None,
+        limit: 20,
+    })?;
+    assert_eq!(store_metrics.len(), expected.len());
+    for (name, exp_val) in expected {
+        assert!(
+            store_metrics
+                .iter()
+                .any(|m| m.name == name && m.value_f64.is_some_and(|v| approx_eq(v, exp_val, 1e-6))),
+            "Cycle 31 split metric {name}={exp_val} missing from SQLite store: {store_metrics:?}"
+        );
+    }
+    for bare in ["bleu-4", "rouge-l", "map@0.5:0.95"] {
+        assert!(
+            store_metrics.iter().all(|m| m.name != bare),
+            "bare metric {bare} leaked into SQLite store: {store_metrics:?}"
+        );
+    }
+
+    let bounded_metrics = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_split_metrics")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(
+        bounded_metrics.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 31 split metrics envelope exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_metrics.len()
+    );
+    let parsed_metrics: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_metrics.as_str())?;
+    assert_eq!(parsed_metrics.status, EnvelopeStatus::Ok);
+    let metrics_data = parsed_metrics
+        .data
+        .ok_or("missing Cycle 31 split metrics data")?;
+    assert_eq!(metrics_data.metrics.len(), expected.len());
+    for (name, exp_val) in expected {
+        assert!(
+            metrics_data
+                .metrics
+                .iter()
+                .any(|m| m.name == name && m.value_f64.is_some_and(|v| approx_eq(v, exp_val, 1e-6))),
+            "Cycle 31 split metric {name}={exp_val} missing from WorkerRuntime metrics: {:?}",
+            metrics_data.metrics
+        );
+    }
+    for bare in ["bleu-4", "rouge-l", "map@0.5:0.95"] {
+        assert!(
+            metrics_data.metrics.iter().all(|m| m.name != bare),
+            "bare metric {bare} leaked into WorkerRuntime metrics: {:?}",
+            metrics_data.metrics
+        );
+    }
+
+    let antifp_raw = "INFO BLEU-4: 1.0\nWARNING ROUGE-L: 2.0\nERROR mAP@0.5:0.95: 0.5\n";
+    let antifp_processed = processor.process_chunk(LogStream::Stdout, antifp_raw.as_bytes());
+    assert!(!antifp_processed.has_fatal_trace);
+    for forbidden in ["info_bleu_4", "warning_rouge_l", "error_map@0.5:0.95"] {
+        assert!(
+            antifp_processed
+                .extracted_metrics
+                .iter()
+                .all(|m| m.name != forbidden),
+            "forbidden-lead split metric {forbidden} leaked from anti-FP lines: {:?}",
+            antifp_processed.extracted_metrics
+        );
+    }
+
+    let exp_antifp = register_experiment(
+        &store,
+        "exp_c31_split_metrics_antifp",
+        "c31_split_metrics_antifp",
+        102_010,
+    )?;
+    persist_processed_chunk(&store, &exp_antifp, 1, 102_011, &antifp_processed)?;
+    store.record_metrics(&exp_antifp, 1, 102_011, &antifp_processed.extracted_metrics)?;
+
+    let bounded_antifp = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_split_metrics_antifp")?,
+        LogAndMetricsInput {
+            exp_id: exp_antifp,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(bounded_antifp.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_antifp: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_antifp.as_str())?;
+    assert_eq!(parsed_antifp.status, EnvelopeStatus::Ok);
+    let antifp_data = parsed_antifp
+        .data
+        .ok_or("missing Cycle 31 split metrics anti-FP data")?;
+    for forbidden in ["info_bleu_4", "warning_rouge_l", "error_map@0.5:0.95"] {
+        assert!(
+            antifp_data.metrics.iter().all(|m| m.name != forbidden),
+            "forbidden-lead split metric {forbidden} leaked into WorkerRuntime metrics: {:?}",
+            antifp_data.metrics
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c31_s3_mamba_compaction_and_fatal_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c31_s3_mamba")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let mut raw = String::new();
+    for idx in 0..18usize {
+        let _ = writeln!(
+            raw,
+            "download: s3://paper-datasets/imagenet/shard_{idx:04}.tar to data/shard_{idx:04}.tar"
+        );
+    }
+    let mamba_rows = [
+        "  + pytorch          2.4.0    py3.12_cuda12.1    conda-forge/linux-64   1.4 GB",
+        "  + torchvision      0.19.0   py312_cu121        conda-forge/linux-64   7.2 MB",
+        "  + numpy            1.26.4   py312h0510_0       conda-forge/linux-64   6.8 MB",
+        "  + scipy            1.13.1   py312h1234_0       conda-forge/linux-64   15.4 MB",
+        "  + transformers     4.44.2   pyhd8ed1ab_0       conda-forge/linux-64   3.1 MB",
+        "  + accelerate       0.33.0   pyhd8ed1ab_0       conda-forge/linux-64   210 KB",
+        "  + datasets         2.21.0   pyhd8ed1ab_0       conda-forge/linux-64   490 KB",
+        "  + einops           0.8.0    pyhd8ed1ab_0       conda-forge/linux-64   54 KB",
+        "  + triton           3.0.0    py312h9999_0       conda-forge/linux-64   204 MB",
+        "  + flash-attn       2.6.3    py312_cu121        conda-forge/linux-64   112 MB",
+    ];
+    for row in mamba_rows {
+        raw.push_str(row);
+        raw.push('\n');
+    }
+    let fatal_line = "RuntimeError: Found no NVIDIA driver on your system";
+    raw.push_str(fatal_line);
+    raw.push('\n');
+
+    let processed = processor.process_chunk(LogStream::Stderr, raw.as_bytes());
+    let stats = CompressionStats::from_totals(
+        processed.raw_bytes as u64,
+        processed.compacted_bytes as u64,
+        processed.has_fatal_trace,
+    );
+    assert!(
+        processed.has_fatal_trace,
+        "DeterministicLogProcessor missed RuntimeError: Found no NVIDIA driver on your system"
+    );
+    assert!(
+        stats.compression_ratio >= 0.80,
+        "expected >= 0.80 compaction ratio on Cycle 31 S3+mamba stream, got {:.4} ({} -> {} B)\n{}",
+        stats.compression_ratio,
+        processed.raw_bytes,
+        processed.compacted_bytes,
+        processed.compacted_text
+    );
+    assert!(
+        processed.compacted_text.contains("[repeated 17x]"),
+        "expected 18 S3 shard sync lines to fold into [repeated 17x]:\n{}",
+        processed.compacted_text
+    );
+    assert!(
+        processed.compacted_text.contains("[repeated 7x]"),
+        "expected mamba transaction rows ahead of pre-fatal context to fold into [repeated 7x]:\n{}",
+        processed.compacted_text
+    );
+    assert!(
+        processed
+            .compacted_text
+            .lines()
+            .any(|line| line == fatal_line),
+        "fatal line missing verbatim from compacted text:\n{}",
+        processed.compacted_text
+    );
+
+    let exp_id = register_experiment(&store, "exp_c31_s3_mamba", "c31_s3_mamba", 103_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 103_001, &processed)?;
+
+    let bounded_tail = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_s3_mamba_tail")?,
+        LogAndMetricsInput {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Tail,
+            query: None,
+            stream: Some(LogStream::Stderr),
+            metric_names: None,
+            cursor: None,
+            limit: Some(25),
+        },
+    );
+    assert!(
+        bounded_tail.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 31 S3+mamba tail exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_tail.len()
+    );
+    let parsed_tail: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_tail.as_str())?;
+    assert_eq!(parsed_tail.status, EnvelopeStatus::Ok);
+    let tail_data = parsed_tail
+        .data
+        .ok_or("missing Cycle 31 S3+mamba tail data")?;
+    assert!(
+        tail_data.compression.compression_ratio >= 0.80,
+        "tail compression ratio dropped below 0.80: {:.4}",
+        tail_data.compression.compression_ratio
+    );
+    assert!(
+        tail_data.compression.has_fatal_trace,
+        "Cycle 31 S3+mamba tail.compression.has_fatal_trace was false"
+    );
+    assert!(
+        tail_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == fatal_line),
+        "fatal line missing verbatim in WorkerRuntime tail: {:?}",
+        tail_data.log_lines
+    );
+
+    let bounded_summary = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_s3_mamba_summary")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(
+        bounded_summary.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 31 S3+mamba summary exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded_summary.len()
+    );
+    let parsed_summary: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_summary.as_str())?;
+    assert_eq!(parsed_summary.status, EnvelopeStatus::Ok);
+    let summary_data = parsed_summary
+        .data
+        .ok_or("missing Cycle 31 S3+mamba summary data")?;
+    assert!(
+        summary_data.compression.has_fatal_trace,
+        "Cycle 31 S3+mamba summary.compression.has_fatal_trace was false"
+    );
+    assert!(
+        summary_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == fatal_line),
+        "fatal line missing verbatim in WorkerRuntime summary.log_lines: {:?}",
+        summary_data.log_lines
+    );
+
+    let diff_lines = [
+        "+ fn foo(a: i32, b: i32)",
+        "+ fn bar(a: i32, b: i32)",
+        "+ fn baz(a: i32, b: i32)",
+        "+ fn qux(a: i32, b: i32)",
+    ];
+    let diff_raw = format!("{}\n", diff_lines.join("\n"));
+    let diff_processed = processor.process_chunk(LogStream::Stdout, diff_raw.as_bytes());
+    assert!(!diff_processed.has_fatal_trace);
+    assert!(
+        !diff_processed.compacted_text.contains("[repeated "),
+        "unified diff lines were falsely folded as mamba rows:\n{}",
+        diff_processed.compacted_text
+    );
+    for diff_line in diff_lines {
+        assert!(
+            diff_processed
+                .compacted_text
+                .lines()
+                .any(|line| line == diff_line),
+            "unified diff line {diff_line:?} was not preserved verbatim:\n{}",
+            diff_processed.compacted_text
+        );
+    }
+
+    let exp_diff = register_experiment(
+        &store,
+        "exp_c31_s3_mamba_diff_antifp",
+        "c31_s3_mamba_diff_antifp",
+        103_010,
+    )?;
+    persist_processed_chunk(&store, &exp_diff, 1, 103_011, &diff_processed)?;
+
+    let bounded_diff_tail = worker.query_log_and_metrics_json(
+        RequestId::new("req_c31_s3_mamba_diff_antifp_tail")?,
+        LogAndMetricsInput {
+            exp_id: exp_diff,
+            mode: LogQueryMode::Tail,
+            query: None,
+            stream: Some(LogStream::Stdout),
+            metric_names: None,
+            cursor: None,
+            limit: Some(12),
+        },
+    );
+    assert!(bounded_diff_tail.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_diff_tail: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(bounded_diff_tail.as_str())?;
+    assert_eq!(parsed_diff_tail.status, EnvelopeStatus::Ok);
+    let diff_tail_data = parsed_diff_tail
+        .data
+        .ok_or("missing Cycle 31 unified diff anti-FP tail data")?;
+    assert!(
+        diff_tail_data
+            .log_lines
+            .iter()
+            .any(|line| line.text == "+ fn foo(a: i32, b: i32)"),
+        "unified diff line '+ fn foo(a: i32, b: i32)' missing from WorkerRuntime tail: {:?}",
+        diff_tail_data.log_lines
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c31_gpu_hf_429_kb_fatals_differential_parity_lock() -> Result<(), Box<dyn Error>> {
+    let positives = [
+        PositiveFatalCase {
+            case_id: "c31_cuda_driver_insufficient",
+            stream: LogStream::Stderr,
+            fatal_payload: "RuntimeError: CUDA driver version is insufficient for CUDA runtime version",
+            expected_sentinels: &["CUDA driver version is insufficient for CUDA runtime version"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_no_nvidia_driver",
+            stream: LogStream::Stderr,
+            fatal_payload: "RuntimeError: Found no NVIDIA driver on your system",
+            expected_sentinels: &["Found no NVIDIA driver on your system"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_hf_gated_repo_401",
+            stream: LogStream::Stderr,
+            fatal_payload: "GatedRepoError: 401 Client Error: Cannot access gated repo for url https://huggingface.co/meta-llama/Llama-3-8B",
+            expected_sentinels: &["Cannot access gated repo for url"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_http_429_too_many_requests",
+            stream: LogStream::Stderr,
+            fatal_payload: "HTTPError: 429 Too Many Requests",
+            expected_sentinels: &["429 Too Many Requests"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_python_keyboard_interrupt_bare",
+            stream: LogStream::Stderr,
+            fatal_payload: "KeyboardInterrupt",
+            expected_sentinels: &["KeyboardInterrupt"],
+        },
+        PositiveFatalCase {
+            case_id: "c31_python_keyboard_interrupt_rank0",
+            stream: LogStream::Stderr,
+            fatal_payload: "[rank0]: KeyboardInterrupt: user abort",
+            expected_sentinels: &["KeyboardInterrupt: user abort"],
+        },
+    ];
+    let negatives = [
+        NegativeBenignCase {
+            case_id: "c31_nvidia_driver_version",
+            stream: LogStream::Stdout,
+            payload: "nvidia driver version: 550.54",
+        },
+        NegativeBenignCase {
+            case_id: "c31_gated_attention_layer",
+            stream: LogStream::Stdout,
+            payload: "gated attention layer",
+        },
+        NegativeBenignCase {
+            case_id: "c31_zero_requests",
+            stream: LogStream::Stdout,
+            payload: "0 requests",
+        },
+        NegativeBenignCase {
+            case_id: "c31_catching_keyboard_interrupt",
+            stream: LogStream::Stdout,
+            payload: "catching KeyboardInterrupt cleanly",
+        },
+        NegativeBenignCase {
+            case_id: "c31_keyboard_interrupt_handler",
+            stream: LogStream::Stdout,
+            payload: "KeyboardInterruptHandler ready",
+        },
+    ];
+    assert_c31_fatal_parity_batch("c31_gpu_hf_429_kb", 104_000, &positives, &negatives)
 }
