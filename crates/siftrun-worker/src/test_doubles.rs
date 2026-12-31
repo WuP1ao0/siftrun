@@ -612,9 +612,12 @@ impl ExperimentStore for InMemoryStore {
     }
 
     fn query_metrics(&self, query: &MetricQuery) -> Result<Vec<MetricRecord>, CoreError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
         let guard = lock_guard(&self.state);
         let max_items = usize::try_from(query.limit).unwrap_or(usize::MAX);
-        let items = guard
+        let mut items: Vec<MetricRecord> = guard
             .metrics
             .get(&query.exp_id)
             .cloned()
@@ -626,8 +629,11 @@ impl ExperimentStore for InMemoryStore {
                     .as_ref()
                     .is_none_or(|allowed| allowed.iter().any(|name| name == &metric.name))
             })
-            .take(max_items)
             .collect();
+        if items.len() > max_items {
+            let start = items.len().saturating_sub(max_items);
+            items = items.split_off(start);
+        }
         Ok(items)
     }
 

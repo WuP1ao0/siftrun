@@ -14,9 +14,10 @@ use siftrun_core::{
     ExperimentStatus, ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
     LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ID_LEN, MAX_LOG_LIMIT,
     MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment, NewLogChunk,
-    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, WorkspaceRecord,
-    WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor, truncate_utf8_bytes,
-    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
+    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, TruncationMeta, WorkspaceRecord,
+    WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor, encode_seq_cursor,
+    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
+    validate_timeout_secs,
 };
 use tokio::sync::Notify;
 
@@ -813,7 +814,13 @@ impl WorkerRuntime {
         input: LogAndMetricsInput,
     ) -> ResponseEnvelope<LogAndMetricsData> {
         match self.query_log_and_metrics_inner(input) {
-            Ok(data) => ResponseEnvelope::ok(TOOL_LOG_AND_METRICS, request_id, data),
+            Ok((data, page_meta)) => {
+                let mut envelope = ResponseEnvelope::ok(TOOL_LOG_AND_METRICS, request_id, data);
+                if let Some(meta) = page_meta {
+                    envelope.truncation_meta = Some(meta);
+                }
+                envelope
+            }
             Err(err) => {
                 ResponseEnvelope::err(TOOL_LOG_AND_METRICS, request_id, err.to_structured())
             }
@@ -832,7 +839,7 @@ impl WorkerRuntime {
     fn query_log_and_metrics_inner(
         &self,
         input: LogAndMetricsInput,
-    ) -> Result<LogAndMetricsData, CoreError> {
+    ) -> Result<(LogAndMetricsData, Option<TruncationMeta>), CoreError> {
         if self.store.get_experiment(&input.exp_id)?.is_none() {
             return Err(CoreError::NotFound(format!(
                 "experiment not found: {}",
@@ -891,18 +898,21 @@ impl WorkerRuntime {
                 line_limit: max_items,
                 metric_limit: max_items,
             });
-            return Ok(LogAndMetricsData {
-                exp_id: input.exp_id,
-                mode: input.mode,
-                compression,
-                log_lines: assembled.log_lines,
-                metrics: assembled.metrics,
-                anomalies_detected: assembled.anomalies_detected,
-                artifact_ref,
-            });
+            return Ok((
+                LogAndMetricsData {
+                    exp_id: input.exp_id,
+                    mode: input.mode,
+                    compression,
+                    log_lines: assembled.log_lines,
+                    metrics: assembled.metrics,
+                    anomalies_detected: assembled.anomalies_detected,
+                    artifact_ref,
+                },
+                None,
+            ));
         }
 
-        let (chunks, metric_records) = match input.mode {
+        let (fetched_chunks, metric_records) = match input.mode {
             LogQueryMode::Summary => (Vec::new(), Vec::new()),
             LogQueryMode::Search => {
                 let query = input
@@ -918,17 +928,19 @@ impl WorkerRuntime {
                     query,
                     input.stream,
                     after_seq,
-                    limit,
+                    limit.saturating_add(1),
                 )?;
                 (chunks, Vec::new())
             }
             LogQueryMode::Tail => {
+                let tail = after_seq.is_none();
+                let fetch_limit = if tail { limit } else { limit.saturating_add(1) };
                 let chunks = self.store.list_log_chunks(
                     &input.exp_id,
                     input.stream,
                     after_seq,
-                    limit,
-                    true,
+                    fetch_limit,
+                    tail,
                 )?;
                 (chunks, Vec::new())
             }
@@ -942,7 +954,7 @@ impl WorkerRuntime {
             }
         };
 
-        let artifact_ref = chunks
+        let artifact_ref = fetched_chunks
             .iter()
             .find_map(|chunk| chunk.artifact_ref.clone())
             .or_else(|| {
@@ -953,12 +965,36 @@ impl WorkerRuntime {
             });
 
         let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+        let page_chunks = &fetched_chunks[..fetched_chunks.len().min(max_items)];
         let log_lines = match input.mode {
             LogQueryMode::Search => {
                 let query = input.query.as_deref().unwrap_or("");
-                chunks_to_matching_line_views(&chunks, query, max_items, MAX_LINE_VIEW_BYTES)
+                chunks_to_matching_line_views(page_chunks, query, max_items, MAX_LINE_VIEW_BYTES)
             }
-            _ => chunks_to_line_views(&chunks, max_items),
+            _ => chunks_to_line_views(page_chunks, max_items),
+        };
+        let page_meta = match input.mode {
+            LogQueryMode::Search | LogQueryMode::Tail => log_lines
+                .iter()
+                .map(|line| line.seq)
+                .max()
+                .and_then(|last_seq| {
+                    let remaining_chunks = fetched_chunks
+                        .iter()
+                        .filter(|chunk| chunk.seq > last_seq)
+                        .count();
+                    if remaining_chunks > 0 {
+                        Some(TruncationMeta {
+                            total_bytes: 0,
+                            omitted_items: remaining_chunks,
+                            next_cursor: Some(encode_seq_cursor(last_seq)),
+                            artifact_ref: artifact_ref.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                }),
+            LogQueryMode::Summary | LogQueryMode::Metrics => None,
         };
         let metrics: Vec<MetricPointView> = metric_records
             .into_iter()
@@ -989,15 +1025,18 @@ impl WorkerRuntime {
                 .count(),
         };
 
-        Ok(LogAndMetricsData {
-            exp_id: input.exp_id,
-            mode: input.mode,
-            compression,
-            log_lines,
-            metrics,
-            anomalies_detected,
-            artifact_ref,
-        })
+        Ok((
+            LogAndMetricsData {
+                exp_id: input.exp_id,
+                mode: input.mode,
+                compression,
+                log_lines,
+                metrics,
+                anomalies_detected,
+                artifact_ref,
+            },
+            page_meta,
+        ))
     }
 
     fn spawn_experiment_task(&self, record: ExperimentRecord, executor: Arc<dyn CommandExecutor>) {
