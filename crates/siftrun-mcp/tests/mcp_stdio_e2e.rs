@@ -362,6 +362,39 @@ fn wait_for_terminal_status(
     }
 }
 
+fn assert_no_schema_or_title_keys(schema: &serde_json::Map<String, Value>) {
+    assert!(!schema.contains_key("$schema"));
+    assert!(!schema.contains_key("title"));
+    for (key, value) in schema {
+        match key.as_str() {
+            "properties" | "$defs" | "definitions" => {
+                if let Value::Object(entries) = value {
+                    for entry in entries.values() {
+                        if let Value::Object(obj) = entry {
+                            assert_no_schema_or_title_keys(obj);
+                        }
+                    }
+                }
+            }
+            "oneOf" | "anyOf" | "allOf" | "prefixItems" => {
+                if let Value::Array(items) = value {
+                    for item in items {
+                        if let Value::Object(obj) = item {
+                            assert_no_schema_or_title_keys(obj);
+                        }
+                    }
+                }
+            }
+            "items" | "additionalProperties" | "not" | "if" | "then" | "else" => {
+                if let Value::Object(obj) = value {
+                    assert_no_schema_or_title_keys(obj);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Box<dyn Error>> {
     let ws = TempWorkspace::new("full_lifecycle")?;
@@ -372,9 +405,26 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     assert_eq!(init_result["protocolVersion"], json!("2025-11-25"));
     assert_eq!(init_result["serverInfo"]["name"], json!("siftrun-mcp"));
     assert!(init_result["capabilities"]["tools"].is_object());
+    let instructions = init_result["instructions"]
+        .as_str()
+        .ok_or("missing initialize.result.instructions")?;
+    assert!(!instructions.is_empty());
+    assert!(
+        instructions.len() <= 220,
+        "instructions length {} exceeded 220B",
+        instructions.len()
+    );
+    assert!(instructions.contains("summary"));
 
     let list_resp = client.request("tools/list", json!({}))?;
-    let tools = list_resp["result"]["tools"]
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert!(
+        list_result_json.len() <= 3400,
+        "tools/list serialized bytes {} exceeded 3400B",
+        list_result_json.len()
+    );
+    let tools = list_result["tools"]
         .as_array()
         .ok_or("tools/list result.tools is not an array")?;
     assert_eq!(tools.len(), 4);
@@ -392,10 +442,44 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
         ]
     );
     for tool in tools {
-        assert_eq!(tool["inputSchema"]["type"], json!("object"));
-        assert!(tool["inputSchema"]["properties"].is_object());
+        let input_schema = tool["inputSchema"]
+            .as_object()
+            .ok_or("tool inputSchema is not an object")?;
+        assert_eq!(input_schema.get("type"), Some(&json!("object")));
+        assert!(input_schema.get("properties").is_some_and(Value::is_object));
         assert!(tool["annotations"].is_object());
+        assert_no_schema_or_title_keys(input_schema);
     }
+
+    let exp_control_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("exp_control"))
+        .ok_or("missing exp_control in tools/list")?;
+    let action_prop = &exp_control_tool["inputSchema"]["properties"]["action"];
+    assert_eq!(
+        action_prop["enum"],
+        json!(["status", "cancel", "retry", "recover_orphans"])
+    );
+    assert!(action_prop.get("oneOf").is_none());
+
+    let log_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("log_and_metrics"))
+        .ok_or("missing log_and_metrics in tools/list")?;
+    let mode_prop = &log_tool["inputSchema"]["properties"]["mode"];
+    assert_eq!(
+        mode_prop["enum"],
+        json!(["summary", "search", "tail", "metrics"])
+    );
+    assert!(mode_prop.get("oneOf").is_none());
+
+    let stream_prop = &log_tool["inputSchema"]["properties"]["stream"];
+    let stream_enum = stream_prop["enum"]
+        .as_array()
+        .ok_or("log_and_metrics stream missing flat enum array")?;
+    assert!(stream_enum.contains(&json!("stdout")));
+    assert!(stream_enum.contains(&json!("stderr")));
+    assert!(stream_prop.get("oneOf").is_none());
 
     let (ws_env, ws_err) = client.call_tool("workspace_status", json!({}))?;
     assert!(!ws_err);

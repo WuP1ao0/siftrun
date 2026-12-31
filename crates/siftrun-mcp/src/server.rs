@@ -23,7 +23,9 @@ use crate::schema::{
 };
 use crate::{CRATE_NAME, CRATE_VERSION, McpAppError};
 
-const SERVER_INSTRUCTIONS: &str = "siftrun deterministic experiment runner MCP server. All tool responses return compact JSON envelopes bounded to <= 4096 UTF-8 bytes.";
+pub const MAX_SERVER_INSTRUCTIONS_BYTES: usize = 220;
+
+const SERVER_INSTRUCTIONS: &str = "siftrun offloads execution, log distillation, and metric extraction (all responses <=4096B). Prefer log_and_metrics(mode=\"summary\") first for distilled tracebacks and latest metrics to minimize tokens and turns.";
 
 #[derive(Clone)]
 pub struct SiftrunMcpServer {
@@ -280,6 +282,19 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    #[test]
+    fn server_instructions_are_concise_and_summary_first() {
+        assert!(!SERVER_INSTRUCTIONS.is_empty());
+        assert!(
+            SERVER_INSTRUCTIONS.len() <= MAX_SERVER_INSTRUCTIONS_BYTES,
+            "SERVER_INSTRUCTIONS bytes {} exceeded {}",
+            SERVER_INSTRUCTIONS.len(),
+            MAX_SERVER_INSTRUCTIONS_BYTES
+        );
+        assert!(SERVER_INSTRUCTIONS.contains("summary"));
+        assert!(SERVER_INSTRUCTIONS.contains("4096"));
+    }
 
     #[test]
     fn sanitizes_arbitrary_rpc_request_ids() -> Result<(), Box<dyn Error>> {

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rmcp::handler::server::common::schema_for_input;
-use rmcp::model::{Tool, ToolAnnotations};
+use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use siftrun_core::{
@@ -15,13 +16,12 @@ pub const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 pub const TOOL_EXP_SUBMIT: &str = "exp_submit";
 pub const TOOL_EXP_CONTROL: &str = "exp_control";
 pub const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
+pub const MAX_TOOLS_LIST_BYTES: usize = 3400;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
     #[serde(default)]
-    #[schemars(
-        description = "Maximum number of recent experiments to return (default 5, range 1..=20)."
-    )]
+    #[schemars(description = "Recent runs (default 5, 1..=20).")]
     pub recent_limit: Option<u32>,
 }
 
@@ -35,12 +35,11 @@ impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum ExecTargetSpecArgs {
-    #[schemars(description = "Run command locally within the workspace root.")]
     Local,
-    #[schemars(description = "Run command on a remote host defined in siftrun.toml ssh_profiles.")]
     Ssh {
-        #[schemars(description = "Name of the configured SSH profile in siftrun.toml.")]
+        #[schemars(description = "siftrun.toml SSH profile.")]
         profile: String,
     },
 }
@@ -56,38 +55,26 @@ impl From<ExecTargetSpecArgs> for ExecTargetSpec {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExpSubmitArgs {
-    #[schemars(description = "Human-readable experiment name (1..=128 characters).")]
+    #[schemars(description = "Run name (1..=128 chars).")]
     pub name: String,
-    #[schemars(
-        description = "Non-empty argv array executed directly without shell interpolation."
-    )]
+    #[schemars(description = "Argv array (no shell).")]
     pub command: Vec<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Working directory relative to workspace root; parent traversal and absolute paths are denied."
-    )]
+    #[schemars(description = "Relative cwd under workspace.")]
     pub cwd_rel: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional extra environment variables (up to 32 entries, <= 1024 bytes each)."
-    )]
+    #[schemars(description = "Extra env (<=32, <=1024B ea).")]
     pub env: BTreeMap<String, String>,
-    #[schemars(
-        description = "Execution target specification ({kind: local} or {kind: ssh, profile: <name>})."
-    )]
+    #[schemars(description = "Target: local or ssh profile.")]
     pub target: ExecTargetSpecArgs,
     #[serde(default)]
-    #[schemars(description = "Execution timeout in seconds (default 1800, range 1..=86400).")]
+    #[schemars(description = "Timeout sec (def 1800, 1..=86400).")]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
-    #[schemars(
-        description = "Whether to run deterministic pre-submit paper audit (default true)."
-    )]
+    #[schemars(description = "Pre-submit audit (default true).")]
     pub run_audit: Option<bool>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional deduplication key returning the existing experiment when repeated."
-    )]
+    #[schemars(description = "Dedup key for existing run.")]
     pub idempotency_key: Option<String>,
 }
 
@@ -108,18 +95,11 @@ impl From<ExpSubmitArgs> for ExpSubmitInput {
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum ControlActionArgs {
-    #[schemars(description = "Read current status, exit code, and latest audit summary.")]
     Status,
-    #[schemars(description = "Cancel a queued or running experiment.")]
     Cancel,
-    #[schemars(
-        description = "Spawn a new experiment derived from a failed, cancelled, orphaned, or timed_out run."
-    )]
     Retry,
-    #[schemars(
-        description = "Mark stale running experiments not owned by this runtime as orphaned."
-    )]
     RecoverOrphans,
 }
 
@@ -136,17 +116,13 @@ impl From<ControlActionArgs> for ControlAction {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExpControlArgs {
-    #[schemars(
-        description = "Control operation to execute: status, cancel, retry, or recover_orphans."
-    )]
+    #[schemars(description = "Control action.")]
     pub action: ControlActionArgs,
     #[serde(default)]
-    #[schemars(
-        description = "Target experiment identifier (required for status, cancel, and retry; optional for recover_orphans)."
-    )]
+    #[schemars(description = "Exp ID (req except recover_orphans).")]
     pub exp_id: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional audit reason string (up to 256 characters).")]
+    #[schemars(description = "Audit reason (<=256 chars).")]
     pub reason: Option<String>,
 }
 
@@ -168,14 +144,11 @@ impl TryFrom<ExpControlArgs> for ExpControlInput {
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum LogQueryModeArgs {
-    #[schemars(description = "Return compacted log summary lines and extracted metrics.")]
     Summary,
-    #[schemars(description = "Run FTS5 full-text search over compacted experiment logs.")]
     Search,
-    #[schemars(description = "Return trailing compacted log lines.")]
     Tail,
-    #[schemars(description = "Return extracted structured metrics and anomaly flags.")]
     Metrics,
 }
 
@@ -192,10 +165,9 @@ impl From<LogQueryModeArgs> for LogQueryMode {
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum LogStreamArgs {
-    #[schemars(description = "Standard output stream.")]
     Stdout,
-    #[schemars(description = "Standard error stream.")]
     Stderr,
 }
 
@@ -210,26 +182,26 @@ impl From<LogStreamArgs> for LogStream {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct LogAndMetricsArgs {
-    #[schemars(description = "Target experiment identifier.")]
+    #[schemars(description = "Exp ID.")]
     pub exp_id: String,
-    #[schemars(description = "Query mode: summary, search, tail, or metrics.")]
+    #[schemars(
+        description = "summary (first: tracebacks+metrics), metrics (latest), search (FTS5/substr), tail (cursor)."
+    )]
     pub mode: LogQueryModeArgs,
     #[serde(default)]
-    #[schemars(description = "FTS5 search phrase (required when mode is search).")]
+    #[schemars(description = "Query (for mode=\"search\").")]
     pub query: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional stream filter (stdout or stderr).")]
+    #[schemars(description = "Stream filter.")]
     pub stream: Option<LogStreamArgs>,
     #[serde(default)]
-    #[schemars(description = "Optional metric name whitelist for summary or metrics modes.")]
+    #[schemars(description = "Metric names filter.")]
     pub metric_names: Option<Vec<String>>,
     #[serde(default)]
-    #[schemars(description = "Opaque pagination cursor in seq:<u64> format.")]
+    #[schemars(description = "Cursor (seq:<u64>).")]
     pub cursor: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Maximum number of lines or metric points to return (default 20, max 100)."
-    )]
+    #[schemars(description = "Max items (default 20, max 100).")]
     pub limit: Option<u32>,
 }
 
@@ -249,17 +221,65 @@ impl TryFrom<LogAndMetricsArgs> for LogAndMetricsInput {
     }
 }
 
+pub fn compact_tool_schema(schema: &mut JsonObject) {
+    schema.remove("$schema");
+    schema.remove("title");
+    if matches!(schema.get("default"), Some(serde_json::Value::Null)) {
+        schema.remove("default");
+    }
+    if matches!(
+        schema.get("format").and_then(serde_json::Value::as_str),
+        Some("uint32" | "uint64")
+    ) {
+        schema.remove("format");
+    }
+
+    for (key, value) in schema.iter_mut() {
+        match key.as_str() {
+            "properties" | "$defs" | "definitions" => {
+                if let serde_json::Value::Object(entries) = value {
+                    for entry_schema in entries.values_mut() {
+                        compact_schema_value(entry_schema);
+                    }
+                }
+            }
+            "oneOf" | "anyOf" | "allOf" | "prefixItems" => {
+                if let serde_json::Value::Array(items) = value {
+                    for item in items.iter_mut() {
+                        compact_schema_value(item);
+                    }
+                }
+            }
+            "items" | "additionalProperties" | "not" | "if" | "then" | "else" => {
+                compact_schema_value(value);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compact_schema_value(value: &mut serde_json::Value) {
+    if let serde_json::Value::Object(obj) = value {
+        compact_tool_schema(obj);
+    }
+}
+
+fn compact_input_schema<T: JsonSchema + std::any::Any>() -> Result<Arc<JsonObject>, McpAppError> {
+    let raw = schema_for_input::<T>().map_err(McpAppError::Schema)?;
+    let mut compacted = (*raw).clone();
+    compact_tool_schema(&mut compacted);
+    Ok(Arc::new(compacted))
+}
+
 pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
-    let workspace_status_schema =
-        schema_for_input::<WorkspaceStatusArgs>().map_err(McpAppError::Schema)?;
-    let exp_submit_schema = schema_for_input::<ExpSubmitArgs>().map_err(McpAppError::Schema)?;
-    let exp_control_schema = schema_for_input::<ExpControlArgs>().map_err(McpAppError::Schema)?;
-    let log_and_metrics_schema =
-        schema_for_input::<LogAndMetricsArgs>().map_err(McpAppError::Schema)?;
+    let workspace_status_schema = compact_input_schema::<WorkspaceStatusArgs>()?;
+    let exp_submit_schema = compact_input_schema::<ExpSubmitArgs>()?;
+    let exp_control_schema = compact_input_schema::<ExpControlArgs>()?;
+    let log_and_metrics_schema = compact_input_schema::<LogAndMetricsArgs>()?;
 
     let workspace_status_tool = Tool::new(
         TOOL_WORKSPACE_STATUS,
-        "Inspect workspace health, schema versions, experiment status counts, auditor availability, and recent experiments.",
+        "Workspace health, schema versions, run counts, auditor status, and recent runs.",
         workspace_status_schema,
     )
     .with_annotations(
@@ -272,7 +292,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_submit_tool = Tool::new(
         TOOL_EXP_SUBMIT,
-        "Submit a local or SSH experiment for asynchronous execution with optional idempotency deduplication and pre-submit audit.",
+        "Submit local/SSH experiment asynchronously with optional dedup and pre-submit audit.",
         exp_submit_schema,
     )
     .with_annotations(
@@ -285,7 +305,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_control_tool = Tool::new(
         TOOL_EXP_CONTROL,
-        "Inspect experiment status, cancel an active run, retry a terminal run, or recover stale orphaned runs.",
+        "Status, cancel, retry (keeps cwd_rel/env, re-audits if require_audit), or recover orphans.",
         exp_control_schema,
     )
     .with_annotations(
@@ -298,7 +318,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let log_and_metrics_tool = Tool::new(
         TOOL_LOG_AND_METRICS,
-        "Query compacted experiment logs, FTS5 full-text search hits, tail lines, or extracted structured metrics.",
+        "Query logs/metrics (<=4KB). Use mode=\"summary\" first for distilled tracebacks + latest metrics.",
         log_and_metrics_schema,
     )
     .with_annotations(
@@ -321,11 +341,47 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 mod tests {
     use std::error::Error;
 
+    use rmcp::model::ListToolsResult;
+    use serde_json::{Value, json};
+
     use super::*;
 
+    fn assert_no_schema_or_title_keys(schema: &serde_json::Map<String, Value>) {
+        assert!(!schema.contains_key("$schema"));
+        assert!(!schema.contains_key("title"));
+        for (key, value) in schema {
+            match key.as_str() {
+                "properties" | "$defs" | "definitions" => {
+                    if let Value::Object(entries) = value {
+                        for entry in entries.values() {
+                            if let Value::Object(obj) = entry {
+                                assert_no_schema_or_title_keys(obj);
+                            }
+                        }
+                    }
+                }
+                "oneOf" | "anyOf" | "allOf" | "prefixItems" => {
+                    if let Value::Array(items) = value {
+                        for item in items {
+                            if let Value::Object(obj) = item {
+                                assert_no_schema_or_title_keys(obj);
+                            }
+                        }
+                    }
+                }
+                "items" | "additionalProperties" | "not" | "if" | "then" | "else" => {
+                    if let Value::Object(obj) = value {
+                        assert_no_schema_or_title_keys(obj);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[test]
-    fn tool_catalog_exposes_four_frozen_tools_with_valid_object_schemas()
-    -> Result<(), Box<dyn Error>> {
+    fn tool_catalog_exposes_four_frozen_tools_with_lean_valid_schemas() -> Result<(), Box<dyn Error>>
+    {
         let tools = build_tool_catalog()?;
         assert_eq!(tools.len(), 4);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
@@ -339,12 +395,167 @@ mod tests {
             ]
         );
         for tool in &tools {
-            assert_eq!(
-                tool.input_schema.get("type"),
-                Some(&serde_json::json!("object"))
+            assert_eq!(tool.input_schema.get("type"), Some(&json!("object")));
+            assert!(
+                tool.input_schema
+                    .get("properties")
+                    .is_some_and(Value::is_object)
             );
             assert!(tool.annotations.is_some());
+            assert_no_schema_or_title_keys(&tool.input_schema);
         }
+
+        let exp_control = tools
+            .iter()
+            .find(|t| t.name.as_ref() == TOOL_EXP_CONTROL)
+            .ok_or("missing exp_control tool")?;
+        let action_prop = &exp_control.input_schema["properties"]["action"];
+        assert_eq!(
+            action_prop.get("enum"),
+            Some(&json!(["status", "cancel", "retry", "recover_orphans"]))
+        );
+        assert!(action_prop.get("oneOf").is_none());
+
+        let log_and_metrics = tools
+            .iter()
+            .find(|t| t.name.as_ref() == TOOL_LOG_AND_METRICS)
+            .ok_or("missing log_and_metrics tool")?;
+        let mode_prop = &log_and_metrics.input_schema["properties"]["mode"];
+        assert_eq!(
+            mode_prop.get("enum"),
+            Some(&json!(["summary", "search", "tail", "metrics"]))
+        );
+        assert!(mode_prop.get("oneOf").is_none());
+
+        let stream_prop = &log_and_metrics.input_schema["properties"]["stream"];
+        let stream_enum = stream_prop
+            .get("enum")
+            .and_then(Value::as_array)
+            .ok_or("stream property missing flat enum array")?;
+        assert!(stream_enum.contains(&json!("stdout")));
+        assert!(stream_enum.contains(&json!("stderr")));
+        assert!(stream_prop.get("oneOf").is_none());
+
+        let exp_submit = tools
+            .iter()
+            .find(|t| t.name.as_ref() == TOOL_EXP_SUBMIT)
+            .ok_or("missing exp_submit tool")?;
+        let target_variants = exp_submit.input_schema["properties"]["target"]["oneOf"]
+            .as_array()
+            .ok_or("exp_submit target missing oneOf variants")?;
+        assert_eq!(target_variants.len(), 2);
+
+        let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
+        assert!(
+            serialized.len() <= MAX_TOOLS_LIST_BYTES,
+            "tools/list serialized bytes {} exceeded limit {}",
+            serialized.len(),
+            MAX_TOOLS_LIST_BYTES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_tool_schema_strips_metadata_while_preserving_keywords_and_property_names()
+    -> Result<(), Box<dyn Error>> {
+        let mut raw: JsonObject = serde_json::from_value(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "RootTitle",
+            "type": "object",
+            "$defs": {
+                "Nested": {
+                    "title": "NestedTitle",
+                    "type": "string",
+                    "enum": ["a", "b"]
+                }
+            },
+            "properties": {
+                "title": {
+                    "title": "PropTitle",
+                    "type": ["string", "null"],
+                    "default": null,
+                    "description": "User title field."
+                },
+                "ref_field": {
+                    "$ref": "#/$defs/Nested"
+                },
+                "items_field": {
+                    "type": "array",
+                    "items": {
+                        "title": "ItemTitle",
+                        "type": "string"
+                    }
+                },
+                "map_field": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "title": "ValTitle",
+                        "type": "string"
+                    }
+                }
+            },
+            "required": ["ref_field"]
+        }))?;
+
+        compact_tool_schema(&mut raw);
+        assert_no_schema_or_title_keys(&raw);
+        assert_eq!(raw.get("type"), Some(&json!("object")));
+        assert_eq!(raw.get("required"), Some(&json!(["ref_field"])));
+        assert_eq!(raw["$defs"]["Nested"]["enum"], json!(["a", "b"]));
+        assert_eq!(
+            raw["properties"]["ref_field"]["$ref"],
+            json!("#/$defs/Nested")
+        );
+        assert_eq!(
+            raw["properties"]["title"]["description"],
+            json!("User title field.")
+        );
+        assert!(raw["properties"]["title"].get("default").is_none());
+        assert_eq!(
+            raw["properties"]["items_field"]["items"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            raw["properties"]["map_field"]["additionalProperties"]["type"],
+            json!("string")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn args_deserialization_preserves_wire_contract() -> Result<(), Box<dyn Error>> {
+        let ws: WorkspaceStatusArgs = serde_json::from_value(json!({}))?;
+        assert_eq!(ws.recent_limit, None);
+
+        let submit: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "train",
+            "command": ["python", "train.py"],
+            "target": { "kind": "ssh", "profile": "gpu0" }
+        }))?;
+        assert!(matches!(
+            submit.target,
+            ExecTargetSpecArgs::Ssh { ref profile } if profile == "gpu0"
+        ));
+
+        let control: ExpControlArgs = serde_json::from_value(json!({
+            "action": "recover_orphans"
+        }))?;
+        assert!(matches!(control.action, ControlActionArgs::RecoverOrphans));
+        assert_eq!(control.exp_id, None);
+
+        let log_default: LogAndMetricsArgs = serde_json::from_value(json!({
+            "exp_id": "exp_01",
+            "mode": "summary"
+        }))?;
+        assert!(matches!(log_default.mode, LogQueryModeArgs::Summary));
+        assert!(log_default.stream.is_none());
+
+        let log_stderr: LogAndMetricsArgs = serde_json::from_value(json!({
+            "exp_id": "exp_01",
+            "mode": "tail",
+            "stream": "stderr"
+        }))?;
+        assert!(matches!(log_stderr.stream, Some(LogStreamArgs::Stderr)));
         Ok(())
     }
 
