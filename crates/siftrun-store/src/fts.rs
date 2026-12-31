@@ -16,6 +16,45 @@ pub(crate) fn format_fts5_query(terms: &[String]) -> Option<String> {
     Some(quoted_terms.join(" AND "))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartitionedSearchTerms {
+    pub(crate) ascii_lower: Vec<String>,
+    pub(crate) unicode_lower: Vec<String>,
+}
+
+pub(crate) fn partition_search_terms(terms: &[String]) -> PartitionedSearchTerms {
+    let mut ascii_lower = Vec::new();
+    let mut unicode_lower = Vec::new();
+    for term in terms {
+        if term.is_ascii() {
+            let lowered = term.to_ascii_lowercase();
+            if !ascii_lower.contains(&lowered) {
+                ascii_lower.push(lowered);
+            }
+        } else {
+            let lowered = term.to_lowercase();
+            if !unicode_lower.contains(&lowered) {
+                unicode_lower.push(lowered);
+            }
+        }
+    }
+    ascii_lower.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    PartitionedSearchTerms {
+        ascii_lower,
+        unicode_lower,
+    }
+}
+
+pub(crate) fn matches_all_lowercase_terms(haystack: &str, lowercase_terms: &[String]) -> bool {
+    if lowercase_terms.is_empty() {
+        return true;
+    }
+    let lowered_haystack = haystack.to_lowercase();
+    lowercase_terms
+        .iter()
+        .all(|term| lowered_haystack.contains(term.as_str()))
+}
+
 pub(crate) fn matches_all_terms_ignore_ascii_case(haystack: &str, terms: &[String]) -> bool {
     !terms.is_empty()
         && terms
@@ -111,7 +150,10 @@ fn quote_fts5_term(term: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_fts5_query, extract_search_terms, matches_all_terms_ignore_ascii_case};
+    use super::{
+        escape_fts5_query, extract_search_terms, matches_all_lowercase_terms,
+        matches_all_terms_ignore_ascii_case, partition_search_terms,
+    };
 
     #[test]
     fn multiword_queries_join_quoted_terms_with_and() {
@@ -228,5 +270,33 @@ mod tests {
         assert!(extract_search_terms("").is_empty());
         assert!(extract_search_terms("   *** --- ").is_empty());
         assert!(!matches_all_terms_ignore_ascii_case("any log line", &[]));
+    }
+
+    #[test]
+    fn partition_search_terms_separates_ascii_and_unicode_with_dedup() {
+        let terms = extract_search_terms("NCCL timeout nccl 进度 Übung 进度");
+        let partitioned = partition_search_terms(&terms);
+        assert_eq!(
+            partitioned.ascii_lower,
+            vec!["timeout".to_owned(), "nccl".to_owned()]
+        );
+        assert_eq!(
+            partitioned.unicode_lower,
+            vec!["进度".to_owned(), "übung".to_owned()]
+        );
+    }
+
+    #[test]
+    fn matches_all_lowercase_terms_handles_chinese_and_unicode_case_folding() {
+        let unicode_terms = vec!["进度".to_owned(), "übung".to_owned()];
+        assert!(matches_all_lowercase_terms(
+            "第3轮训练进度达到80% model Übung ok",
+            &unicode_terms,
+        ));
+        assert!(!matches_all_lowercase_terms(
+            "第3轮训练进度达到80% without second term",
+            &unicode_terms,
+        ));
+        assert!(matches_all_lowercase_terms("any content", &[]));
     }
 }

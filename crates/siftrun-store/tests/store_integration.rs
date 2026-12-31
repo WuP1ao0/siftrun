@@ -1345,3 +1345,370 @@ fn terminal_status_transition_and_orphan_recovery_truncate_wal() -> Result<(), B
     assert_eq!(reloaded.status, ExperimentStatus::Failed);
     Ok(())
 }
+
+#[test]
+fn pushdown_search_200_chunks_achieves_low_latency_and_exact_recall() -> Result<(), Box<dyn Error>>
+{
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_200_chunks")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_200_chunks",
+        "exp_200_chunks",
+        None,
+        1000,
+    )?)?;
+
+    let noise_body = "epoch=1 step=100 train_loss=0.4123 grad_norm=1.02 lr=0.0003 latency=1.2ms cache_hit=0.99\n"
+        .repeat(32);
+
+    for seq in 1..=200u64 {
+        let (stream, content_text, has_fatal_trace) = match seq {
+            15 => (
+                LogStream::Stderr,
+                format!(
+                    "{noise_body}[rank0] ProcessGroupNCCL watchdog detected communicator timeout at step 15"
+                ),
+                true,
+            ),
+            40 => (
+                LogStream::Stderr,
+                format!(
+                    "{noise_body}torch.cuda.OutOfMemoryError: tried to allocate 24.00 GiB on cuda:0"
+                ),
+                true,
+            ),
+            65 => (
+                LogStream::Stdout,
+                format!("{noise_body}[rank1] NCCL ring0 allreduce timeout after 600s"),
+                false,
+            ),
+            90 => (
+                LogStream::Stderr,
+                format!("{noise_body}RuntimeError: DataLoaderWorker pid=7712 killed by signal 9"),
+                true,
+            ),
+            115 => (
+                LogStream::Stderr,
+                format!(
+                    "{noise_body}[rank2] ProcessGroupNCCL collective timeout waiting on rank 7"
+                ),
+                true,
+            ),
+            140 => (
+                LogStream::Stdout,
+                format!("{noise_body}[rank3] NCCL watchdog reported communicator timeout"),
+                false,
+            ),
+            175 => (
+                LogStream::Stderr,
+                format!("{noise_body}[rank4] ProcessGroupNCCL barrier timeout during eval"),
+                true,
+            ),
+            190 => (
+                LogStream::Stderr,
+                format!("{noise_body}RuntimeError: CUDA out of memory at layer_12"),
+                true,
+            ),
+            _ => (
+                LogStream::Stdout,
+                format!("chunk_seq={seq} {noise_body}"),
+                false,
+            ),
+        };
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: content_text.len() * 2,
+            compacted_bytes: content_text.len(),
+            raw_line_count: 64,
+            compacted_line_count: 33,
+            has_fatal_trace,
+            content_text,
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let fast_path_hits = store.search_logs_fts(&exp.exp_id, "train_loss", None, None, 5)?;
+    assert_eq!(
+        fast_path_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+
+    let top3_mixed = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, None, 3)?;
+    assert_eq!(
+        top3_mixed.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![15, 65, 115]
+    );
+
+    let all_nccl = store.search_logs_fts(&exp.exp_id, "NCCL timeout", None, None, 10)?;
+    assert_eq!(
+        all_nccl.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![15, 65, 115, 140, 175]
+    );
+    let unique_ids: HashSet<i64> = all_nccl.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(unique_ids.len(), all_nccl.len());
+
+    let stderr_after = store.search_logs_fts(
+        &exp.exp_id,
+        "NCCL timeout",
+        Some(LogStream::Stderr),
+        Some(15),
+        10,
+    )?;
+    assert_eq!(
+        stderr_after.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![115, 175]
+    );
+
+    let oom_hits = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, None, 5)?;
+    assert_eq!(oom_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![40]);
+
+    let loader_hits = store.search_logs_fts(&exp.exp_id, "DataLoader", None, None, 5)?;
+    assert_eq!(
+        loader_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![90]
+    );
+
+    let mut oom_latencies_us = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let started = Instant::now();
+        let hits = store.search_logs_fts(&exp.exp_id, "OutOfMemory", None, None, 5)?;
+        oom_latencies_us.push(started.elapsed().as_micros());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seq, 40);
+    }
+    oom_latencies_us.sort_unstable();
+    let oom_p99_us = oom_latencies_us
+        .get(24)
+        .copied()
+        .ok_or("missing oom latency sample")?;
+    assert!(
+        oom_p99_us < 50_000,
+        "expected 200-chunk CamelCase fallback p99 < 50ms, got {oom_p99_us}us"
+    );
+
+    let unquoted_cuda = store.search_logs_fts(&exp.exp_id, "CUDA out of memory", None, None, 5)?;
+    assert_eq!(
+        unquoted_cuda.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![40, 190]
+    );
+
+    let mut partial_fts_latencies_us = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let started = Instant::now();
+        let hits = store.search_logs_fts(&exp.exp_id, "\"CUDA out of memory\"", None, None, 5)?;
+        partial_fts_latencies_us.push(started.elapsed().as_micros());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seq, 190);
+    }
+    partial_fts_latencies_us.sort_unstable();
+    let partial_fts_p99_us = partial_fts_latencies_us
+        .get(24)
+        .copied()
+        .ok_or("missing partial fts latency sample")?;
+    assert!(
+        partial_fts_p99_us < 50_000,
+        "expected 200-chunk partial-FTS fallback p99 < 50ms, got {partial_fts_p99_us}us"
+    );
+
+    let mut fast_latencies_us = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let started = Instant::now();
+        let hits = store.search_logs_fts(&exp.exp_id, "train_loss", None, None, 5)?;
+        fast_latencies_us.push(started.elapsed().as_micros());
+        assert_eq!(hits.len(), 5);
+    }
+    fast_latencies_us.sort_unstable();
+    let fast_p99_us = fast_latencies_us
+        .get(24)
+        .copied()
+        .ok_or("missing fast latency sample")?;
+    assert!(
+        fast_p99_us < 50_000,
+        "expected 200-chunk FTS5 fast-path p99 < 50ms, got {fast_p99_us}us"
+    );
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn hybrid_search_matches_chinese_and_mixed_ascii_unicode_substrings() -> Result<(), Box<dyn Error>>
+{
+    use std::collections::HashSet;
+
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_unicode")?;
+    store.ensure_workspace(&ws)?;
+    let exp =
+        store.create_experiment(&sample_experiment("ws_unicode", "exp_unicode", None, 1000)?)?;
+
+    let chunks = [
+        (1u64, LogStream::Stdout, "第1轮训练进度达到25%，loss=0.82"),
+        (
+            2u64,
+            LogStream::Stderr,
+            "[rank0] ProcessGroupNCCL 同步进度超时，等待rank3响应",
+        ),
+        (
+            3u64,
+            LogStream::Stdout,
+            "[rank1] ProcessGroupNCCL 初始化完成，无错误",
+        ),
+        (4u64, LogStream::Stdout, "[rank2] NCCL 进度 正常推进至75%"),
+        (
+            5u64,
+            LogStream::Stderr,
+            "checkpoint validation übung finished without anomaly",
+        ),
+        (
+            6u64,
+            LogStream::Stderr,
+            "[rank3] ProcessGroupNCCL 通信进度停滞超过600s",
+        ),
+    ];
+
+    for (seq, stream, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: seq == 2 || seq == 6,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let pure_cn = store.search_logs_fts(&exp.exp_id, "进度", None, None, 10)?;
+    assert_eq!(
+        pure_cn.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![1, 2, 4, 6]
+    );
+    let pure_cn_ids: HashSet<i64> = pure_cn.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(pure_cn_ids.len(), pure_cn.len());
+
+    let mixed_ascii_cn = store.search_logs_fts(&exp.exp_id, "NCCL 进度", None, None, 10)?;
+    assert_eq!(
+        mixed_ascii_cn.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![2, 4, 6]
+    );
+    let mixed_ids: HashSet<i64> = mixed_ascii_cn.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(mixed_ids.len(), mixed_ascii_cn.len());
+
+    let mixed_page1 = store.search_logs_fts(&exp.exp_id, "NCCL 进度", None, None, 2)?;
+    assert_eq!(
+        mixed_page1.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![2, 4]
+    );
+
+    let mixed_page2 = store.search_logs_fts(&exp.exp_id, "NCCL 进度", None, Some(4), 2)?;
+    assert_eq!(
+        mixed_page2.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![6]
+    );
+
+    let mixed_stderr =
+        store.search_logs_fts(&exp.exp_id, "NCCL 进度", Some(LogStream::Stderr), None, 10)?;
+    assert_eq!(
+        mixed_stderr.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![2, 6]
+    );
+
+    let unicode_case = store.search_logs_fts(&exp.exp_id, "Übung", None, None, 10)?;
+    assert_eq!(
+        unicode_case.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![5]
+    );
+    Ok(())
+}
+
+#[test]
+fn hybrid_search_parameterizes_sql_special_chars_and_wildcards_literally()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_param_safe")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_param_safe",
+        "exp_param_safe",
+        None,
+        1000,
+    )?)?;
+
+    let chunks = [
+        (1u64, "MetricMaxRate100%Peak reached on device 0"),
+        (2u64, "MetricMaxRate1000Peak reached on device 1"),
+        (3u64, "KernelPrefixItem_3Suffix compiled cleanly"),
+        (4u64, "KernelPrefixItemX3Suffix compiled cleanly"),
+        (5u64, "ParserFatalErr*9Code raised in loader"),
+        (6u64, "ParserFatalErrX9Code raised in loader"),
+        (7u64, "AuthorO'ReillyBook benchmark finished"),
+        (8u64, "torch.cuda.OutOfMemoryError during eval"),
+    ];
+
+    for (seq, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let pct_hits = store.search_logs_fts(&exp.exp_id, "Rate100%", None, None, 10)?;
+    assert_eq!(pct_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![1]);
+
+    let underscore_hits = store.search_logs_fts(&exp.exp_id, "Item_3", None, None, 10)?;
+    assert_eq!(
+        underscore_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    let wildcard_hits = store.search_logs_fts(&exp.exp_id, "Err*9", None, None, 10)?;
+    assert_eq!(
+        wildcard_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![5]
+    );
+
+    let quote_hits = store.search_logs_fts(&exp.exp_id, "O'Reilly", None, None, 10)?;
+    assert_eq!(
+        quote_hits.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        vec![7]
+    );
+
+    let nul_hits = store.search_logs_fts(&exp.exp_id, "OutOf\0Memory", None, None, 10)?;
+    assert_eq!(nul_hits.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![8]);
+
+    let injection_queries = [
+        "' OR 1=1 --",
+        "'; DROP TABLE log_chunks; --",
+        "foo' UNION SELECT * FROM experiments --",
+        "\"%'_;*\\\"",
+    ];
+    for query in injection_queries {
+        let hits = store.search_logs_fts(&exp.exp_id, query, None, None, 10)?;
+        assert!(hits.is_empty());
+    }
+
+    let intact = store.list_log_chunks(&exp.exp_id, None, None, 20, false)?;
+    assert_eq!(intact.len(), 8);
+    Ok(())
+}

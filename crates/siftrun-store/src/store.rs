@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -18,7 +18,10 @@ use crate::error::{
     corrupted_row, i64_to_i32, i64_to_u32, i64_to_u64, i64_to_usize, json_err, lock_poisoned_err,
     sqlite_err, u32_to_i64, u64_to_i64, usize_to_i64,
 };
-use crate::fts::{extract_search_terms, format_fts5_query, matches_all_terms_ignore_ascii_case};
+use crate::fts::{
+    extract_search_terms, format_fts5_query, matches_all_lowercase_terms,
+    matches_all_terms_ignore_ascii_case, partition_search_terms,
+};
 use crate::migration::{initialize_connection, read_user_version};
 
 const EXPERIMENT_COLUMNS: &str = "\
@@ -29,6 +32,9 @@ const EXPERIMENT_COLUMNS: &str = "\
 const LOG_CHUNK_COLUMNS: &str = "\
     chunk_id, exp_id, stream, seq, raw_bytes, compacted_bytes, raw_line_count, \
     compacted_line_count, has_fatal_trace, content_text, artifact_ref, created_at_ms";
+
+const MAX_SQL_EXCLUDED_IDS: usize = 512;
+const MAX_SQL_ASCII_TERM_PREDICATES: usize = 256;
 
 pub struct SqliteExperimentStore {
     conn: Mutex<Connection>,
@@ -534,14 +540,12 @@ impl ExperimentStore for SqliteExperimentStore {
         }
 
         let fts_keys: Vec<(u64, i64)> = chunks.iter().map(|c| (c.seq, c.chunk_id)).collect();
-        let fts_chunk_ids: HashSet<i64> = chunks.iter().map(|c| c.chunk_id).collect();
         let fallback_params = FallbackSearchParams {
             exp_id,
             stream: stream_str,
             after_seq: after_seq_i64,
             terms: &terms,
             fts_keys: &fts_keys,
-            fts_chunk_ids: &fts_chunk_ids,
             limit: limit_usize,
         };
         let fallback_hits = search_logs_substring_fallback(&conn, &fallback_params)?;
@@ -940,32 +944,118 @@ struct FallbackSearchParams<'a> {
     after_seq: Option<i64>,
     terms: &'a [String],
     fts_keys: &'a [(u64, i64)],
-    fts_chunk_ids: &'a HashSet<i64>,
     limit: usize,
+}
+
+struct FallbackSqlPlan {
+    sql: String,
+    bound_values: Vec<Value>,
+    exclude_fts_in_sql: bool,
+    rust_ascii_terms: Vec<String>,
+    rust_unicode_terms: Vec<String>,
+}
+
+fn build_fallback_sql_plan(
+    params_in: &FallbackSearchParams<'_>,
+) -> Result<FallbackSqlPlan, CoreError> {
+    let mut partitioned = partition_search_terms(params_in.terms);
+    let rust_ascii_terms = if partitioned.ascii_lower.len() > MAX_SQL_ASCII_TERM_PREDICATES {
+        partitioned
+            .ascii_lower
+            .split_off(MAX_SQL_ASCII_TERM_PREDICATES)
+    } else {
+        Vec::new()
+    };
+    let sql_ascii_terms = partitioned.ascii_lower;
+    let rust_unicode_terms = partitioned.unicode_lower;
+
+    let exclude_fts_in_sql =
+        !params_in.fts_keys.is_empty() && params_in.fts_keys.len() <= MAX_SQL_EXCLUDED_IDS;
+    let needs_rust_text_filter = !rust_ascii_terms.is_empty() || !rust_unicode_terms.is_empty();
+    let can_push_sql_limit =
+        !needs_rust_text_filter && (params_in.fts_keys.is_empty() || exclude_fts_in_sql);
+
+    let mut sql = format!(
+        "SELECT {LOG_CHUNK_COLUMNS} \
+         FROM log_chunks \
+         WHERE exp_id = ?1"
+    );
+    let excluded_capacity = if exclude_fts_in_sql {
+        params_in.fts_keys.len()
+    } else {
+        0
+    };
+    let mut bound_values = Vec::with_capacity(4 + sql_ascii_terms.len() + excluded_capacity);
+    bound_values.push(Value::Text(params_in.exp_id.as_str().to_owned()));
+
+    if let Some(stream) = params_in.stream {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" AND stream = ?{idx}"));
+        bound_values.push(Value::Text(stream.to_owned()));
+    }
+
+    if let Some(after_seq) = params_in.after_seq {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" AND seq > ?{idx}"));
+        bound_values.push(Value::Integer(after_seq));
+    }
+
+    if exclude_fts_in_sql {
+        sql.push_str(" AND chunk_id NOT IN (");
+        for (offset, &(_, chunk_id)) in params_in.fts_keys.iter().enumerate() {
+            if offset > 0 {
+                sql.push_str(", ");
+            }
+            let idx = bound_values.len() + 1;
+            sql.push_str(&format!("?{idx}"));
+            bound_values.push(Value::Integer(chunk_id));
+        }
+        sql.push(')');
+    }
+
+    for ascii_term in sql_ascii_terms {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" AND instr(lower(content_text), ?{idx}) > 0"));
+        bound_values.push(Value::Text(ascii_term));
+    }
+
+    sql.push_str(" ORDER BY seq ASC, chunk_id ASC");
+
+    if can_push_sql_limit {
+        let limit_i64 = usize_to_i64("search_logs_substring_fallback.limit", params_in.limit)?;
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(" LIMIT ?{idx}"));
+        bound_values.push(Value::Integer(limit_i64));
+    }
+    sql.push(';');
+
+    Ok(FallbackSqlPlan {
+        sql,
+        bound_values,
+        exclude_fts_in_sql,
+        rust_ascii_terms,
+        rust_unicode_terms,
+    })
 }
 
 fn search_logs_substring_fallback(
     conn: &Connection,
     params_in: &FallbackSearchParams<'_>,
 ) -> Result<Vec<LogChunkRecord>, CoreError> {
-    let sql = format!(
-        "SELECT {LOG_CHUNK_COLUMNS} \
-         FROM log_chunks \
-         WHERE exp_id = ?1 \
-           AND (?2 IS NULL OR stream = ?2) \
-           AND (?3 IS NULL OR seq > ?3) \
-         ORDER BY seq ASC, chunk_id ASC;"
-    );
+    if params_in.limit == 0 || params_in.terms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let plan = build_fallback_sql_plan(params_in)?;
+    let needs_rust_text_filter =
+        !plan.rust_ascii_terms.is_empty() || !plan.rust_unicode_terms.is_empty();
+
     let mut stmt = conn
-        .prepare(&sql)
+        .prepare(&plan.sql)
         .map_err(|err| sqlite_err("prepare search_logs_substring_fallback", err))?;
 
     let mut rows = stmt
-        .query(params![
-            params_in.exp_id.as_str(),
-            params_in.stream,
-            params_in.after_seq,
-        ])
+        .query(params_from_iter(plan.bound_values.iter()))
         .map_err(|err| sqlite_err("query search_logs_substring_fallback", err))?;
 
     let mut fallback_hits = Vec::new();
@@ -978,13 +1068,13 @@ fn search_logs_substring_fallback(
         let chunk_id: i64 = row
             .get(0)
             .map_err(|err| sqlite_err("decode fallback log_chunks.chunk_id", err))?;
-        if params_in.fts_chunk_ids.contains(&chunk_id) {
-            continue;
-        }
         let seq_raw: i64 = row
             .get(3)
             .map_err(|err| sqlite_err("decode fallback log_chunks.seq", err))?;
         let seq = i64_to_u64("log_chunks.seq", seq_raw)?;
+        if !plan.exclude_fts_in_sql && params_in.fts_keys.binary_search(&(seq, chunk_id)).is_ok() {
+            continue;
+        }
 
         while let Some(&fts_key) = params_in.fts_keys.get(fts_passed) {
             if fts_key < (seq, chunk_id) {
@@ -997,17 +1087,28 @@ fn search_logs_substring_fallback(
             break;
         }
 
-        let content_text = row
-            .get_ref(9)
-            .map_err(|err| sqlite_err("read fallback log_chunks.content_text", err))?
-            .as_str()
-            .map_err(|err| corrupted_row("log_chunks.content_text", err.to_string()))?;
+        if needs_rust_text_filter {
+            let content_text = row
+                .get_ref(9)
+                .map_err(|err| sqlite_err("read fallback log_chunks.content_text", err))?
+                .as_str()
+                .map_err(|err| corrupted_row("log_chunks.content_text", err.to_string()))?;
 
-        if matches_all_terms_ignore_ascii_case(content_text, params_in.terms) {
-            fallback_hits.push(decode_log_chunk(row)?);
-            if fts_passed + fallback_hits.len() >= params_in.limit {
-                break;
+            if !plan.rust_ascii_terms.is_empty()
+                && !matches_all_terms_ignore_ascii_case(content_text, &plan.rust_ascii_terms)
+            {
+                continue;
             }
+            if !plan.rust_unicode_terms.is_empty()
+                && !matches_all_lowercase_terms(content_text, &plan.rust_unicode_terms)
+            {
+                continue;
+            }
+        }
+
+        fallback_hits.push(decode_log_chunk(row)?);
+        if fts_passed + fallback_hits.len() >= params_in.limit {
+            break;
         }
     }
 
@@ -1605,6 +1706,168 @@ mod tests {
             .get_experiment(&exp.exp_id)?
             .ok_or("expected timed_out experiment")?;
         assert_eq!(reloaded.status, ExperimentStatus::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_sql_plan_pushes_ascii_terms_exclusions_limit_and_uses_index()
+    -> Result<(), Box<dyn Error>> {
+        use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
+        use siftrun_core::ExperimentId;
+
+        use super::{FallbackSearchParams, build_fallback_sql_plan};
+        use crate::fts::extract_search_terms;
+
+        let exp_id = ExperimentId::new("exp_plan")?;
+        let fts_keys = vec![(2u64, 11i64), (5u64, 29i64)];
+        let ascii_terms = extract_search_terms("NCCL timeout");
+        let ascii_plan = build_fallback_sql_plan(&FallbackSearchParams {
+            exp_id: &exp_id,
+            stream: Some("stderr"),
+            after_seq: Some(1),
+            terms: &ascii_terms,
+            fts_keys: &fts_keys,
+            limit: 5,
+        })?;
+        assert!(ascii_plan.exclude_fts_in_sql);
+        assert!(ascii_plan.rust_ascii_terms.is_empty());
+        assert!(ascii_plan.rust_unicode_terms.is_empty());
+        assert!(ascii_plan.sql.contains("AND stream = ?2"));
+        assert!(ascii_plan.sql.contains("AND seq > ?3"));
+        assert!(ascii_plan.sql.contains("AND chunk_id NOT IN (?4, ?5)"));
+        assert!(
+            ascii_plan
+                .sql
+                .contains("AND instr(lower(content_text), ?6) > 0")
+        );
+        assert!(
+            ascii_plan
+                .sql
+                .contains("AND instr(lower(content_text), ?7) > 0")
+        );
+        assert!(
+            ascii_plan
+                .sql
+                .contains("ORDER BY seq ASC, chunk_id ASC LIMIT ?8;")
+        );
+        assert_eq!(
+            ascii_plan.bound_values,
+            vec![
+                Value::Text("exp_plan".to_owned()),
+                Value::Text("stderr".to_owned()),
+                Value::Integer(1),
+                Value::Integer(11),
+                Value::Integer(29),
+                Value::Text("timeout".to_owned()),
+                Value::Text("nccl".to_owned()),
+                Value::Integer(5),
+            ]
+        );
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        {
+            let conn = store.lock_conn()?;
+            let explain_stream_sql = format!("EXPLAIN QUERY PLAN {}", ascii_plan.sql);
+            let mut stmt = conn.prepare(&explain_stream_sql)?;
+            let mut rows = stmt.query(params_from_iter(ascii_plan.bound_values.iter()))?;
+            let mut details = Vec::new();
+            while let Some(row) = rows.next()? {
+                let detail: String = row.get(3)?;
+                details.push(detail);
+            }
+            let combined = details.join(" | ");
+            assert!(
+                combined.contains("USING INDEX"),
+                "expected index scan with stream filter, got: {combined}"
+            );
+            assert!(
+                !combined.contains("TEMP B-TREE"),
+                "expected no temp B-tree sort with stream filter, got: {combined}"
+            );
+
+            let all_streams_plan = build_fallback_sql_plan(&FallbackSearchParams {
+                exp_id: &exp_id,
+                stream: None,
+                after_seq: Some(1),
+                terms: &ascii_terms,
+                fts_keys: &fts_keys,
+                limit: 5,
+            })?;
+            let explain_all_sql = format!("EXPLAIN QUERY PLAN {}", all_streams_plan.sql);
+            let mut stmt_all = conn.prepare(&explain_all_sql)?;
+            let mut rows_all =
+                stmt_all.query(params_from_iter(all_streams_plan.bound_values.iter()))?;
+            let mut details_all = Vec::new();
+            while let Some(row) = rows_all.next()? {
+                let detail: String = row.get(3)?;
+                details_all.push(detail);
+            }
+            let combined_all = details_all.join(" | ");
+            assert!(
+                combined_all.contains("idx_log_chunks_exp_seq"),
+                "expected index scan on idx_log_chunks_exp_seq, got: {combined_all}"
+            );
+            assert!(
+                !combined_all.contains("TEMP B-TREE"),
+                "expected no temp B-tree sort without stream filter, got: {combined_all}"
+            );
+        }
+
+        let mixed_terms = extract_search_terms("NCCL 进度");
+        let mixed_plan = build_fallback_sql_plan(&FallbackSearchParams {
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: None,
+            terms: &mixed_terms,
+            fts_keys: &[],
+            limit: 5,
+        })?;
+        assert!(!mixed_plan.exclude_fts_in_sql);
+        assert!(mixed_plan.rust_ascii_terms.is_empty());
+        assert_eq!(mixed_plan.rust_unicode_terms, vec!["进度".to_owned()]);
+        assert!(
+            mixed_plan
+                .sql
+                .contains("AND instr(lower(content_text), ?2) > 0")
+        );
+        assert!(!mixed_plan.sql.contains("LIMIT"));
+        assert!(!mixed_plan.sql.contains("NOT IN"));
+        assert!(!mixed_plan.sql.contains("进度"));
+
+        let injection_terms = extract_search_terms("O'Reilly 100% layer_3 a*b");
+        let injection_plan = build_fallback_sql_plan(&FallbackSearchParams {
+            exp_id: &exp_id,
+            stream: None,
+            after_seq: None,
+            terms: &injection_terms,
+            fts_keys: &[],
+            limit: 10,
+        })?;
+        assert!(!injection_plan.sql.contains("o'reilly"));
+        assert!(!injection_plan.sql.contains("100%"));
+        assert!(!injection_plan.sql.contains("layer_3"));
+        assert!(!injection_plan.sql.contains("a*b"));
+        assert!(
+            injection_plan
+                .bound_values
+                .contains(&Value::Text("o'reilly".to_owned()))
+        );
+        assert!(
+            injection_plan
+                .bound_values
+                .contains(&Value::Text("100%".to_owned()))
+        );
+        assert!(
+            injection_plan
+                .bound_values
+                .contains(&Value::Text("layer_3".to_owned()))
+        );
+        assert!(
+            injection_plan
+                .bound_values
+                .contains(&Value::Text("a*b".to_owned()))
+        );
         Ok(())
     }
 }
