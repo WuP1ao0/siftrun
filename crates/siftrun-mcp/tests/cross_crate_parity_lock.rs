@@ -680,6 +680,50 @@ fn positive_fatal_corpus() -> Vec<PositiveFatalCase> {
             fatal_payload: "No matching distribution found for flash-attn==9.9.9",
             expected_sentinels: &["No matching distribution found for flash-attn==9.9.9"],
         },
+        PositiveFatalCase {
+            case_id: "c28_slurm_preempt_cancelled",
+            stream: LogStream::Stderr,
+            fatal_payload: "slurmstepd: error: *** JOB 98123 ON gpu04 CANCELLED AT 2026-12-31T09:10:00 DUE TO PREEMPTION ***",
+            expected_sentinels: &["DUE TO PREEMPTION"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_slurm_node_failure",
+            stream: LogStream::Stderr,
+            fatal_payload: "srun: error: node07: task 0: *** JOB 98124 CANCELLED DUE TO NODE FAILURE ***",
+            expected_sentinels: &["DUE TO NODE FAILURE"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_onnxruntime_cuda_oom",
+            stream: LogStream::Stderr,
+            fatal_payload: "[E:onnxruntime:Default, cuda_call.cc:118] CUDA failure 2: out of memory",
+            expected_sentinels: &[
+                "[E:onnxruntime:Default, cuda_call.cc:118] CUDA failure 2: out of memory",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c28_npm_err_eresolve",
+            stream: LogStream::Stderr,
+            fatal_payload: "npm ERR! code ERESOLVE",
+            expected_sentinels: &["npm ERR! code ERESOLVE"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_npm_error_e404",
+            stream: LogStream::Stderr,
+            fatal_payload: "npm error code E404",
+            expected_sentinels: &["npm error code E404"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_dns_name_resolution_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "urllib3.exceptions.NameResolutionError: Temporary failure in name resolution",
+            expected_sentinels: &["Temporary failure in name resolution"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_errno30_read_only_fs",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 30] Read-only file system: '/mnt/ckpt/model.pt'",
+            expected_sentinels: &["Read-only file system"],
+        },
     ]
 }
 
@@ -809,6 +853,41 @@ fn negative_benign_corpus() -> Vec<NegativeBenignCase> {
             case_id: "c26_malloc_stats_ok_antifp",
             stream: LogStream::Stdout,
             payload: "malloc stats ok: 128 MB active",
+        },
+        NegativeBenignCase {
+            case_id: "c28_slurmstepd_info_started_antifp",
+            stream: LogStream::Stdout,
+            payload: "slurmstepd: info: job step 98123.0 started",
+        },
+        NegativeBenignCase {
+            case_id: "c28_preemption_policy_antifp",
+            stream: LogStream::Stdout,
+            payload: "preemption policy configured",
+        },
+        NegativeBenignCase {
+            case_id: "c28_node_failure_monitor_antifp",
+            stream: LogStream::Stdout,
+            payload: "node failure monitor ready",
+        },
+        NegativeBenignCase {
+            case_id: "c28_onnxruntime_info_ready_antifp",
+            stream: LogStream::Stdout,
+            payload: "[I:onnxruntime:Default] session ready",
+        },
+        NegativeBenignCase {
+            case_id: "c28_npm_error_count_zero_antifp",
+            stream: LogStream::Stdout,
+            payload: "npm error_count=0",
+        },
+        NegativeBenignCase {
+            case_id: "c28_name_resolution_cached_antifp",
+            stream: LogStream::Stdout,
+            payload: "name resolution cached",
+        },
+        NegativeBenignCase {
+            case_id: "c28_read_only_mode_enabled_antifp",
+            stream: LogStream::Stdout,
+            payload: "read-only mode enabled",
         },
     ]
 }
@@ -3155,4 +3234,532 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
     })??;
 
     Ok(())
+}
+
+fn assert_c28_fatal_parity_batch(
+    label: &str,
+    base_ts: i64,
+    positives: &[PositiveFatalCase],
+    negatives: &[NegativeBenignCase],
+) -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new(label)?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    for (idx, case) in positives.iter().enumerate() {
+        let raw = build_padded_fatal_chunk(case.fatal_payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            processed.has_fatal_trace,
+            "DeterministicLogProcessor missed Cycle 28 fatal case '{}'",
+            case.case_id
+        );
+        assert!(
+            processed.compacted_line_count >= 45,
+            "Cycle 28 fatal case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_pos_{idx:02}"),
+            case.case_id,
+            base_ts + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 100 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_pos_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 28 summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(
+            parsed.status,
+            EnvelopeStatus::Ok,
+            "summary query failed for Cycle 28 case '{}'",
+            case.case_id
+        );
+        let summary = parsed
+            .data
+            .ok_or_else(|| format!("missing summary data for Cycle 28 case '{}'", case.case_id))?;
+        assert!(
+            summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace was false for Cycle 28 case '{}'",
+            case.case_id
+        );
+        for &sentinel in case.expected_sentinels {
+            assert!(
+                summary
+                    .log_lines
+                    .iter()
+                    .any(|line| line.text.contains(sentinel)),
+                "split-brain drift on Cycle 28 case '{}': expected sentinel {:?} in summary.log_lines={:?}",
+                case.case_id,
+                sentinel,
+                summary.log_lines
+            );
+        }
+    }
+
+    for (idx, case) in negatives.iter().enumerate() {
+        let raw = build_padded_negative_chunk(case.payload);
+        let processed = processor.process_chunk(case.stream, raw.as_bytes());
+        assert!(
+            !processed.has_fatal_trace,
+            "DeterministicLogProcessor false-positived Cycle 28 benign case '{}': {:?}",
+            case.case_id, case.payload
+        );
+        assert!(
+            processed.compacted_line_count >= 36,
+            "Cycle 28 benign case '{}' unexpectedly folded teardown lines: compacted_line_count={}",
+            case.case_id,
+            processed.compacted_line_count
+        );
+
+        let exp_id = register_experiment(
+            &store,
+            &format!("exp_{label}_neg_{idx:02}"),
+            case.case_id,
+            base_ts + 500 + i64::try_from(idx)?,
+        )?;
+        persist_processed_chunk(
+            &store,
+            &exp_id,
+            1,
+            base_ts + 600 + i64::try_from(idx)?,
+            &processed,
+        )?;
+
+        let bounded = worker.query_log_and_metrics_json(
+            RequestId::new(format!("req_{label}_neg_{idx:02}"))?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(12),
+            },
+        );
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Cycle 28 anti-FP summary exceeded {MAX_ENVELOPE_BYTES} B for '{}': {} B",
+            case.case_id,
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        let summary = parsed.data.ok_or_else(|| {
+            format!(
+                "missing summary data for Cycle 28 benign case '{}'",
+                case.case_id
+            )
+        })?;
+        assert!(
+            !summary.compression.has_fatal_trace,
+            "summary.compression.has_fatal_trace false-positived Cycle 28 benign case '{}'",
+            case.case_id
+        );
+        assert!(
+            summary
+                .log_lines
+                .iter()
+                .all(|line| !line.text.contains(case.payload)),
+            "summary.rs promoted Cycle 28 benign case '{}' as fatal ahead of teardown lines: {:?}",
+            case.case_id,
+            summary.log_lines
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c28_iou_range_metrics_zero_corruption_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c28_iou_range")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let raw = concat!(
+        "mAP@0.5:0.95: 0.412\n",
+        "AP@0.50:0.95 = 42.3\n",
+        "mAP@0.50:0.95: 51.4%\n",
+        "AR@0.5:0.95 = 0.628\n",
+        "user@host:22\n",
+        "root@10.0.0.1:22\n",
+        "12:34:56 INFO evaluation finished cleanly\n",
+    );
+
+    let processed = processor.process_chunk(LogStream::Stdout, raw.as_bytes());
+    assert!(!processed.has_fatal_trace);
+    assert_eq!(
+        processed.extracted_metrics.len(),
+        4,
+        "expected exact 4 Cycle 28 IoU-range metrics, got: {:?}",
+        processed.extracted_metrics
+    );
+
+    let expected: [(&str, f64, Option<&str>); 4] = [
+        ("map@0.5:0.95", 0.412, None),
+        ("ap@0.50:0.95", 42.3, None),
+        ("map@0.50:0.95", 51.4, Some("%")),
+        ("ar@0.5:0.95", 0.628, None),
+    ];
+    for (name, val, unit) in expected {
+        let metric = processed
+            .extracted_metrics
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("missing Cycle 28 IoU-range metric '{name}'"))?;
+        assert_eq!(
+            metric.unit.as_deref(),
+            unit,
+            "unexpected unit for Cycle 28 IoU-range metric '{name}'"
+        );
+        assert!(
+            approx_eq(metric.value_f64.ok_or("missing finite value")?, val, 1e-6),
+            "unexpected value for Cycle 28 IoU-range metric '{name}': {:?}",
+            metric.value_f64
+        );
+    }
+
+    let corrupted_keys = ["map@0.5", "ap@0.50", "map@0.50", "ar@0.5"];
+    for corrupted in corrupted_keys {
+        assert!(
+            !processed
+                .extracted_metrics
+                .iter()
+                .any(|m| m.name == corrupted),
+            "unexpected corrupted 0.95 key '{corrupted}' in extracted metrics: {:?}",
+            processed.extracted_metrics
+        );
+    }
+    assert!(
+        processed
+            .extracted_metrics
+            .iter()
+            .all(|m| m.value_f64.is_none_or(|v| !approx_eq(v, 0.95, 1e-6))),
+        "unexpected 0.95 value corruption in extracted metrics: {:?}",
+        processed.extracted_metrics
+    );
+
+    let exp_id = register_experiment(&store, "exp_c28_iou_range", "c28_iou_range", 90_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 90_001, &processed)?;
+    store.record_metrics(&exp_id, 1, 90_001, &processed.extracted_metrics)?;
+
+    let store_metrics = store.query_metrics(&MetricQuery {
+        exp_id: exp_id.clone(),
+        names: None,
+        limit: 20,
+    })?;
+    assert_eq!(store_metrics.len(), 4);
+
+    let bounded = worker.query_log_and_metrics_json(
+        RequestId::new("req_c28_iou_range_metrics")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(
+        bounded.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 28 IoU-range metrics response exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded.len()
+    );
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed
+        .data
+        .ok_or("missing Cycle 28 IoU-range metrics data")?;
+    assert_eq!(
+        data.metrics.len(),
+        4,
+        "expected exact 4 persisted Cycle 28 IoU-range metrics, got: {:?}",
+        data.metrics
+    );
+    for (name, val, unit) in expected {
+        assert!(
+            data.metrics.iter().any(|m| {
+                m.name == name
+                    && m.unit.as_deref() == unit
+                    && m.value_f64.is_some_and(|v| approx_eq(v, val, 1e-6))
+            }),
+            "Cycle 28 IoU-range metric '{name}' missing from WorkerRuntime query: {:?}",
+            data.metrics
+        );
+    }
+    for corrupted in corrupted_keys {
+        assert!(
+            !data.metrics.iter().any(|m| m.name == corrupted),
+            "corrupted 0.95 key '{corrupted}' leaked into WorkerRuntime metrics: {:?}",
+            data.metrics
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c28_hf_banner_hygiene_and_peft_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("c28_hf_banner")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let worker = make_worker(ws.path(), store.clone())?;
+    let processor = DeterministicLogProcessor::new();
+
+    let raw = concat!(
+        "[INFO|trainer.py:2128] 2026-12-31 09:10:05,240 >> ***** Running training *****\n",
+        "[INFO|trainer.py:2129] 2026-12-31 09:10:05,241 >>   Num examples = 52,002\n",
+        "[INFO|trainer.py:2130] 2026-12-31 09:10:05,242 >>   Num Epochs = 3\n",
+        "[INFO|trainer.py:2131] 2026-12-31 09:10:05,243 >>   Instantaneous batch size per device = 4\n",
+        "[INFO|trainer.py:2132] 2026-12-31 09:10:05,244 >>   Total train batch size (w. parallel, distributed & accumulation) = 32\n",
+        "[INFO|trainer.py:2133] 2026-12-31 09:10:05,245 >>   Gradient Accumulation steps = 8\n",
+        "[INFO|trainer.py:2134] 2026-12-31 09:10:05,246 >>   Total optimization steps = 4,875\n",
+        "[INFO|trainer.py:2135] 2026-12-31 09:10:05,247 >>   Number of trainable parameters = 6,815,744\n",
+        "  Num examples = 52,002\n",
+        "  Num Epochs = 3\n",
+        "  Instantaneous batch size per device = 4\n",
+        "  Total train batch size (w. parallel, distributed & accumulation) = 32\n",
+        "  Gradient Accumulation steps = 8\n",
+        "  Total optimization steps = 4,875\n",
+        "  Number of trainable parameters = 6,815,744\n",
+        "trainable params: 4,194,304 || all params: 6,742,609,920 || trainable%: 0.58%\n",
+        "{'loss': 0.412, 'eval_f1': 0.894, 'learning_rate': 5e-5}\n",
+    );
+
+    let processed = processor.process_chunk(LogStream::Stdout, raw.as_bytes());
+    assert!(!processed.has_fatal_trace);
+
+    let forbidden = [
+        "examples",
+        "steps",
+        "parameters",
+        "batch_size",
+        "size",
+        "trainable_parameters",
+        "num_examples",
+        "num_epochs",
+        "gradient_accumulation_steps",
+        "total_optimization_steps",
+    ];
+    for bogus in forbidden {
+        assert!(
+            !processed.extracted_metrics.iter().any(|m| m.name == bogus),
+            "HF Trainer startup banner leaked bogus metric '{bogus}': {:?}",
+            processed.extracted_metrics
+        );
+    }
+
+    let expected: [(&str, f64, Option<&str>, f64); 6] = [
+        ("loss", 0.412, None, 1e-6),
+        ("eval_f1", 0.894, None, 1e-6),
+        ("learning_rate", 5e-5, None, 1e-10),
+        ("trainable_params", 4_194_304.0, None, 1e-6),
+        ("all_params", 6_742_609_920.0, None, 1e-3),
+        ("trainable_pct", 0.58, Some("%"), 1e-6),
+    ];
+    assert_eq!(
+        processed.extracted_metrics.len(),
+        expected.len(),
+        "unexpected metric count in Cycle 28 HF banner hygiene test: {:?}",
+        processed.extracted_metrics
+    );
+    for (name, val, unit, tol) in expected {
+        let metric = processed
+            .extracted_metrics
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("missing expected Cycle 28 metric '{name}'"))?;
+        assert_eq!(
+            metric.unit.as_deref(),
+            unit,
+            "unexpected unit for Cycle 28 metric '{name}'"
+        );
+        assert!(
+            approx_eq(metric.value_f64.ok_or("missing finite value")?, val, tol),
+            "unexpected value for Cycle 28 metric '{name}': {:?}",
+            metric.value_f64
+        );
+    }
+
+    let exp_id = register_experiment(&store, "exp_c28_hf_banner", "c28_hf_banner", 91_000)?;
+    persist_processed_chunk(&store, &exp_id, 1, 91_001, &processed)?;
+    store.record_metrics(&exp_id, 1, 91_001, &processed.extracted_metrics)?;
+
+    let bounded = worker.query_log_and_metrics_json(
+        RequestId::new("req_c28_hf_banner_metrics")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(
+        bounded.len() <= MAX_ENVELOPE_BYTES,
+        "Cycle 28 HF banner metrics response exceeded {MAX_ENVELOPE_BYTES} B: {} B",
+        bounded.len()
+    );
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    let data = parsed
+        .data
+        .ok_or("missing Cycle 28 HF banner metrics data")?;
+    assert_eq!(
+        data.metrics.len(),
+        expected.len(),
+        "unexpected persisted metric count in WorkerRuntime: {:?}",
+        data.metrics
+    );
+    for (name, val, unit, tol) in expected {
+        assert!(
+            data.metrics.iter().any(|m| {
+                m.name == name
+                    && m.unit.as_deref() == unit
+                    && m.value_f64.is_some_and(|v| approx_eq(v, val, tol))
+            }),
+            "Cycle 28 metric '{name}' missing from WorkerRuntime query: {:?}",
+            data.metrics
+        );
+    }
+    for bogus in forbidden {
+        assert!(
+            !data.metrics.iter().any(|m| m.name == bogus),
+            "bogus HF banner metric '{bogus}' leaked into WorkerRuntime query: {:?}",
+            data.metrics
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c28_slurm_preempt_and_node_failure_parity_lock() -> Result<(), Box<dyn Error>> {
+    let positives = [
+        PositiveFatalCase {
+            case_id: "c28_slurm_preempt_job_cancelled",
+            stream: LogStream::Stderr,
+            fatal_payload: "slurmstepd: error: *** JOB 98123 ON gpu04 CANCELLED AT 2026-12-31T09:10:00 DUE TO PREEMPTION ***",
+            expected_sentinels: &["DUE TO PREEMPTION"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_slurm_node_failure_job_cancelled",
+            stream: LogStream::Stderr,
+            fatal_payload: "srun: error: node07: task 0: *** JOB 98124 CANCELLED DUE TO NODE FAILURE ***",
+            expected_sentinels: &["DUE TO NODE FAILURE"],
+        },
+    ];
+    let negatives = [
+        NegativeBenignCase {
+            case_id: "c28_slurmstepd_info_started",
+            stream: LogStream::Stdout,
+            payload: "slurmstepd: info: job step 98123.0 started",
+        },
+        NegativeBenignCase {
+            case_id: "c28_preemption_policy_configured",
+            stream: LogStream::Stdout,
+            payload: "preemption policy configured",
+        },
+        NegativeBenignCase {
+            case_id: "c28_node_failure_monitor_ready",
+            stream: LogStream::Stdout,
+            payload: "node failure monitor ready",
+        },
+    ];
+    assert_c28_fatal_parity_batch("c28_slurm_preempt", 92_000, &positives, &negatives)
+}
+
+#[test]
+fn c28_onnx_npm_fs_fatal_parity_lock() -> Result<(), Box<dyn Error>> {
+    let positives = [
+        PositiveFatalCase {
+            case_id: "c28_onnxruntime_cuda_oom",
+            stream: LogStream::Stderr,
+            fatal_payload: "[E:onnxruntime:Default, cuda_call.cc:118] CUDA failure 2: out of memory",
+            expected_sentinels: &[
+                "[E:onnxruntime:Default, cuda_call.cc:118] CUDA failure 2: out of memory",
+            ],
+        },
+        PositiveFatalCase {
+            case_id: "c28_npm_err_eresolve",
+            stream: LogStream::Stderr,
+            fatal_payload: "npm ERR! code ERESOLVE",
+            expected_sentinels: &["npm ERR! code ERESOLVE"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_npm_error_e404",
+            stream: LogStream::Stderr,
+            fatal_payload: "npm error code E404",
+            expected_sentinels: &["npm error code E404"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_dns_name_resolution_error",
+            stream: LogStream::Stderr,
+            fatal_payload: "urllib3.exceptions.NameResolutionError: Temporary failure in name resolution",
+            expected_sentinels: &["Temporary failure in name resolution"],
+        },
+        PositiveFatalCase {
+            case_id: "c28_errno30_read_only_fs",
+            stream: LogStream::Stderr,
+            fatal_payload: "OSError: [Errno 30] Read-only file system: '/mnt/ckpt/model.pt'",
+            expected_sentinels: &["Read-only file system"],
+        },
+    ];
+    let negatives = [
+        NegativeBenignCase {
+            case_id: "c28_onnxruntime_info_session_ready",
+            stream: LogStream::Stdout,
+            payload: "[I:onnxruntime:Default] session ready",
+        },
+        NegativeBenignCase {
+            case_id: "c28_npm_error_count_zero",
+            stream: LogStream::Stdout,
+            payload: "npm error_count=0",
+        },
+        NegativeBenignCase {
+            case_id: "c28_name_resolution_cached",
+            stream: LogStream::Stdout,
+            payload: "name resolution cached",
+        },
+        NegativeBenignCase {
+            case_id: "c28_read_only_mode_enabled",
+            stream: LogStream::Stdout,
+            payload: "read-only mode enabled",
+        },
+    ];
+    assert_c28_fatal_parity_batch("c28_onnx_npm_fs", 93_000, &positives, &negatives)
 }
