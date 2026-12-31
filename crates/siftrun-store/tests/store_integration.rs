@@ -1712,3 +1712,303 @@ fn hybrid_search_parameterizes_sql_special_chars_and_wildcards_literally()
     assert_eq!(intact.len(), 8);
     Ok(())
 }
+
+#[test]
+fn query_metrics_returns_latest_window_in_ascending_order_for_500_step_run()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_metrics_window")?;
+    store.ensure_workspace(&ws)?;
+
+    let single_exp = store.create_experiment(&sample_experiment(
+        "ws_metrics_window",
+        "exp_single_500",
+        None,
+        1000,
+    )?)?;
+    let mut single_batch = Vec::with_capacity(500);
+    for step in 1..=500i64 {
+        let loss = 2.0 - (step as f64) * 0.003;
+        single_batch.push(ExtractedMetric::from_f64(
+            "loss",
+            Some(step),
+            Some((step - 1) / 100 + 1),
+            loss,
+            None,
+            false,
+        ));
+    }
+    store.record_metrics(&single_exp.exp_id, 1, 2000, &single_batch)?;
+
+    let latest_50 = store.query_metrics(&MetricQuery {
+        exp_id: single_exp.exp_id.clone(),
+        names: None,
+        limit: 50,
+    })?;
+    assert_eq!(latest_50.len(), 50);
+    let latest_50_steps: Vec<Option<i64>> = latest_50.iter().map(|m| m.step).collect();
+    let expected_451_500: Vec<Option<i64>> = (451..=500).map(Some).collect();
+    assert_eq!(latest_50_steps, expected_451_500);
+    assert!(
+        latest_50
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+
+    let latest_10_loss = store.query_metrics(&MetricQuery {
+        exp_id: single_exp.exp_id.clone(),
+        names: Some(vec!["loss".to_owned()]),
+        limit: 10,
+    })?;
+    assert_eq!(latest_10_loss.len(), 10);
+    let latest_10_steps: Vec<Option<i64>> = latest_10_loss.iter().map(|m| m.step).collect();
+    let expected_491_500: Vec<Option<i64>> = (491..=500).map(Some).collect();
+    assert_eq!(latest_10_steps, expected_491_500);
+    assert!(
+        latest_10_loss
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+
+    let multi_exp = store.create_experiment(&sample_experiment(
+        "ws_metrics_window",
+        "exp_multi_500",
+        None,
+        1100,
+    )?)?;
+    let mut multi_batch = Vec::with_capacity(1000);
+    for step in 1..=500i64 {
+        let epoch = Some((step - 1) / 100 + 1);
+        multi_batch.push(ExtractedMetric::from_f64(
+            "train/loss",
+            Some(step),
+            epoch,
+            1.5 - (step as f64) * 0.002,
+            None,
+            false,
+        ));
+        multi_batch.push(ExtractedMetric::from_f64(
+            "val/acc@1",
+            Some(step),
+            epoch,
+            50.0 + (step as f64) * 0.08,
+            Some("%".to_owned()),
+            false,
+        ));
+    }
+    store.record_metrics(&multi_exp.exp_id, 2, 3000, &multi_batch)?;
+
+    let latest_20_train_loss = store.query_metrics(&MetricQuery {
+        exp_id: multi_exp.exp_id.clone(),
+        names: Some(vec!["train/loss".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(latest_20_train_loss.len(), 20);
+    assert!(latest_20_train_loss.iter().all(|m| m.name == "train/loss"));
+    let expected_481_500: Vec<Option<i64>> = (481..=500).map(Some).collect();
+    assert_eq!(
+        latest_20_train_loss
+            .iter()
+            .map(|m| m.step)
+            .collect::<Vec<_>>(),
+        expected_481_500
+    );
+    assert!(
+        latest_20_train_loss
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+    let final_loss = latest_20_train_loss
+        .last()
+        .ok_or("expected final train/loss metric")?;
+    assert_eq!(final_loss.step, Some(500));
+    assert_eq!(final_loss.value_f64, Some(0.5));
+
+    let latest_10_unfiltered = store.query_metrics(&MetricQuery {
+        exp_id: multi_exp.exp_id.clone(),
+        names: None,
+        limit: 10,
+    })?;
+    assert_eq!(latest_10_unfiltered.len(), 10);
+    let expected_pairs: Vec<(&str, Option<i64>)> = (496..=500)
+        .flat_map(|step| [("train/loss", Some(step)), ("val/acc@1", Some(step))])
+        .collect();
+    let actual_pairs: Vec<(&str, Option<i64>)> = latest_10_unfiltered
+        .iter()
+        .map(|m| (m.name.as_str(), m.step))
+        .collect();
+    assert_eq!(actual_pairs, expected_pairs);
+    assert!(
+        latest_10_unfiltered
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn query_metrics_preserves_short_run_late_anomalies_and_edge_cases() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_metrics_edges")?;
+    store.ensure_workspace(&ws)?;
+
+    let short_exp = store.create_experiment(&sample_experiment(
+        "ws_metrics_edges",
+        "exp_short_run",
+        None,
+        1000,
+    )?)?;
+    let short_metrics = vec![
+        ExtractedMetric::from_f64("loss", Some(1), Some(1), 0.9, None, false),
+        ExtractedMetric::from_f64("acc", Some(1), Some(1), 61.5, Some("%".to_owned()), false),
+        ExtractedMetric::from_f64("loss", Some(2), Some(1), 0.7, None, false),
+        ExtractedMetric::from_f64("acc", Some(2), Some(1), 72.0, Some("%".to_owned()), false),
+        ExtractedMetric::from_f64("loss", Some(3), Some(2), 0.5, None, false),
+    ];
+    store.record_metrics(&short_exp.exp_id, 1, 1500, &short_metrics)?;
+
+    let all_with_headroom = store.query_metrics(&MetricQuery {
+        exp_id: short_exp.exp_id.clone(),
+        names: None,
+        limit: 20,
+    })?;
+    let all_exact_limit = store.query_metrics(&MetricQuery {
+        exp_id: short_exp.exp_id.clone(),
+        names: None,
+        limit: 5,
+    })?;
+    assert_eq!(all_with_headroom, all_exact_limit);
+    assert_eq!(all_with_headroom.len(), 5);
+    assert_eq!(
+        all_with_headroom
+            .iter()
+            .map(|m| (m.name.as_str(), m.step, m.value_f64))
+            .collect::<Vec<_>>(),
+        vec![
+            ("loss", Some(1), Some(0.9)),
+            ("acc", Some(1), Some(61.5)),
+            ("loss", Some(2), Some(0.7)),
+            ("acc", Some(2), Some(72.0)),
+            ("loss", Some(3), Some(0.5)),
+        ]
+    );
+    assert!(
+        all_with_headroom
+            .windows(2)
+            .all(|pair| pair[0].metric_id < pair[1].metric_id)
+    );
+
+    let anomaly_exp = store.create_experiment(&sample_experiment(
+        "ws_metrics_edges",
+        "exp_late_anomaly",
+        None,
+        1200,
+    )?)?;
+    let mut long_metrics = Vec::with_capacity(501);
+    for step in 1..=499i64 {
+        long_metrics.push(ExtractedMetric::from_f64(
+            "loss",
+            Some(step),
+            Some(1),
+            1.0 / (step as f64),
+            None,
+            false,
+        ));
+    }
+    long_metrics.push(ExtractedMetric::from_f64(
+        "loss",
+        Some(500),
+        Some(5),
+        f64::NAN,
+        None,
+        false,
+    ));
+    long_metrics.push(ExtractedMetric::from_f64(
+        "grad_norm",
+        Some(500),
+        Some(5),
+        f64::INFINITY,
+        None,
+        false,
+    ));
+    store.record_metrics(&anomaly_exp.exp_id, 9, 2500, &long_metrics)?;
+
+    let latest_loss = store.query_metrics(&MetricQuery {
+        exp_id: anomaly_exp.exp_id.clone(),
+        names: Some(vec!["loss".to_owned()]),
+        limit: 20,
+    })?;
+    assert_eq!(latest_loss.len(), 20);
+    assert_eq!(latest_loss[0].step, Some(481));
+    assert!(!latest_loss[0].is_anomaly);
+    let final_nan = latest_loss.last().ok_or("expected final NaN loss metric")?;
+    assert_eq!(final_nan.step, Some(500));
+    assert_eq!(final_nan.value_f64, None);
+    assert_eq!(final_nan.special_value, Some(MetricSpecialValue::Nan));
+    assert!(final_nan.is_anomaly);
+
+    let latest_any = store.query_metrics(&MetricQuery {
+        exp_id: anomaly_exp.exp_id.clone(),
+        names: None,
+        limit: 2,
+    })?;
+    assert_eq!(latest_any.len(), 2);
+    assert_eq!(latest_any[0].name, "loss");
+    assert_eq!(latest_any[0].special_value, Some(MetricSpecialValue::Nan));
+    assert!(latest_any[0].is_anomaly);
+    assert_eq!(latest_any[1].name, "grad_norm");
+    assert_eq!(
+        latest_any[1].special_value,
+        Some(MetricSpecialValue::PosInf)
+    );
+    assert!(latest_any[1].is_anomaly);
+
+    let latest_one = store.query_metrics(&MetricQuery {
+        exp_id: anomaly_exp.exp_id.clone(),
+        names: None,
+        limit: 1,
+    })?;
+    assert_eq!(latest_one.len(), 1);
+    assert_eq!(latest_one[0].name, "grad_norm");
+    assert_eq!(latest_one[0].step, Some(500));
+
+    assert!(
+        store
+            .query_metrics(&MetricQuery {
+                exp_id: anomaly_exp.exp_id.clone(),
+                names: None,
+                limit: 0,
+            })?
+            .is_empty()
+    );
+    assert!(
+        store
+            .query_metrics(&MetricQuery {
+                exp_id: anomaly_exp.exp_id.clone(),
+                names: Some(vec!["loss".to_owned()]),
+                limit: 0,
+            })?
+            .is_empty()
+    );
+    assert!(
+        store
+            .query_metrics(&MetricQuery {
+                exp_id: anomaly_exp.exp_id.clone(),
+                names: Some(Vec::new()),
+                limit: 20,
+            })?
+            .is_empty()
+    );
+    assert!(
+        store
+            .query_metrics(&MetricQuery {
+                exp_id: anomaly_exp.exp_id,
+                names: Some(vec!["nonexistent_metric".to_owned()]),
+                limit: 20,
+            })?
+            .is_empty()
+    );
+    Ok(())
+}

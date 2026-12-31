@@ -706,47 +706,14 @@ impl ExperimentStore for SqliteExperimentStore {
             return Ok(Vec::new());
         }
 
+        let plan = build_metrics_sql_plan(query);
         let conn = self.lock_conn()?;
-        let mut bound_values = Vec::new();
-        bound_values.push(Value::Text(query.exp_id.as_str().to_owned()));
-
-        let sql = match &query.names {
-            None => {
-                bound_values.push(Value::Integer(u32_to_i64(query.limit)));
-                "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
-                        unit, is_anomaly, source_seq, recorded_at_ms \
-                 FROM metrics \
-                 WHERE exp_id = ?1 \
-                 ORDER BY metric_id ASC \
-                 LIMIT ?2;"
-                    .to_owned()
-            }
-            Some(names) => {
-                let mut placeholders = Vec::with_capacity(names.len());
-                for (offset, name) in names.iter().enumerate() {
-                    placeholders.push(format!("?{}", offset + 2));
-                    bound_values.push(Value::Text(name.clone()));
-                }
-                let limit_placeholder = names.len() + 2;
-                bound_values.push(Value::Integer(u32_to_i64(query.limit)));
-                format!(
-                    "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
-                            unit, is_anomaly, source_seq, recorded_at_ms \
-                     FROM metrics \
-                     WHERE exp_id = ?1 AND name IN ({}) \
-                     ORDER BY metric_id ASC \
-                     LIMIT ?{limit_placeholder};",
-                    placeholders.join(", ")
-                )
-            }
-        };
-
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare(&plan.sql)
             .map_err(|err| sqlite_err("prepare query_metrics", err))?;
 
         let mut rows = stmt
-            .query(params_from_iter(bound_values.iter()))
+            .query(params_from_iter(plan.bound_values.iter()))
             .map_err(|err| sqlite_err("query metrics", err))?;
 
         let mut out = Vec::new();
@@ -756,6 +723,7 @@ impl ExperimentStore for SqliteExperimentStore {
         {
             out.push(decode_metric_record(row)?);
         }
+        out.reverse();
         Ok(out)
     }
 
@@ -936,6 +904,49 @@ impl ExperimentStore for SqliteExperimentStore {
         }
         Ok(counts)
     }
+}
+
+struct MetricsSqlPlan {
+    sql: String,
+    bound_values: Vec<Value>,
+}
+
+fn build_metrics_sql_plan(query: &MetricQuery) -> MetricsSqlPlan {
+    let mut bound_values = Vec::new();
+    bound_values.push(Value::Text(query.exp_id.as_str().to_owned()));
+
+    let sql = match &query.names {
+        None => {
+            bound_values.push(Value::Integer(u32_to_i64(query.limit)));
+            "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
+                    unit, is_anomaly, source_seq, recorded_at_ms \
+             FROM metrics \
+             WHERE exp_id = ?1 \
+             ORDER BY metric_id DESC \
+             LIMIT ?2;"
+                .to_owned()
+        }
+        Some(names) => {
+            let mut placeholders = Vec::with_capacity(names.len());
+            for (offset, name) in names.iter().enumerate() {
+                placeholders.push(format!("?{}", offset + 2));
+                bound_values.push(Value::Text(name.clone()));
+            }
+            let limit_placeholder = names.len() + 2;
+            bound_values.push(Value::Integer(u32_to_i64(query.limit)));
+            format!(
+                "SELECT metric_id, exp_id, name, step, epoch, value_f64, special_value, \
+                        unit, is_anomaly, source_seq, recorded_at_ms \
+                 FROM metrics \
+                 WHERE exp_id = ?1 AND name IN ({}) \
+                 ORDER BY metric_id DESC \
+                 LIMIT ?{limit_placeholder};",
+                placeholders.join(", ")
+            )
+        }
+    };
+
+    MetricsSqlPlan { sql, bound_values }
 }
 
 struct FallbackSearchParams<'a> {
@@ -1868,6 +1879,66 @@ mod tests {
                 .bound_values
                 .contains(&Value::Text("a*b".to_owned()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn query_metrics_sql_plan_uses_descending_limit_and_index_without_schema_change()
+    -> Result<(), Box<dyn Error>> {
+        use rusqlite::params_from_iter;
+        use siftrun_core::{ExperimentId, MetricQuery};
+
+        use super::build_metrics_sql_plan;
+
+        let exp_id = ExperimentId::new("exp_metrics_plan")?;
+        let unfiltered_plan = build_metrics_sql_plan(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: None,
+            limit: 50,
+        });
+        assert!(
+            unfiltered_plan
+                .sql
+                .contains("ORDER BY metric_id DESC LIMIT ?2;")
+        );
+
+        let filtered_plan = build_metrics_sql_plan(&MetricQuery {
+            exp_id,
+            names: Some(vec!["train/loss".to_owned(), "val/acc@1".to_owned()]),
+            limit: 20,
+        });
+        assert!(
+            filtered_plan
+                .sql
+                .contains("AND name IN (?2, ?3) ORDER BY metric_id DESC LIMIT ?4;")
+        );
+
+        let store = SqliteExperimentStore::open_in_memory()?;
+        {
+            let conn = store.lock_conn()?;
+            let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            assert_eq!(user_version, i64::from(SQLITE_SCHEMA_VERSION));
+
+            for (label, plan) in [("unfiltered", unfiltered_plan), ("filtered", filtered_plan)] {
+                let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+                let mut stmt = conn.prepare(&explain_sql)?;
+                let mut rows = stmt.query(params_from_iter(plan.bound_values.iter()))?;
+                let mut details = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let detail: String = row.get(3)?;
+                    details.push(detail);
+                }
+                let combined = details.join(" | ");
+                assert!(
+                    combined.contains("idx_metrics_exp_name_step"),
+                    "expected {label} query_metrics to use idx_metrics_exp_name_step, got: {combined}"
+                );
+                assert!(
+                    !combined.contains("SCAN metrics"),
+                    "expected {label} query_metrics to avoid full table scan, got: {combined}"
+                );
+            }
+        }
         Ok(())
     }
 }
