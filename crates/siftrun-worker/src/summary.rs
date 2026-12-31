@@ -2305,6 +2305,17 @@ fn is_npm_error_line(trimmed: &str) -> bool {
     false
 }
 
+fn is_python_system_exit_line(trimmed: &str) -> bool {
+    trimmed == "SystemExit" || trimmed.starts_with("SystemExit:")
+}
+
+fn has_glibc_version_not_found(lower: &str) -> bool {
+    (lower.contains("glibcxx_")
+        || lower.contains("version `glibc")
+        || lower.contains("version 'glibc"))
+        && lower.contains("not found")
+}
+
 pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     let (body, _) = strip_rank_prefix(line);
     let trimmed = body.trim();
@@ -2334,6 +2345,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         || is_go_test_fatal_line(trimmed)
         || is_r_bioconductor_fatal_line(trimmed)
         || is_bibtex_or_latexmk_fatal_line(trimmed)
+        || is_python_system_exit_line(trimmed)
     {
         return true;
     }
@@ -2351,6 +2363,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "could not override ",
         "hydra_full_error=1",
         "undefined reference to ",
+        "undefined symbol:",
         "cannot find -l",
         "multiple definition of ",
         "ld returned 1 exit status",
@@ -2363,6 +2376,8 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "cuda out of memory",
         "outofmemoryerror",
         "cuda error:",
+        "an illegal memory access was encountered",
+        "device-side assert triggered",
         "cublas_status_",
         "cudnn_status_",
         "out of memory",
@@ -2370,6 +2385,8 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "oom killed",
         "oom-killer",
         "nccl error",
+        "unhandled system error",
+        "unhandled cuda error",
         "watchdog caught",
         "collective operation timeout",
         "processgroupnccl",
@@ -2437,6 +2454,7 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     }
     if is_cmake_error_line(&lower)
         || is_gnu_make_fatal_line(&lower)
+        || has_glibc_version_not_found(&lower)
         || has_hydra_not_in_struct(&lower)
         || has_hydra_config_load_error(&lower)
         || has_assertion_failed(&lower)

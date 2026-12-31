@@ -12216,3 +12216,216 @@ fn summary_prioritizes_cycle29_os_fatals_and_lander_npm_preempt_parity()
 
     Ok(())
 }
+
+#[test]
+fn summary_prioritizes_cycle30_cuda_abi_nccl_and_systemexit_fatals() -> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 18] = [
+        (
+            "glibcxx_importerror",
+            "ImportError: /lib/x86_64-linux-gnu/libstdc++.so.6: version 'GLIBCXX_3.4.30' not found",
+            "GLIBCXX_3.4.30",
+        ),
+        (
+            "glibcxx_bare_loader",
+            "/lib/x86_64-linux-gnu/libstdc++.so.6: version 'GLIBCXX_3.4.30' not found (required by /opt/venv/lib/torch/_C.so)",
+            "GLIBCXX_3.4.30",
+        ),
+        (
+            "glibc_backtick_loader",
+            "/lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by ./train_worker)",
+            "GLIBC_2.34",
+        ),
+        (
+            "glibc_single_quote_loader",
+            "/lib/x86_64-linux-gnu/libc.so.6: version 'GLIBC_2.34' not found (required by ./train_worker)",
+            "GLIBC_2.34",
+        ),
+        (
+            "undef_symbol_importerror",
+            "ImportError: /opt/venv/lib/torch/_C.so: undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            "undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+        ),
+        (
+            "undef_symbol_bare_loader",
+            "/opt/venv/lib/torch/_C.so: undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+            "undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb",
+        ),
+        (
+            "nccl_unhandled_system",
+            "NCCL WARN Call to connect returned Connection refused, unhandled system error",
+            "unhandled system error",
+        ),
+        (
+            "nccl_unhandled_cuda",
+            "NCCL error: unhandled cuda error",
+            "unhandled cuda error",
+        ),
+        (
+            "nccl_warn_unhandled_cuda",
+            "NCCL WARN Call to cudaMemcpy returned unhandled cuda error",
+            "unhandled cuda error",
+        ),
+        (
+            "cuda_illegal_mem",
+            "CUDA error: an illegal memory access was encountered",
+            "an illegal memory access was encountered",
+        ),
+        (
+            "cuda_illegal_mem_bare",
+            "kernel launch fault: an illegal memory access was encountered",
+            "an illegal memory access was encountered",
+        ),
+        (
+            "cuda_device_assert",
+            "CUDA error: device-side assert triggered",
+            "device-side assert triggered",
+        ),
+        (
+            "cuda_device_assert_bare",
+            "async kernel abort: device-side assert triggered",
+            "device-side assert triggered",
+        ),
+        ("systemexit_code", "SystemExit: 2", "SystemExit: 2"),
+        ("systemexit_bare", "SystemExit", "SystemExit"),
+        (
+            "systemexit_rank0",
+            "[rank0]: SystemExit: 1",
+            "[rank0]: SystemExit: 1",
+        ),
+        (
+            "systemexit_rank_space",
+            "Rank 3: SystemExit: 1",
+            "Rank 3: SystemExit: 1",
+        ),
+        ("systemexit_leading_ws", "   SystemExit: 0", "SystemExit: 0"),
+    ];
+
+    assert!(is_fatal_diagnostic_line("VERSION `GLIBC_2.34' NOT FOUND"));
+    assert!(is_fatal_diagnostic_line(
+        "VERSION 'GLIBCXX_3.4.30' NOT FOUND"
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "UNDEFINED SYMBOL: PyModule_Create2"
+    ));
+    assert!(is_fatal_diagnostic_line("UNHANDLED SYSTEM ERROR"));
+    assert!(is_fatal_diagnostic_line("UNHANDLED CUDA ERROR"));
+    assert!(is_fatal_diagnostic_line(
+        "AN ILLEGAL MEMORY ACCESS WAS ENCOUNTERED"
+    ));
+    assert!(is_fatal_diagnostic_line("DEVICE-SIDE ASSERT TRIGGERED"));
+    assert!(is_fatal_diagnostic_line("[1,0]<stderr>: SystemExit: 1"));
+    assert!(is_fatal_diagnostic_line("[rank0]: SystemExit"));
+
+    for (idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "Cycle 30 fatal case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            for has_fatal_flag in [false, true] {
+                let exp_id = ExperimentId::new(format!(
+                    "exp_c30_{name}_{}_{}",
+                    if stream == LogStream::Stderr {
+                        "err"
+                    } else {
+                        "out"
+                    },
+                    usize::from(has_fatal_flag)
+                ))?;
+                let mut lines: Vec<String> = (0..10u32)
+                    .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                    .collect();
+                lines.push((*fatal_line).to_owned());
+                lines.extend(distinct_teardown_35_lines("INFO teardown"));
+                let chunk = make_chunk_record(
+                    &exp_id,
+                    i64::try_from(idx + 1).unwrap_or(1),
+                    1,
+                    stream,
+                    has_fatal_flag,
+                    format!("{}\n", lines.join("\n")),
+                );
+                let (selected, envelope_bytes) =
+                    assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+                assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+                let joined = selected.join("\n");
+                assert!(
+                    joined.contains(expected_needle),
+                    "Cycle 30 case {name} ({stream:?}, has_fatal={has_fatal_flag}) missing '{expected_needle}' in summary:\n{joined}"
+                );
+            }
+        }
+    }
+
+    let anti_fp_lines = [
+        "GLIBCXX_3.4.30 available",
+        "version 'GLIBC_2.34' verified",
+        "0 undefined symbols",
+        "memory access latency: 12ns",
+        "catching SystemExit cleanly in test harness",
+        "SystemExitHandler initialized",
+        "SystemExitHandler: initialized",
+        "systemexit: 2",
+        "SystemExit 2",
+        "NCCL INFO initialized successfully",
+        "device-side metrics logged",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "Cycle 30 anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c30_v28c_antifp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "Cycle 30 anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    let adversarial_benign = format!(
+        "{}{}{}{}{}{}{}",
+        "GLIBCXX_3.4.30 ".repeat(2048),
+        "version 'GLIBC_2.34' ".repeat(2048),
+        "undefined symbol ".repeat(2048),
+        "unhandled system ".repeat(2048),
+        "an illegal memory access ".repeat(2048),
+        "device-side assert ".repeat(2048),
+        "SystemExitHandler ".repeat(2048)
+    );
+    let started = std::time::Instant::now();
+    assert!(!is_fatal_diagnostic_line(&adversarial_benign));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let adversarial_utf8_fatal = format!(
+        "{}version 'GLIBCXX_3.4.30' not found",
+        "\u{4e2d}\u{6587} ".repeat(8192)
+    );
+    let started_fatal = std::time::Instant::now();
+    assert!(is_fatal_diagnostic_line(&adversarial_utf8_fatal));
+    assert!(started_fatal.elapsed() < Duration::from_secs(2));
+
+    let adversarial_utf8_benign = format!(
+        "{}GLIBCXX_3.4.30 available",
+        "\u{4e2d}\u{6587} ".repeat(8192)
+    );
+    assert!(!is_fatal_diagnostic_line(&adversarial_utf8_benign));
+
+    Ok(())
+}
