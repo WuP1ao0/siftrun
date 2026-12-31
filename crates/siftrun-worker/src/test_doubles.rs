@@ -27,7 +27,8 @@ fn chunk_matches_structured_term(lower: &str, term: &ParsedSearchTerm) -> bool {
         .text
         .chars()
         .any(|ch| !ch.is_alphanumeric() && !ch.is_whitespace());
-    if term.quoted || has_symbol {
+    let has_whitespace = term.text.chars().any(char::is_whitespace);
+    if term.quoted || has_symbol || has_whitespace {
         lower.contains(term.text.as_str())
     } else {
         line_matches_parsed_term(lower, term)

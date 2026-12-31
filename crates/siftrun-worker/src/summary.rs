@@ -2386,6 +2386,14 @@ pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
         "error response from daemon:",
         "oci runtime create failed:",
         "failed to initialize nvml:",
+        "double free or corruption",
+        "malloc(): ",
+        "free(): invalid ",
+        "munmap_chunk(): ",
+        "corrupted size vs. prev_size",
+        "pure virtual method called",
+        "no solution found when resolving dependencies",
+        "no matching distribution found for ",
     ];
     for needle in fatal_substrings {
         if lower.contains(needle) {

@@ -11545,3 +11545,223 @@ fn summary_prioritizes_cycle25_polyglot_and_infra_fatals_over_35_teardown_lines(
 
     Ok(())
 }
+
+#[test]
+fn summary_prioritizes_cycle26_glibc_uv_pip_fatals_over_35_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 10] = [
+        (
+            "glibc_double_free",
+            "double free or corruption (out)",
+            "double free or corruption (out)",
+        ),
+        (
+            "glibc_malloc_corrupted",
+            "malloc(): corrupted top size",
+            "malloc(): corrupted top size",
+        ),
+        (
+            "glibc_free_invalid_ptr",
+            "free(): invalid pointer",
+            "free(): invalid pointer",
+        ),
+        (
+            "glibc_munmap_chunk",
+            "munmap_chunk(): invalid pointer",
+            "munmap_chunk(): invalid pointer",
+        ),
+        (
+            "glibc_corrupted_prev_size",
+            "corrupted size vs. prev_size",
+            "corrupted size vs. prev_size",
+        ),
+        (
+            "cpp_pure_virtual",
+            "pure virtual method called",
+            "pure virtual method called",
+        ),
+        (
+            "uv_ascii_no_solution",
+            "x No solution found when resolving dependencies:",
+            "No solution found when resolving dependencies:",
+        ),
+        (
+            "uv_unicode_no_solution",
+            "\u{00d7} No solution found when resolving dependencies:",
+            "No solution found when resolving dependencies:",
+        ),
+        (
+            "pip_error_no_matching_dist",
+            "ERROR: No matching distribution found for flash-attn==9.9.9",
+            "No matching distribution found for flash-attn==9.9.9",
+        ),
+        (
+            "pip_bare_no_matching_dist",
+            "No matching distribution found for flash-attn==9.9.9",
+            "No matching distribution found for flash-attn==9.9.9",
+        ),
+    ];
+
+    for (idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        assert!(
+            is_fatal_diagnostic_line(fatal_line),
+            "Cycle 26 fatal case {name} missed is_fatal_diagnostic_line: '{fatal_line}'"
+        );
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c26_v24d_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                .collect();
+            lines.push((*fatal_line).to_owned());
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            assert!(
+                joined.contains(expected_needle),
+                "Cycle 26 case {name} (has_fatal={has_fatal_flag}) missing '{expected_needle}' in summary:\n{joined}"
+            );
+        }
+    }
+
+    let anti_fp_lines = [
+        "0 distributions",
+        "free memory: 24 GB",
+        "solution found",
+        "malloc stats ok",
+    ];
+    for fp in anti_fp_lines {
+        assert!(
+            !is_fatal_diagnostic_line(fp),
+            "Cycle 26 anti-FP line unexpectedly classified as fatal: '{fp}'"
+        );
+    }
+
+    let fp_exp_id = ExperimentId::new("exp_c26_v24d_antifp")?;
+    let mut fp_lines: Vec<String> = anti_fp_lines.iter().map(|s| (*s).to_owned()).collect();
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    for fp in anti_fp_lines {
+        assert!(
+            !fp_joined.contains(fp),
+            "Cycle 26 anti-FP line '{fp}' unexpectedly prioritized into summary:\n{fp_joined}"
+        );
+    }
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    Ok(())
+}
+
+#[test]
+fn inmemory_store_search_quoted_phrase_skips_hyphenated_decoys_under_limit()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("c26_quoted_phrase_parity")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(726)));
+    let clock = Arc::new(FakeClock::new(1_700_000_960_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let exp_id = ExperimentId::new("exp_c26_v24a_phrase_parity")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "c26_v24a_phrase_parity")?;
+
+    for idx in 0..6u64 {
+        let decoy = format!("INFO chunk_{idx} out-of-memory guard enabled on device {idx}\n");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq: idx + 1,
+            raw_bytes: decoy.len(),
+            compacted_bytes: decoy.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: decoy,
+            artifact_ref: None,
+            created_at_ms: 1_700_000_960_001 + i64::try_from(idx).unwrap_or(0),
+        })?;
+    }
+
+    let real_chunk = "FATAL real out of memory event REAL_PHRASE_SENTINEL\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 7,
+        raw_bytes: real_chunk.len(),
+        compacted_bytes: real_chunk.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: real_chunk.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_960_010,
+    })?;
+
+    let empty = store.search_logs_fts(&exp_id, "\"out of memory\"", None, None, 0)?;
+    assert!(empty.is_empty());
+
+    let store_hits = store.search_logs_fts(&exp_id, "\"out of memory\"", None, None, 3)?;
+    assert_eq!(store_hits.len(), 1);
+    assert_eq!(store_hits[0].seq, 7);
+    assert!(store_hits[0].content_text.contains("REAL_PHRASE_SENTINEL"));
+    assert!(
+        store_hits
+            .iter()
+            .all(|chunk| !chunk.content_text.contains("out-of-memory"))
+    );
+
+    let search_env = runtime.query_log_and_metrics(
+        RequestId::new("req_c26_v24a_phrase")?,
+        LogAndMetricsInput {
+            exp_id,
+            mode: LogQueryMode::Search,
+            query: Some("\"out of memory\"".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(3),
+        },
+    );
+    assert_eq!(search_env.status, EnvelopeStatus::Ok);
+    let data = search_env.data.as_ref().ok_or("missing search data")?;
+    assert_eq!(data.log_lines.len(), 1);
+    assert_eq!(data.log_lines[0].seq, 7);
+    assert!(data.log_lines[0].text.contains("REAL_PHRASE_SENTINEL"));
+    assert!(
+        data.log_lines
+            .iter()
+            .all(|line| !line.text.contains("out-of-memory"))
+    );
+    assert!(search_env.into_bounded_json().len() <= MAX_ENVELOPE_BYTES);
+
+    Ok(())
+}
