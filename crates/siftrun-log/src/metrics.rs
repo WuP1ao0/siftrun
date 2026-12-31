@@ -63,6 +63,9 @@ struct LineFeatures {
     pipe_count: u8,
     has_box_drawing: bool,
     has_lbrace: bool,
+    has_rbrace: bool,
+    has_lbracket: bool,
+    has_comma: bool,
     has_eq_or_colon: bool,
     has_percent: bool,
     has_lparen: bool,
@@ -75,6 +78,9 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
     let mut has_unicode_bar = false;
     let mut has_box_drawing = false;
     let mut has_lbrace = false;
+    let mut has_rbrace = false;
+    let mut has_lbracket = false;
+    let mut has_comma = false;
     let mut has_eq_or_colon = false;
     let mut has_percent = false;
     let mut has_lparen = false;
@@ -106,6 +112,9 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
                 continue;
             }
             b'{' => has_lbrace = true,
+            b'}' => has_rbrace = true,
+            b'[' => has_lbracket = true,
+            b',' => has_comma = true,
             b'=' | b':' => has_eq_or_colon = true,
             b'%' => has_percent = true,
             b'(' => has_lparen = true,
@@ -120,6 +129,9 @@ fn scan_line_features(bytes: &[u8]) -> LineFeatures {
         pipe_count,
         has_box_drawing,
         has_lbrace,
+        has_rbrace,
+        has_lbracket,
+        has_comma,
         has_eq_or_colon,
         has_percent,
         has_lparen,
@@ -136,6 +148,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
     let mut seen_coord_metrics: HashSet<MetricDedupKey> = HashSet::new();
     let mut last_uncoord_by_name: HashMap<String, MetricDedupKey> = HashMap::new();
     let mut active_table: Option<ActiveTableState> = None;
+    let mut active_csv_headers: Option<Vec<TableHeaderCol>> = None;
     let mut banner_epoch: Option<i64> = None;
     let mut prev_fast_skip_line: Option<&str> = None;
     let mut in_wandb_summary = false;
@@ -145,12 +158,14 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         let trimmed = raw_line.as_ref().trim();
         if trimmed.is_empty() {
             active_table = None;
+            active_csv_headers = None;
             in_wandb_summary = false;
             prev_fast_skip_line = None;
             continue;
         }
 
         if active_table.is_none()
+            && active_csv_headers.is_none()
             && !in_wandb_summary
             && !in_sklearn_report
             && prev_fast_skip_line == Some(trimmed)
@@ -160,6 +175,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
 
         if let Some(wandb_body) = strip_wandb_prefix(trimmed) {
             active_table = None;
+            active_csv_headers = None;
             in_sklearn_report = false;
             if starts_with_ascii_ci(wandb_body.as_bytes(), b"run summary:") {
                 in_wandb_summary = true;
@@ -191,6 +207,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
 
         if is_sklearn_report_header(trimmed) {
             active_table = None;
+            active_csv_headers = None;
             in_sklearn_report = true;
             prev_fast_skip_line = None;
             continue;
@@ -199,6 +216,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         if in_sklearn_report {
             match parse_sklearn_report_line(trimmed, banner_epoch) {
                 SklearnReportLine::Aggregate(metrics) => {
+                    active_csv_headers = None;
                     for metric in metrics {
                         push_deduped(
                             metric,
@@ -211,6 +229,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
                     continue;
                 }
                 SklearnReportLine::ClassRow => {
+                    active_csv_headers = None;
                     prev_fast_skip_line = None;
                     continue;
                 }
@@ -226,6 +245,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             if border_kind == TableBorderKind::ClosingBottom {
                 active_table = None;
             }
+            active_csv_headers = None;
             prev_fast_skip_line = None;
             continue;
         }
@@ -234,6 +254,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             && let Some(table_metrics) =
                 try_parse_table_line(trimmed, &mut active_table, banner_epoch)
         {
+            active_csv_headers = None;
             prev_fast_skip_line = None;
             for metric in table_metrics {
                 push_deduped(
@@ -252,6 +273,7 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             && let Some(json_metrics) = try_extract_json_line(trimmed, banner_epoch)
             && (!json_metrics.is_empty() || trimmed.starts_with('{'))
         {
+            active_csv_headers = None;
             let can_skip = !has_conflicting_same_name_uncoord(&json_metrics);
             for metric in json_metrics {
                 push_deduped(
@@ -265,9 +287,37 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
+        if feats.has_comma
+            && !feats.has_eq_or_colon
+            && feats.pipe_count == 0
+            && !feats.has_lbrace
+            && !feats.has_rbrace
+        {
+            if let Some(csv_metrics) =
+                try_parse_csv_line(trimmed, &mut active_csv_headers, banner_epoch)
+            {
+                prev_fast_skip_line = None;
+                for metric in csv_metrics {
+                    push_deduped(
+                        metric,
+                        &mut results,
+                        &mut seen_coord_metrics,
+                        &mut last_uncoord_by_name,
+                    );
+                }
+                continue;
+            }
+        } else {
+            active_csv_headers = None;
+        }
+
         if feats.has_lparen
-            && let Some((avg_metrics, line_epoch)) =
-                try_extract_average_meter_line(trimmed, banner_epoch, feats.has_percent)
+            && let Some((avg_metrics, line_epoch)) = try_extract_average_meter_line(
+                trimmed,
+                banner_epoch,
+                feats.has_percent,
+                feats.has_lbracket,
+            )
         {
             if !avg_metrics.is_empty() {
                 let can_skip = !has_conflicting_same_name_uncoord(&avg_metrics);
@@ -288,11 +338,19 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         }
 
         if !feats.has_eq_or_colon {
-            if let Some(ep) = extract_bare_coord(trimmed, b"epoch")
-                && !is_system_error_kv_skip_line(trimmed)
+            if !is_system_error_kv_skip_line(trimmed)
                 && !(feats.has_percent && is_incomplete_progress_bar_line(trimmed))
             {
-                banner_epoch = Some(ep);
+                let ep = if feats.has_lbracket {
+                    parse_bracketed_coords(trimmed)
+                        .epoch
+                        .or_else(|| extract_bare_coord(trimmed, b"epoch"))
+                } else {
+                    extract_bare_coord(trimmed, b"epoch")
+                };
+                if let Some(ep) = ep {
+                    banner_epoch = Some(ep);
+                }
             }
             prev_fast_skip_line = Some(trimmed);
             continue;
@@ -321,8 +379,13 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         }
 
         let is_chunk_head_line = line_idx == 0 && lines.len() > 1;
-        let (kv_metrics, line_epoch, had_metrics) =
-            extract_kv_line(trimmed, banner_epoch, is_chunk_head_line, feats.has_percent);
+        let (kv_metrics, line_epoch, had_metrics) = extract_kv_line(
+            trimmed,
+            banner_epoch,
+            is_chunk_head_line,
+            feats.has_percent,
+            feats.has_lbracket,
+        );
         if !had_metrics && let Some(ep) = line_epoch {
             banner_epoch = Some(ep);
         }
@@ -527,6 +590,19 @@ fn try_extract_pipe_kv_line(
         let seg = raw_seg.trim();
         if seg.is_empty() {
             continue;
+        }
+
+        if seg.contains('[') {
+            let bc = parse_bracketed_coords(seg);
+            if let Some(ep) = bc.epoch {
+                line_epoch = Some(ep);
+            }
+            if let Some(st) = bc.step {
+                line_step = Some(st);
+            }
+            if bc.skip_kv_span.is_some() {
+                continue;
+            }
         }
 
         if let Some((lhs, rhs)) = split_single_pipe_kv(seg)
@@ -1411,10 +1487,182 @@ fn normalize_table_header(cell: &str) -> String {
     out
 }
 
+fn try_parse_csv_line(
+    trimmed: &str,
+    active_csv_headers: &mut Option<Vec<TableHeaderCol>>,
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    if !trimmed.contains(',') || trimmed.contains(['=', ':', '|', '{', '}']) {
+        *active_csv_headers = None;
+        return None;
+    }
+
+    let cells: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if cells.len() < 2 {
+        *active_csv_headers = None;
+        return None;
+    }
+
+    if let Some(headers) = active_csv_headers.as_ref()
+        && cells.len() == headers.len()
+    {
+        let mut parsed_cells = Vec::with_capacity(cells.len());
+        let mut all_valid = true;
+        for &cell in &cells {
+            if let Some(val) = parse_metric_value(cell) {
+                parsed_cells.push(val);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+
+        if all_valid {
+            let mut row_step: Option<i64> = None;
+            let mut row_epoch: Option<i64> = None;
+            let mut has_epoch_col = false;
+
+            for (header, parsed) in headers.iter().zip(parsed_cells.iter()) {
+                if is_step_key(&header.name) {
+                    if let ParsedValue::Finite { value, unit: None } = parsed {
+                        row_step = float_to_coord(*value);
+                    }
+                } else if is_epoch_key(&header.name) {
+                    has_epoch_col = true;
+                    if let ParsedValue::Finite { value, unit: None } = parsed {
+                        row_epoch = float_to_coord(*value);
+                    }
+                }
+            }
+
+            if !has_epoch_col {
+                row_epoch = banner_epoch;
+            }
+
+            let mut out = Vec::with_capacity(headers.len());
+            for (header, parsed) in headers.iter().zip(parsed_cells) {
+                if is_step_key(&header.name)
+                    || is_epoch_key(&header.name)
+                    || is_ignored_key(&header.name)
+                {
+                    continue;
+                }
+                let adjusted = match parsed {
+                    ParsedValue::Finite { value, unit: None } if header.default_unit.is_some() => {
+                        ParsedValue::Finite {
+                            value,
+                            unit: header.default_unit,
+                        }
+                    }
+                    other => other,
+                };
+                out.push(build_metric(
+                    header.name.clone(),
+                    row_step,
+                    row_epoch,
+                    adjusted,
+                ));
+            }
+            return Some(out);
+        }
+    }
+
+    if let Some(headers) = parse_strict_csv_header_row(&cells) {
+        *active_csv_headers = Some(headers);
+        return Some(Vec::new());
+    }
+
+    *active_csv_headers = None;
+    None
+}
+
+fn parse_strict_csv_header_row(cells: &[&str]) -> Option<Vec<TableHeaderCol>> {
+    if cells.len() < 2 || cells.len() > 24 {
+        return None;
+    }
+
+    let mut headers = Vec::with_capacity(cells.len());
+    for &cell in cells {
+        if !is_strict_csv_header_cell(cell) {
+            return None;
+        }
+        headers.push(parse_table_header_cell(cell)?);
+    }
+
+    let has_metric_col = headers
+        .iter()
+        .any(|h| !is_step_key(&h.name) && !is_epoch_key(&h.name) && !is_ignored_key(&h.name));
+    let has_coord_or_ml_metric_col = headers
+        .iter()
+        .any(|h| is_step_key(&h.name) || is_epoch_key(&h.name) || is_known_csv_ml_metric(&h.name));
+
+    if has_metric_col && has_coord_or_ml_metric_col {
+        Some(headers)
+    } else {
+        None
+    }
+}
+
+fn is_strict_csv_header_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if let Some(without_close) = trimmed.strip_suffix(')') {
+        let Some(open_pos) = without_close.find('(') else {
+            return false;
+        };
+        let base = without_close[..open_pos].trim_end_matches([' ', '\t']);
+        let inner = without_close[open_pos + 1..].trim();
+        !base.is_empty()
+            && !base.bytes().any(|b| b.is_ascii_whitespace())
+            && parse_unit_suffix(inner).is_some()
+    } else {
+        !trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    }
+}
+
+fn is_known_csv_ml_metric(name: &str) -> bool {
+    name.contains(['_', '/', '@'])
+        || matches!(
+            name,
+            "loss"
+                | "acc"
+                | "accuracy"
+                | "f1"
+                | "lr"
+                | "bleu"
+                | "psnr"
+                | "auc"
+                | "mae"
+                | "rmse"
+                | "ppl"
+                | "perplexity"
+                | "precision"
+                | "recall"
+                | "ssim"
+                | "iou"
+                | "miou"
+                | "map"
+                | "mse"
+                | "wer"
+                | "cer"
+                | "rouge"
+        )
+}
+
+#[derive(Clone, Copy, Default)]
+struct BracketedCoords {
+    epoch: Option<i64>,
+    step: Option<i64>,
+    skip_kv_span: Option<(usize, usize)>,
+}
+
 fn try_extract_average_meter_line(
     line: &str,
     banner_epoch: Option<i64>,
     has_percent: bool,
+    has_lbracket: bool,
 ) -> Option<(Vec<ExtractedMetric>, Option<i64>)> {
     if is_system_error_kv_skip_line(line)
         || starts_with_error_class_prefix(line)
@@ -1423,7 +1671,13 @@ fn try_extract_average_meter_line(
         return None;
     }
 
-    let (mut line_epoch, mut line_step) = parse_bracketed_coords(line);
+    let bracket_coords = if has_lbracket {
+        parse_bracketed_coords(line)
+    } else {
+        BracketedCoords::default()
+    };
+    let mut line_epoch = bracket_coords.epoch;
+    let mut line_step = bracket_coords.step;
     let bytes = line.as_bytes();
     let n = bytes.len();
     let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
@@ -1431,6 +1685,13 @@ fn try_extract_average_meter_line(
     let mut i = 0;
 
     while i < n {
+        if let Some((skip_start, skip_end)) = bracket_coords.skip_kv_span
+            && i >= skip_start
+            && i < skip_end
+        {
+            i = skip_end;
+            continue;
+        }
         let b = bytes[i];
         if b.is_ascii_alphabetic() && is_key_boundary(bytes, i) {
             let key_start = i;
@@ -1495,18 +1756,23 @@ fn try_extract_average_meter_line(
     Some((metrics, line_epoch))
 }
 
-fn parse_bracketed_coords(line: &str) -> (Option<i64>, Option<i64>) {
+fn parse_bracketed_coords(line: &str) -> BracketedCoords {
     let bytes = line.as_bytes();
     let n = bytes.len();
     let mut line_epoch: Option<i64> = None;
     let mut line_step: Option<i64> = None;
+    let mut skip_kv_span: Option<(usize, usize)> = None;
     let mut i = 0;
 
     while i < n {
-        if bytes[i].is_ascii_alphabetic() && (i == 0 || !is_key_char(bytes[i - 1])) {
+        let b = bytes[i];
+        if matches!(b, b'e' | b'E' | b't' | b'T' | b'v' | b'V')
+            && (i == 0 || !is_key_char(bytes[i - 1]))
+        {
             let rest = &bytes[i..];
             if starts_with_ascii_ci(rest, b"epoch") && (i + 5 == n || !is_key_char(bytes[i + 5])) {
-                let j = skip_coord_label_sep(bytes, i + 5);
+                let after_stage = skip_optional_epoch_stage(bytes, i + 5);
+                let j = skip_coord_label_sep(bytes, after_stage);
                 if let Some((ep, after_ep)) = parse_bracket_coord(bytes, j, false) {
                     line_epoch = Some(ep);
                     let k = skip_ascii_hspaces(bytes, after_ep);
@@ -1518,12 +1784,29 @@ fn parse_bracketed_coords(line: &str) -> (Option<i64>, Option<i64>) {
                     i = after_ep;
                     continue;
                 }
-            } else if line_step.is_none() {
-                let matched_len = if starts_with_ascii_ci(rest, b"train")
-                    && (i + 5 == n || !is_key_char(bytes[i + 5]))
+            } else if starts_with_ascii_ci(rest, b"train")
+                && (i + 5 == n || !is_key_char(bytes[i + 5]))
+            {
+                let j = skip_coord_label_sep(bytes, i + 5);
+                if let Some((ep, after_ep)) = parse_plain_coord(bytes, j) {
+                    let k = skip_ascii_hspaces(bytes, after_ep);
+                    if let Some((st, after_st)) = parse_bracket_coord(bytes, k, true) {
+                        line_epoch = Some(ep);
+                        line_step = Some(st);
+                        skip_kv_span = Some((i, after_st));
+                        i = after_st;
+                        continue;
+                    }
+                }
+                if line_step.is_none()
+                    && let Some((st, after_st)) = parse_bracket_coord(bytes, j, true)
                 {
-                    Some(5)
-                } else if (starts_with_ascii_ci(rest, b"test")
+                    line_step = Some(st);
+                    i = after_st;
+                    continue;
+                }
+            } else if line_step.is_none() {
+                let matched_len = if (starts_with_ascii_ci(rest, b"test")
                     || starts_with_ascii_ci(rest, b"eval"))
                     && (i + 4 == n || !is_key_char(bytes[i + 4]))
                 {
@@ -1549,7 +1832,59 @@ fn parse_bracketed_coords(line: &str) -> (Option<i64>, Option<i64>) {
         i += 1;
     }
 
-    (line_epoch, line_step)
+    BracketedCoords {
+        epoch: line_epoch,
+        step: line_step,
+        skip_kv_span,
+    }
+}
+
+fn skip_optional_epoch_stage(bytes: &[u8], start: usize) -> usize {
+    let n = bytes.len();
+    let j = skip_ascii_hspaces(bytes, start);
+    if j >= n || bytes[j] != b'(' {
+        return start;
+    }
+    let stage_start = j + 1;
+    let mut k = stage_start;
+    while k < n && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+        k += 1;
+    }
+    let stage_len = k - stage_start;
+    if (1..=16).contains(&stage_len) && k < n && bytes[k] == b')' {
+        k + 1
+    } else {
+        start
+    }
+}
+
+fn parse_plain_coord(bytes: &[u8], start: usize) -> Option<(i64, usize)> {
+    let n = bytes.len();
+    let mut i = start;
+    let d_start = i;
+    let mut coord: i64 = 0;
+    while i < n && bytes[i].is_ascii_digit() {
+        let digit = i64::from(bytes[i] - b'0');
+        coord = coord.checked_mul(10)?.checked_add(digit)?;
+        i += 1;
+    }
+    if i == d_start {
+        return None;
+    }
+    if i < n && bytes[i] == b'/' {
+        let mut den_i = i + 1;
+        let den_start = den_i;
+        while den_i < n && bytes[den_i].is_ascii_digit() {
+            den_i += 1;
+        }
+        if den_i > den_start {
+            i = den_i;
+        }
+    }
+    if i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+        return None;
+    }
+    Some((coord, i))
 }
 
 #[inline]
@@ -1597,6 +1932,18 @@ fn parse_bracket_coord(bytes: &[u8], start: usize, require_slash: bool) -> Optio
             return None;
         }
         i = skip_ascii_hspaces(bytes, i);
+        if i < n && bytes[i] == b'(' {
+            let paren_start = i + 1;
+            let mut p = paren_start;
+            let max_p = n.min(paren_start + 24);
+            while p < max_p && !matches!(bytes[p], b')' | b'(' | b'[' | b']' | b'\n' | b'\r') {
+                p += 1;
+            }
+            if p == paren_start || p >= n || bytes[p] != b')' {
+                return None;
+            }
+            i = skip_ascii_hspaces(bytes, p + 1);
+        }
     }
     if require_slash && !has_slash {
         return None;
@@ -1985,7 +2332,13 @@ fn extract_kv_line(
     banner_epoch: Option<i64>,
     is_chunk_head_line: bool,
     has_percent: bool,
+    has_lbracket: bool,
 ) -> (Vec<ExtractedMetric>, Option<i64>, bool) {
+    let bracket_coords = if has_lbracket {
+        parse_bracketed_coords(line)
+    } else {
+        BracketedCoords::default()
+    };
     let mut line_step: Option<i64> = None;
     let mut line_epoch: Option<i64> = None;
     let mut raw_pairs: Vec<(String, ParsedValue, bool)> = Vec::new();
@@ -1996,6 +2349,13 @@ fn extract_kv_line(
     let mut i = 0;
 
     while i < n {
+        if let Some((skip_start, skip_end)) = bracket_coords.skip_kv_span
+            && i >= skip_start
+            && i < skip_end
+        {
+            i = skip_end;
+            continue;
+        }
         let b = bytes[i];
         if b == b':' && bytes[i..].starts_with(b"://") {
             i += 3;
@@ -2093,7 +2453,9 @@ fn extract_kv_line(
     }
 
     if line_epoch.is_none() {
-        line_epoch = extract_bare_coord(line, b"epoch");
+        line_epoch = bracket_coords
+            .epoch
+            .or_else(|| extract_bare_coord(line, b"epoch"));
     }
 
     if raw_pairs.is_empty() && line_epoch.is_none() {
@@ -2106,7 +2468,9 @@ fn extract_kv_line(
     }
 
     if !raw_pairs.is_empty() && line_step.is_none() {
-        line_step = extract_bare_coord(line, b"step")
+        line_step = bracket_coords
+            .step
+            .or_else(|| extract_bare_coord(line, b"step"))
             .or_else(|| extract_bare_coord(line, b"iteration"))
             .or_else(|| extract_bare_coord(line, b"iter"));
     }
