@@ -14,7 +14,7 @@ use siftrun_core::{
 };
 use siftrun_store::SqliteExperimentStore;
 
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPERIMENT_TIMEOUT: Duration = Duration::from_secs(20);
 const RUNNING_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGINATED_CHUNK_COUNT: usize = 12;
@@ -131,6 +131,7 @@ struct McpStdioClient {
     next_id: i64,
     raw_stdout_lines: Vec<String>,
     max_envelope_bytes: usize,
+    status_poll_calls: usize,
 }
 
 impl McpStdioClient {
@@ -193,7 +194,16 @@ impl McpStdioClient {
             next_id: 1,
             raw_stdout_lines: Vec::new(),
             max_envelope_bytes: 0,
+            status_poll_calls: 0,
         })
+    }
+
+    fn status_poll_calls(&self) -> usize {
+        self.status_poll_calls
+    }
+
+    fn last_raw_stdout_len(&self) -> usize {
+        self.raw_stdout_lines.last().map_or(0, String::len)
     }
 
     fn send_json(&mut self, msg: &Value) -> Result<(), Box<dyn Error>> {
@@ -260,6 +270,9 @@ impl McpStdioClient {
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<(Value, bool), Box<dyn Error>> {
+        if name == "exp_control" && arguments.get("action") == Some(&json!("status")) {
+            self.status_poll_calls = self.status_poll_calls.saturating_add(1);
+        }
         let resp = self.request(
             "tools/call",
             json!({
@@ -474,6 +487,24 @@ fn extract_chunk_tag(line: &str) -> Option<String> {
     line.split_whitespace()
         .find(|tok| tok.starts_with("chunk_"))
         .map(str::to_owned)
+}
+
+fn assert_compact_normal_metrics(metrics: &[Value]) -> Result<(), Box<dyn Error>> {
+    assert!(!metrics.is_empty(), "expected at least one metric");
+    for metric in metrics {
+        let obj = metric
+            .as_object()
+            .ok_or_else(|| format!("expected metric object, got: {metric}"))?;
+        assert!(
+            !obj.contains_key("special_value"),
+            "normal metric must omit special_value key: {metric}"
+        );
+        assert!(
+            !obj.contains_key("is_anomaly"),
+            "normal metric must omit is_anomaly key: {metric}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1454,6 +1485,383 @@ fn repro_lifecycle_idempotency_oom_summary_and_retry_success() -> Result<(), Box
     assert!(line_count >= 12);
     assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
     eprintln!("repro_lifecycle_idem_oom_retry_max_envelope_bytes={max_bytes}");
+
+    drop(ws);
+    assert!(
+        !ws_path.exists(),
+        "temp workspace leaked: {}",
+        ws_path.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn repro_lifecycle_zero_polling_compact_json_and_wait_bounds() -> Result<(), Box<dyn Error>> {
+    let python = require_python_binary()?;
+    let ws = TempWorkspace::new("zero_polling_e2e")?;
+    let ws_path = ws.path().to_path_buf();
+    let db_path = ws_path.join(".siftrun").join("state.sqlite3");
+    let fix_flag = ws_path.join("fix_mode.flag");
+    let train_exec_count_path = ws_path.join("train_exec_count.txt");
+    let slow_exec_count_path = ws_path.join("slow_exec_count.txt");
+    let guard_sentinel_path = ws_path.join("invalid_wait_should_not_exist.flag");
+
+    std::fs::write(&fix_flag, "buggy\n")?;
+    std::fs::write(
+        ws_path.join("train.py"),
+        concat!(
+            "import sys\n",
+            "with open('train_exec_count.txt', 'a', encoding='utf-8') as f:\n",
+            "    f.write('run\\n')\n",
+            "with open('fix_mode.flag', 'r', encoding='utf-8') as f:\n",
+            "    mode = f.read().strip()\n",
+            "if mode != 'fixed':\n",
+            "    sys.stdout.write('step=1 epoch=1 loss=2.340\\n')\n",
+            "    sys.stdout.flush()\n",
+            "    sys.stderr.write('Traceback (most recent call last):\\n')\n",
+            "    sys.stderr.write('  File \"train.py\", line 87, in run_epoch\\n')\n",
+            "    sys.stderr.write('    logits = model(batch)\\n')\n",
+            "    for idx in range(1, 17):\n",
+            "        sys.stderr.write(f'  File \"/opt/venv/lib/python3.11/site-packages/torch/nn/layer_{idx:02d}.py\", line {100 + idx}, in forward_{idx:02d}\\n')\n",
+            "        sys.stderr.write(f'    return self.block_{idx:02d}(x)\\n')\n",
+            "    sys.stderr.write('RuntimeError: mat1 and mat2 shapes cannot be multiplied (32x768 and 512x1024)\\n')\n",
+            "    sys.stderr.flush()\n",
+            "    sys.exit(1)\n",
+            "sys.stdout.write('step=100 epoch=1 loss=0.142 acc=0.935\\n')\n",
+            "sys.stdout.write('ZERO_POLL_RETRY_CONVERGED\\n')\n",
+            "sys.stdout.flush()\n",
+        ),
+    )?;
+
+    std::fs::write(
+        ws_path.join("slow_train.py"),
+        concat!(
+            "import sys, time\n",
+            "with open('slow_exec_count.txt', 'a', encoding='utf-8') as f:\n",
+            "    f.write('run\\n')\n",
+            "sys.stdout.write('step=10 epoch=1 loss=0.610\\n')\n",
+            "sys.stdout.flush()\n",
+            "time.sleep(1.9)\n",
+            "sys.stdout.write('step=200 epoch=2 loss=0.088 acc=0.964\\n')\n",
+            "sys.stdout.write('SLOW_RUN_CONVERGED\\n')\n",
+            "sys.stdout.flush()\n",
+        ),
+    )?;
+
+    let mut client = McpStdioClient::spawn(ws.path())?;
+    let _ = client.initialize()?;
+
+    let (turn1_env, turn1_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "zero_poll_crash_retry",
+            "command": [python.as_str(), "train.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 15
+        }),
+    )?;
+    assert!(!turn1_err, "turn 1 exp_submit failed: {turn1_env}");
+    assert!(
+        client.last_raw_stdout_len() <= MAX_ENVELOPE_BYTES,
+        "turn 1 JSON-RPC response exceeded {MAX_ENVELOPE_BYTES} bytes: {}",
+        client.last_raw_stdout_len()
+    );
+    assert_eq!(turn1_env["status"], json!("ok"));
+    assert_eq!(turn1_env["data"]["status"], json!("failed"));
+    assert_eq!(turn1_env["data"]["exit_code"], json!(1));
+    assert_eq!(turn1_env["data"]["deduplicated"], json!(false));
+    let exp1_id = turn1_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp1_id")?
+        .to_owned();
+    let turn1_summary = turn1_env["data"]["summary"]
+        .as_object()
+        .ok_or("turn 1 response missing inline summary")?;
+    let turn1_lines = turn1_summary
+        .get("log_lines")
+        .and_then(Value::as_array)
+        .ok_or("turn 1 summary missing log_lines")?;
+    assert!(
+        turn1_lines.iter().any(|line| {
+            line["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("train.py") && t.contains("run_epoch"))
+        }),
+        "turn 1 inline summary missing user frame train.py: {turn1_env}"
+    );
+    assert!(
+        turn1_lines.iter().any(|line| {
+            line["text"].as_str().is_some_and(|t| {
+                t.contains("RuntimeError")
+                    && t.contains("mat1 and mat2 shapes cannot be multiplied")
+            })
+        }),
+        "turn 1 inline summary missing root RuntimeError: {turn1_env}"
+    );
+    assert!(
+        turn1_lines.iter().any(|line| {
+            line["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("library frames omitted"))
+        }),
+        "turn 1 inline summary expected distilled library-frame omission marker: {turn1_env}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&train_exec_count_path)?
+            .lines()
+            .count(),
+        1
+    );
+
+    std::fs::write(&fix_flag, "fixed\n")?;
+
+    let (turn2_env, turn2_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "retry",
+            "exp_id": exp1_id,
+            "wait_secs": 15
+        }),
+    )?;
+    assert!(!turn2_err, "turn 2 exp_control(retry) failed: {turn2_env}");
+    assert!(
+        client.last_raw_stdout_len() <= MAX_ENVELOPE_BYTES,
+        "turn 2 JSON-RPC response exceeded {MAX_ENVELOPE_BYTES} bytes: {}",
+        client.last_raw_stdout_len()
+    );
+    assert_eq!(turn2_env["status"], json!("ok"));
+    assert_eq!(turn2_env["data"]["action"], json!("retry"));
+    assert_eq!(turn2_env["data"]["exp_id"], json!(exp1_id));
+    assert_eq!(turn2_env["data"]["previous_status"], json!("failed"));
+    assert_eq!(turn2_env["data"]["current_status"], json!("succeeded"));
+    assert_eq!(turn2_env["data"]["exit_code"], json!(0));
+    let exp2_id = turn2_env["data"]["new_exp_id"]
+        .as_str()
+        .ok_or("missing exp2_id on turn 2 retry")?
+        .to_owned();
+    assert_ne!(exp2_id, exp1_id);
+    let turn2_summary = turn2_env["data"]["summary"]
+        .as_object()
+        .ok_or("turn 2 retry response missing inline summary")?;
+    let turn2_metrics = turn2_summary
+        .get("metrics")
+        .and_then(Value::as_array)
+        .ok_or("turn 2 summary missing metrics")?;
+    assert_compact_normal_metrics(turn2_metrics)?;
+    assert!((find_metric_value(turn2_metrics, "loss")? - 0.142).abs() <= 1e-6);
+    assert!((find_metric_value(turn2_metrics, "acc")? - 0.935).abs() <= 1e-6);
+    assert_eq!(
+        std::fs::read_to_string(&train_exec_count_path)?
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(client.status_poll_calls(), 0);
+
+    let slow_idem_key = "zero_poll_slow_idem_v1";
+    let (slow_sub_env, slow_sub_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "zero_poll_slow_run",
+            "command": [python.as_str(), "slow_train.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "idempotency_key": slow_idem_key,
+            "wait_secs": 1
+        }),
+    )?;
+    assert!(!slow_sub_err, "slow exp_submit failed: {slow_sub_env}");
+    assert_eq!(slow_sub_env["status"], json!("ok"));
+    let slow_data = slow_sub_env["data"]
+        .as_object()
+        .ok_or("slow exp_submit data must be object")?;
+    assert_eq!(slow_data.get("status"), Some(&json!("running")));
+    assert_eq!(slow_data.get("deduplicated"), Some(&json!(false)));
+    assert!(
+        !slow_data.contains_key("summary"),
+        "running exp_submit must omit summary key: {slow_sub_env}"
+    );
+    assert!(
+        !slow_data.contains_key("exit_code"),
+        "running exp_submit must omit exit_code key: {slow_sub_env}"
+    );
+    let slow_exp_id = slow_data
+        .get("exp_id")
+        .and_then(Value::as_str)
+        .ok_or("missing slow_exp_id")?
+        .to_owned();
+
+    let (long_poll_env, long_poll_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": slow_exp_id,
+            "wait_secs": 5
+        }),
+    )?;
+    assert!(
+        !long_poll_err,
+        "long-poll exp_control(status) failed: {long_poll_env}"
+    );
+    assert!(
+        client.last_raw_stdout_len() <= MAX_ENVELOPE_BYTES,
+        "long-poll JSON-RPC response exceeded {MAX_ENVELOPE_BYTES} bytes: {}",
+        client.last_raw_stdout_len()
+    );
+    assert_eq!(long_poll_env["status"], json!("ok"));
+    assert_eq!(long_poll_env["data"]["current_status"], json!("succeeded"));
+    assert_eq!(long_poll_env["data"]["exit_code"], json!(0));
+    let long_poll_summary = long_poll_env["data"]["summary"]
+        .as_object()
+        .ok_or("long-poll status missing inline summary")?;
+    let long_poll_metrics = long_poll_summary
+        .get("metrics")
+        .and_then(Value::as_array)
+        .ok_or("long-poll summary missing metrics")?;
+    assert_compact_normal_metrics(long_poll_metrics)?;
+    assert!((find_metric_value(long_poll_metrics, "loss")? - 0.088).abs() <= 1e-6);
+    assert!((find_metric_value(long_poll_metrics, "acc")? - 0.964).abs() <= 1e-6);
+    assert_eq!(client.status_poll_calls(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&slow_exec_count_path)?
+            .lines()
+            .count(),
+        1
+    );
+
+    let (dedup_env, dedup_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "zero_poll_slow_run",
+            "command": [python.as_str(), "slow_train.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "idempotency_key": slow_idem_key,
+            "wait_secs": 5
+        }),
+    )?;
+    assert!(!dedup_err, "dedup exp_submit failed: {dedup_env}");
+    assert!(
+        client.last_raw_stdout_len() <= MAX_ENVELOPE_BYTES,
+        "dedup JSON-RPC response exceeded {MAX_ENVELOPE_BYTES} bytes: {}",
+        client.last_raw_stdout_len()
+    );
+    assert_eq!(dedup_env["status"], json!("ok"));
+    assert_eq!(dedup_env["data"]["exp_id"], json!(slow_exp_id));
+    assert_eq!(dedup_env["data"]["deduplicated"], json!(true));
+    assert_eq!(dedup_env["data"]["status"], json!("succeeded"));
+    assert_eq!(dedup_env["data"]["exit_code"], json!(0));
+    let dedup_summary = dedup_env["data"]["summary"]
+        .as_object()
+        .ok_or("dedup exp_submit missing inline summary")?;
+    let dedup_metrics = dedup_summary
+        .get("metrics")
+        .and_then(Value::as_array)
+        .ok_or("dedup summary missing metrics")?;
+    assert_compact_normal_metrics(dedup_metrics)?;
+    assert!((find_metric_value(dedup_metrics, "loss")? - 0.088).abs() <= 1e-6);
+    assert!((find_metric_value(dedup_metrics, "acc")? - 0.964).abs() <= 1e-6);
+    assert_eq!(
+        std::fs::read_to_string(&slow_exec_count_path)?
+            .lines()
+            .count(),
+        1
+    );
+
+    let (ws_before_invalid, ws_before_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_before_err);
+    assert_eq!(ws_before_invalid["data"]["counts"]["failed"], json!(1));
+    assert_eq!(ws_before_invalid["data"]["counts"]["succeeded"], json!(2));
+    assert_eq!(ws_before_invalid["data"]["counts"]["running"], json!(0));
+    assert_eq!(ws_before_invalid["data"]["counts"]["queued"], json!(0));
+    assert_eq!(ws_before_invalid["data"]["counts"]["orphaned"], json!(0));
+
+    let (bad_submit_env, bad_submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "zero_poll_invalid_wait",
+            "command": [
+                python.as_str(),
+                "-c",
+                "open('invalid_wait_should_not_exist.flag', 'w').write('mutated')"
+            ],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 61
+        }),
+    )?;
+    assert!(
+        bad_submit_err,
+        "exp_submit(wait_secs=61) must return isError=true: {bad_submit_env}"
+    );
+    assert_eq!(bad_submit_env["status"], json!("error"));
+    assert_eq!(bad_submit_env["error"]["code"], json!("INVALID_INPUT"));
+
+    let (bad_control_env, bad_control_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": slow_exp_id,
+            "wait_secs": 61
+        }),
+    )?;
+    assert!(
+        bad_control_err,
+        "exp_control(wait_secs=61) must return isError=true: {bad_control_env}"
+    );
+    assert_eq!(bad_control_env["status"], json!("error"));
+    assert_eq!(bad_control_env["error"]["code"], json!("INVALID_INPUT"));
+
+    assert!(
+        !guard_sentinel_path.exists(),
+        "invalid exp_submit(wait_secs=61) unexpectedly executed command"
+    );
+
+    let (ws_after_invalid, ws_after_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_after_err);
+    assert_eq!(
+        ws_after_invalid["data"]["counts"],
+        ws_before_invalid["data"]["counts"]
+    );
+
+    {
+        let store = SqliteExperimentStore::open(&db_path)?;
+        let exp1_typed = ExperimentId::new(&exp1_id)?;
+        let exp2_typed = ExperimentId::new(&exp2_id)?;
+        let slow_typed = ExperimentId::new(&slow_exp_id)?;
+        let exp1_rec = store
+            .get_experiment(&exp1_typed)?
+            .ok_or("missing exp1 in sqlite")?;
+        let exp2_rec = store
+            .get_experiment(&exp2_typed)?
+            .ok_or("missing exp2 in sqlite")?;
+        let slow_rec = store
+            .get_experiment(&slow_typed)?
+            .ok_or("missing slow_exp in sqlite")?;
+        assert_eq!(exp1_rec.status, ExperimentStatus::Failed);
+        assert_eq!(exp1_rec.exit_code, Some(1));
+        assert_eq!(exp2_rec.status, ExperimentStatus::Succeeded);
+        assert_eq!(exp2_rec.exit_code, Some(0));
+        assert_eq!(exp2_rec.attempt_number, 2);
+        assert_eq!(exp2_rec.parent_exp_id, Some(exp1_typed));
+        assert_eq!(slow_rec.status, ExperimentStatus::Succeeded);
+        assert_eq!(slow_rec.exit_code, Some(0));
+        assert_eq!(slow_rec.idempotency_key.as_deref(), Some(slow_idem_key));
+    }
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(
+        exit_status.success(),
+        "server exited non-zero: {exit_status}"
+    );
+    assert!(line_count >= 10);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    eprintln!("repro_lifecycle_zero_polling_max_envelope_bytes={max_bytes}");
 
     drop(ws);
     assert!(
