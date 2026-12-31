@@ -260,6 +260,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
 
     let mut preserve = starts_with_ascii_ci(bytes, b"-- could not find ");
     let mut checked_assertion_failed = false;
+    let mut has_shell_prefix = false;
     let mut i = 0;
     let limit = n - 1;
 
@@ -298,6 +299,13 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
         }
 
         match (b0 | 0x20, b1 | 0x20) {
+            (b'a', b'b') => {
+                if starts_with_ascii_ci(rest, b"aborted")
+                    && matches_shell_aborted_at(bytes, i, has_shell_prefix)
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
             (b'a', b'd') => {
                 if starts_with_ascii_ci(rest, b"addresssanitizer:") {
                     return LineDiagnosticKind::Fatal;
@@ -315,6 +323,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'b', b'a') => {
+                if !has_shell_prefix && starts_with_ascii_ci(rest, b"bash:") {
+                    has_shell_prefix = true;
+                }
                 if matches_backend_compiler_failed_at(bytes, i) {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -377,6 +388,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'd', b'i') => {
+                if starts_with_ascii_ci(rest, b"disk quota exceeded") {
+                    return LineDiagnosticKind::Fatal;
+                }
                 if !preserve
                     && (starts_with_ascii_ci(rest, b"diverged")
                         || starts_with_ascii_ci(rest, b"divergence detected"))
@@ -388,6 +402,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"exceeded job memory limit")
                     || starts_with_ascii_ci(rest, b"exceeded step memory limit")
                     || starts_with_ascii_ci(rest, b"exited with signal")
+                    || starts_with_ascii_ci(rest, b"exited on signal")
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -462,7 +477,7 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 if starts_with_ascii_ci(rest, b"killed")
                     && (starts_with_ascii_ci(rest, b"killed by signal")
                         || starts_with_ascii_ci(rest, b"killed process")
-                        || matches_shell_killed_at(bytes, i))
+                        || matches_shell_killed_at(bytes, i, has_shell_prefix))
                 {
                     return LineDiagnosticKind::Fatal;
                 }
@@ -475,6 +490,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'l', b'e') => {
                 if starts_with_ascii_ci(rest, b"leaksanitizer:") {
                     return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'l', b'i') => {
+                if !has_shell_prefix && starts_with_ascii_ci(rest, b"line ") {
+                    has_shell_prefix = true;
                 }
             }
             (b'l', b'o') => {
@@ -508,7 +528,9 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                 }
             }
             (b'n', b'o') => {
-                if starts_with_ascii_ci(rest, b"no module named ") {
+                if starts_with_ascii_ci(rest, b"no module named ")
+                    || starts_with_ascii_ci(rest, b"no space left on device")
+                {
                     return LineDiagnosticKind::Fatal;
                 }
             }
@@ -536,6 +558,23 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
                     return LineDiagnosticKind::Fatal;
                 }
             }
+            (b'p', b'e') => {
+                if starts_with_ascii_ci(rest, b"permission denied")
+                    && (starts_with_ascii_ci(rest, b"permission denied (publickey)")
+                        || starts_with_ascii_ci(rest, b"permission denied (publickey,")
+                        || (i >= 2
+                            && bytes[i - 2] == b':'
+                            && bytes[i - 1] == b' '
+                            && (i + 17 == n || !is_word_byte(bytes[i + 17]))))
+                {
+                    return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b'p', b'i') => {
+                if !has_shell_prefix && starts_with_ascii_ci(rest, b"pid") {
+                    has_shell_prefix = true;
+                }
+            }
             (b'p', b'r') => {
                 if starts_with_ascii_ci(rest, b"processgroupnccl") {
                     return LineDiagnosticKind::Fatal;
@@ -552,6 +591,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b'r', b'e') => {
                 if starts_with_ascii_ci(rest, b"resource_exhausted:") {
                     return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b's', b'h') => {
+                if !has_shell_prefix && starts_with_ascii_ci(rest, b"sh:") {
+                    has_shell_prefix = true;
                 }
             }
             (b's', b'l') => {
@@ -583,6 +627,11 @@ fn classify_non_traceback_line(line: &str) -> LineDiagnosticKind {
             (b's', b't') => {
                 if starts_with_ascii_ci(rest, b"stack overflow") {
                     return LineDiagnosticKind::Fatal;
+                }
+            }
+            (b't', b'a') => {
+                if !has_shell_prefix && starts_with_ascii_ci(rest, b"task") {
+                    has_shell_prefix = true;
                 }
             }
             (b't', b'e') => {
@@ -1182,7 +1231,49 @@ fn has_torch_elastic_indicator(bytes: &[u8]) -> bool {
         .any(|needle| contains_ascii_ci(bytes, needle))
 }
 
-fn matches_shell_killed_at(bytes: &[u8], idx: usize) -> bool {
+fn matches_shell_aborted_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) -> bool {
+    let n = bytes.len();
+    let after_idx = idx + 7;
+    if idx == 0 && after_idx == n {
+        return true;
+    }
+    if idx == 0 || !matches!(bytes[idx - 1], b' ' | b'\t') {
+        return false;
+    }
+    let after_ok = after_idx == n
+        || matches!(
+            bytes[after_idx],
+            b' ' | b'\t' | b'.' | b',' | b':' | b';' | b'(' | b')'
+        );
+    if !after_ok {
+        return false;
+    }
+    let mut digits_end = idx - 1;
+    while digits_end > 0 && matches!(bytes[digits_end - 1], b' ' | b'\t') {
+        digits_end -= 1;
+    }
+    let mut digits_start = digits_end;
+    while digits_start > 0 && bytes[digits_start - 1].is_ascii_digit() {
+        digits_start -= 1;
+    }
+    if digits_start == digits_end {
+        return false;
+    }
+    let nonzero_pid = bytes[digits_start..digits_end].iter().any(|&b| b != b'0');
+    if !nonzero_pid {
+        return false;
+    }
+    if digits_start == 0 {
+        return true;
+    }
+    has_shell_prefix
+        && matches!(
+            bytes[digits_start - 1],
+            b' ' | b'\t' | b':' | b'[' | b'(' | b'='
+        )
+}
+
+fn matches_shell_killed_at(bytes: &[u8], idx: usize, has_shell_prefix: bool) -> bool {
     let n = bytes.len();
     let after_idx = idx + 6;
     if idx == 0 && (after_idx == n || matches!(bytes[after_idx], b' ' | b'\t')) {
@@ -1205,11 +1296,8 @@ fn matches_shell_killed_at(bytes: &[u8], idx: usize) -> bool {
             }
             let prefix = &bytes[..prefix_end];
             if prefix.last().is_some_and(u8::is_ascii_digit)
-                && (contains_ascii_ci(prefix, b"line ")
-                    || contains_ascii_ci(prefix, b"bash:")
-                    || contains_ascii_ci(prefix, b"sh:")
-                    || contains_ascii_ci(prefix, b"pid")
-                    || contains_ascii_ci(prefix, b"task"))
+                && (has_shell_prefix
+                    || (prefix.iter().all(u8::is_ascii_digit) && prefix.iter().any(|&b| b != b'0')))
             {
                 return true;
             }
@@ -1567,5 +1655,35 @@ mod unit_tests {
         let diag = analyze_diagnostics(&lines, 0, 0);
         assert!(!diag.has_fatal_trace);
         assert!(diag.protected_lines.iter().all(|&p| !p));
+    }
+
+    #[test]
+    fn classifies_infra_and_signal_fatals_linearly_without_prose_false_positives() {
+        let fatal_lines = vec![
+            "OSError: [Errno 28] No space left on device",
+            "No space left on device",
+            "Disk quota exceeded",
+            "git@github.com: Permission denied (publickey).",
+            "/mnt/data/train.pt: Permission denied",
+            "Aborted",
+            "run.sh: line 12: 4512 Aborted   python train.py",
+            "4512 Aborted (core dumped)",
+            "mpirun noticed that process rank 3 with PID 0 on node gpu-02 exited on signal 9 (Killed).",
+        ];
+        let fatal_diag = analyze_diagnostics(&fatal_lines, 0, 0);
+        assert!(fatal_diag.has_fatal_trace);
+        assert!(fatal_diag.protected_lines.iter().all(|&p| p));
+
+        let repeated_aborted = format!("INFO {}", "1 aborted ".repeat(2048));
+        let benign_lines = vec![
+            "user aborted cleanly",
+            "operation aborted",
+            "request aborted by client",
+            "permission denied errors are caught",
+            repeated_aborted.as_str(),
+        ];
+        let benign_diag = analyze_diagnostics(&benign_lines, 0, 0);
+        assert!(!benign_diag.has_fatal_trace);
+        assert!(benign_diag.protected_lines.iter().all(|&p| !p));
     }
 }

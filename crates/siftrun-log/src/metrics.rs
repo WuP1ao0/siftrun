@@ -306,6 +306,25 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
+        if feats.has_lbracket
+            && feats.has_eq_or_colon
+            && let Some(dgs_metrics) = try_extract_3dgs_eval_line(trimmed, banner_epoch)
+        {
+            active_table = None;
+            active_csv_headers = None;
+            let can_skip = !has_conflicting_same_name_uncoord(&dgs_metrics);
+            for metric in dgs_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
         if feats.has_table_bar
             && let Some(table_metrics) =
                 try_parse_table_line(trimmed, &mut active_table, banner_epoch)
@@ -666,6 +685,167 @@ fn strip_catboost_iter_annotation(val: &str) -> &str {
         }
     }
     val
+}
+
+fn try_extract_3dgs_eval_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    if is_system_error_kv_skip_line(line) || starts_with_error_class_prefix(line) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = find_ascii_ci(&bytes[search_from..], b"iter") {
+        let iter_pos = search_from + rel;
+        search_from = iter_pos + 4;
+
+        let mut left = iter_pos;
+        while left > 0 && matches!(bytes[left - 1], b' ' | b'\t') {
+            left -= 1;
+        }
+        if left == 0 || bytes[left - 1] != b'[' {
+            continue;
+        }
+
+        let after_iter = iter_pos + 4;
+        if after_iter >= n || !matches!(bytes[after_iter], b' ' | b'\t') {
+            continue;
+        }
+        let digits_start = skip_ascii_hspaces(bytes, after_iter);
+        let mut digits_end = digits_start;
+        while digits_end < n && bytes[digits_end].is_ascii_digit() {
+            digits_end += 1;
+        }
+        if digits_end == digits_start {
+            continue;
+        }
+        let close_pos = skip_ascii_hspaces(bytes, digits_end);
+        if close_pos >= n || bytes[close_pos] != b']' {
+            continue;
+        }
+        let Ok(step_u64) = line[digits_start..digits_end].parse::<u64>() else {
+            continue;
+        };
+        let Ok(step) = i64::try_from(step_u64) else {
+            continue;
+        };
+
+        let eval_pos = skip_ascii_hspaces(bytes, close_pos + 1);
+        if !starts_with_ascii_ci(&bytes[eval_pos..], b"evaluating") {
+            continue;
+        }
+        let after_eval = eval_pos + 10;
+        if after_eval >= n || !matches!(bytes[after_eval], b' ' | b'\t') {
+            continue;
+        }
+        let split_start = skip_ascii_hspaces(bytes, after_eval);
+        let mut split_end = split_start;
+        while split_end < n
+            && (bytes[split_end].is_ascii_alphanumeric() || matches!(bytes[split_end], b'_' | b'-'))
+        {
+            split_end += 1;
+        }
+        let split_len = split_end - split_start;
+        if split_len == 0
+            || split_len > 32
+            || !bytes[split_start..split_end]
+                .iter()
+                .any(u8::is_ascii_alphanumeric)
+        {
+            continue;
+        }
+        let colon_pos = skip_ascii_hspaces(bytes, split_end);
+        if colon_pos >= n || bytes[colon_pos] != b':' {
+            continue;
+        }
+
+        let split_lower = line[split_start..split_end].to_ascii_lowercase();
+        let tail = &line[colon_pos + 1..];
+        let tokens: Vec<&str> = tail.split_ascii_whitespace().collect();
+        let mut metrics = Vec::new();
+        let mut key_buf = [0u8; 64];
+        let mut idx = 0usize;
+
+        while idx + 1 < tokens.len() {
+            let key_tok = tokens[idx];
+            if key_tok.is_ascii() && (2..=16).contains(&key_tok.len()) {
+                let key_lower = lowercase_ascii_into(key_tok.as_bytes(), &mut key_buf);
+                if is_known_3dgs_metric_key(key_lower) {
+                    let raw_val_tok = tokens[idx + 1];
+                    let val_tok = trim_value_punctuation(raw_val_tok);
+                    if let Some(mut parsed) = parse_metric_value(val_tok) {
+                        let had_trailing_sep = raw_val_tok.ends_with([',', ';']);
+                        idx += 2;
+                        if !had_trailing_sep
+                            && let ParsedValue::Finite { value, unit: None } = parsed
+                            && idx < tokens.len()
+                            && let Some(unit) =
+                                parse_3dgs_spaced_unit(trim_value_punctuation(tokens[idx]))
+                        {
+                            parsed = ParsedValue::Finite {
+                                value,
+                                unit: Some(unit),
+                            };
+                            idx += 1;
+                        }
+                        metrics.push(build_metric(
+                            format!("{split_lower}/{key_lower}"),
+                            Some(step),
+                            banner_epoch,
+                            parsed,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        if !metrics.is_empty() {
+            return Some(metrics);
+        }
+    }
+
+    None
+}
+
+fn is_known_3dgs_metric_key(key: &str) -> bool {
+    matches!(
+        key,
+        "l1" | "l2"
+            | "psnr"
+            | "ssim"
+            | "lpips"
+            | "mse"
+            | "mae"
+            | "rmse"
+            | "fid"
+            | "iou"
+            | "miou"
+            | "ap"
+            | "map"
+            | "f1"
+            | "loss"
+            | "acc"
+            | "accuracy"
+            | "precision"
+            | "recall"
+            | "snr"
+            | "sdr"
+    )
+}
+
+fn parse_3dgs_spaced_unit(token: &str) -> Option<&'static str> {
+    if token.eq_ignore_ascii_case("db") {
+        return Some("dB");
+    }
+    if token == "%" {
+        return Some("%");
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1633,21 +1813,28 @@ fn parse_pipe_kv_value(rhs: &str, default_unit: Option<&'static str>) -> Option<
     if trimmed.is_empty() {
         return None;
     }
-    let parsed = parse_metric_value(trim_value_punctuation(trimmed)).or_else(|| {
-        let bytes = trimmed.as_bytes();
-        let v_end = scan_value_token_end(bytes, 0);
-        if v_end == 0 {
-            return None;
-        }
-        if let Some(pm_end) = try_extend_kv_pm_span(trimmed, bytes, 0, v_end) {
-            let pm_raw = trim_value_punctuation(&trimmed[..pm_end]);
-            if let Some(pm_parsed) = parse_metric_value(pm_raw) {
-                return Some(pm_parsed);
+    let parsed = parse_metric_value(trim_value_punctuation(trimmed))
+        .or_else(|| {
+            let bytes = trimmed.as_bytes();
+            try_parse_kv_fraction_percent(trimmed, bytes, 0)
+                .filter(|(_, end)| trimmed[*end..].trim().is_empty())
+                .map(|(parsed_frac, _)| parsed_frac)
+        })
+        .or_else(|| {
+            let bytes = trimmed.as_bytes();
+            let v_end = scan_value_token_end(bytes, 0);
+            if v_end == 0 {
+                return None;
             }
-        }
-        let val_raw = trim_value_punctuation(&trimmed[..v_end]);
-        parse_metric_value(val_raw)
-    })?;
+            if let Some(pm_end) = try_extend_kv_pm_span(trimmed, bytes, 0, v_end) {
+                let pm_raw = trim_value_punctuation(&trimmed[..pm_end]);
+                if let Some(pm_parsed) = parse_metric_value(pm_raw) {
+                    return Some(pm_parsed);
+                }
+            }
+            let val_raw = trim_value_punctuation(&trimmed[..v_end]);
+            parse_metric_value(val_raw)
+        })?;
     Some(match parsed {
         ParsedValue::Finite { value, unit: None } if default_unit.is_some() => {
             ParsedValue::Finite {
@@ -3851,7 +4038,14 @@ fn extract_kv_line(
                         && !looks_like_user_at_host_port(key_lower, delim, sep, v_start)
                     {
                         let mut chosen_end = v_end;
-                        let parsed = if let Some(pm_end) =
+                        let mut parsed = if has_percent
+                            && has_lparen
+                            && let Some((frac_parsed, frac_end)) =
+                                try_parse_kv_fraction_percent(line, bytes, v_start)
+                        {
+                            chosen_end = frac_end;
+                            Some(frac_parsed)
+                        } else if let Some(pm_end) =
                             try_extend_kv_pm_span(line, bytes, v_start, v_end)
                         {
                             let pm_raw = trim_value_punctuation(&line[v_start..pm_end]);
@@ -3864,6 +4058,16 @@ fn extract_kv_line(
                         } else {
                             parse_metric_value(val_raw)
                         };
+                        if let Some(ParsedValue::Finite { value, unit: None }) = parsed
+                            && let Some((unit, unit_end)) =
+                                try_consume_spaced_db_unit(line, bytes, chosen_end)
+                        {
+                            parsed = Some(ParsedValue::Finite {
+                                value,
+                                unit: Some(unit),
+                            });
+                            chosen_end = unit_end;
+                        }
                         if let Some(parsed) = parsed {
                             let at_chunk_start = is_chunk_head_line && key_start == 0;
                             raw_pairs.push((key_lower.to_owned(), parsed, at_chunk_start));
@@ -4361,6 +4565,99 @@ fn parse_unit_suffix(suffix: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_scientific_unit(
+    suffix: &str,
+    has_space: bool,
+    num_has_decimal: bool,
+) -> Option<&'static str> {
+    if let Some(unit) = parse_unit_suffix(suffix) {
+        return Some(unit);
+    }
+    if (has_space || num_has_decimal) && suffix.eq_ignore_ascii_case("db") {
+        return Some("dB");
+    }
+    None
+}
+
+fn try_consume_spaced_db_unit(
+    line: &str,
+    bytes: &[u8],
+    val_end: usize,
+) -> Option<(&'static str, usize)> {
+    let n = bytes.len();
+    if val_end >= n || !matches!(bytes[val_end], b' ' | b'\t') {
+        return None;
+    }
+    let unit_start = skip_ascii_hspaces(bytes, val_end);
+    if unit_start >= n {
+        return None;
+    }
+    let unit_end = scan_value_token_end(bytes, unit_start);
+    if unit_end <= unit_start {
+        return None;
+    }
+    let unit_raw = &line[unit_start..unit_end];
+    let unit_clean = unit_raw.trim_end_matches('.');
+    if !unit_clean.eq_ignore_ascii_case("db") {
+        return None;
+    }
+    let next_non_ws = skip_ascii_hspaces(bytes, unit_end);
+    if next_non_ws < n && matches!(bytes[next_non_ws], b'=' | b':') {
+        return None;
+    }
+    Some(("dB", unit_end))
+}
+
+fn try_parse_kv_fraction_percent(
+    line: &str,
+    bytes: &[u8],
+    v_start: usize,
+) -> Option<(ParsedValue, usize)> {
+    let n = bytes.len();
+    let mut num_end = v_start;
+    while num_end < n && bytes[num_end].is_ascii_digit() {
+        num_end += 1;
+    }
+    if num_end == v_start || num_end >= n || bytes[num_end] != b'/' {
+        return None;
+    }
+    let den_start = num_end + 1;
+    let mut den_end = den_start;
+    while den_end < n && bytes[den_end].is_ascii_digit() {
+        den_end += 1;
+    }
+    if den_end == den_start {
+        return None;
+    }
+    let denominator = line[den_start..den_end].parse::<u64>().ok()?;
+    if denominator == 0 {
+        return None;
+    }
+
+    let paren_pos = skip_ascii_hspaces(bytes, den_end);
+    if paren_pos >= n || bytes[paren_pos] != b'(' {
+        return None;
+    }
+    let pct_start = skip_ascii_hspaces(bytes, paren_pos + 1);
+    let pct_len = scan_finite_f64_prefix(&bytes[pct_start..])?;
+    let pct_sign = pct_start + pct_len;
+    if pct_sign + 1 >= n || bytes[pct_sign] != b'%' || bytes[pct_sign + 1] != b')' {
+        return None;
+    }
+    let value = line[pct_start..pct_sign].parse::<f64>().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+
+    Some((
+        ParsedValue::Finite {
+            value,
+            unit: Some("%"),
+        },
+        pct_sign + 2,
+    ))
+}
+
 fn find_pm_separator(s: &str) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let n = bytes.len();
@@ -4423,7 +4720,7 @@ fn try_extend_kv_pm_span(line: &str, bytes: &[u8], v_start: usize, v_end: usize)
             let unit_cand = trim_value_punctuation(&line[after_std..unit_end]);
             let next_non_ws = skip_ascii_hspaces(bytes, unit_end);
             let followed_by_kv_sep = next_non_ws < n && matches!(bytes[next_non_ws], b'=' | b':');
-            if !followed_by_kv_sep && parse_unit_suffix(unit_cand).is_some() {
+            if !followed_by_kv_sep && parse_scientific_unit(unit_cand, true, false).is_some() {
                 pm_end = unit_end;
             }
         }
@@ -4450,11 +4747,20 @@ fn parse_metric_value(raw: &str) -> Option<ParsedValue> {
             .is_finite()
             .then_some(ParsedValue::Finite { value, unit: None });
     }
-    if let Some(unit) = parse_unit_suffix(rest) {
+    let num_has_decimal = num_str.contains('.');
+    if let Some(unit) = parse_scientific_unit(rest, false, num_has_decimal) {
         let value = num_str.parse::<f64>().ok()?;
         return value.is_finite().then_some(ParsedValue::Finite {
             value,
             unit: Some(unit),
+        });
+    }
+    let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+    if rest_trimmed.len() < rest.len() && rest_trimmed.eq_ignore_ascii_case("db") {
+        let value = num_str.parse::<f64>().ok()?;
+        return value.is_finite().then_some(ParsedValue::Finite {
+            value,
+            unit: Some("dB"),
         });
     }
 
@@ -4463,7 +4769,7 @@ fn parse_metric_value(raw: &str) -> Option<ParsedValue> {
     let unit1 = if before_sep.is_empty() {
         None
     } else {
-        Some(parse_unit_suffix(before_sep)?)
+        Some(parse_scientific_unit(before_sep, false, num_has_decimal)?)
     };
 
     let after_sep = rest[sep_pos + sep_len..].trim_start_matches([' ', '\t']);
@@ -4479,11 +4785,17 @@ fn parse_metric_value(raw: &str) -> Option<ParsedValue> {
         return None;
     }
 
-    let std_rest = after_sep[std_end..].trim_matches([' ', '\t']);
+    let std_rest_raw = &after_sep[std_end..];
+    let std_rest = std_rest_raw.trim_matches([' ', '\t']);
+    let std_had_space = std_rest_raw.len() > std_rest.len();
     let unit2 = if std_rest.is_empty() {
         None
     } else {
-        Some(parse_unit_suffix(std_rest)?)
+        Some(parse_scientific_unit(
+            std_rest,
+            std_had_space,
+            std_str.contains('.'),
+        )?)
     };
 
     let value = num_str.parse::<f64>().ok()?;
@@ -5218,6 +5530,47 @@ mod unit_tests {
             0.924,
             1e-6
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_3dgs_mnist_fraction_percent_and_spaced_db_units_cleanly()
+    -> Result<(), Box<dyn Error>> {
+        let lines: Vec<String> = vec![
+            "[ITER 7000] Evaluating train: L1 0.0189 PSNR 31.12",
+            "[ITER 7000] Evaluating test: L1 0.0234 PSNR 29.85",
+            "Test set: Average loss: 0.0412, Accuracy: 9842/10000 (98.42%)",
+            "Step 500: SNR = 24.50 dB, SDR = 18.75 dB",
+            "Epoch 3/10",
+            "Step [50/200]",
+            "[ITER 10] Evaluating plan: nothing numeric",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let metrics = extract_metrics(&lines);
+        assert_eq!(metrics.len(), 8);
+
+        let expected: [(&str, Option<i64>, f64, Option<&str>); 8] = [
+            ("train/l1", Some(7000), 0.0189, None),
+            ("train/psnr", Some(7000), 31.12, None),
+            ("test/l1", Some(7000), 0.0234, None),
+            ("test/psnr", Some(7000), 29.85, None),
+            ("loss", None, 0.0412, None),
+            ("accuracy", None, 98.42, Some("%")),
+            ("snr", Some(500), 24.5, Some("dB")),
+            ("sdr", Some(500), 18.75, Some("dB")),
+        ];
+
+        for (name, step, val, unit) in expected {
+            let m = metrics
+                .iter()
+                .find(|m| m.name == name && m.step == step)
+                .ok_or_else(|| format!("missing expected metric {name} step={step:?}"))?;
+            assert_eq!(m.unit.as_deref(), unit);
+            assert!(approx_eq(m.value_f64.ok_or("finite")?, val, 1e-6));
+        }
         Ok(())
     }
 }
