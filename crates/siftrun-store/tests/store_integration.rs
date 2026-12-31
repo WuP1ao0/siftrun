@@ -3350,3 +3350,241 @@ fn search_logs_fts_dual_stream_shared_seq_and_zero_seq_symbol_query_preserves_sr
     assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
     Ok(())
 }
+
+#[test]
+fn search_logs_fts_quoted_phrase_skips_hyphenated_decoys_under_limit() -> Result<(), Box<dyn Error>>
+{
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c26_v24a_phrase")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c26_v24a_phrase",
+        "exp_c26_v24a_phrase",
+        None,
+        1000,
+    )?)?;
+
+    for i in 0..6u64 {
+        let text = format!("INFO chunk_{i} out-of-memory guard enabled on device {i}");
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq: i + 1,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text,
+            artifact_ref: None,
+            created_at_ms: 1001 + i as i64,
+        })?;
+    }
+
+    let sentinel = "FATAL real out of memory event REAL_PHRASE_SENTINEL";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp.exp_id.clone(),
+        stream: LogStream::Stderr,
+        seq: 7,
+        raw_bytes: sentinel.len(),
+        compacted_bytes: sentinel.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: true,
+        content_text: sentinel.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1007,
+    })?;
+
+    let hits = store.search_logs_fts(&exp.exp_id, "\"out of memory\"", None, None, 3)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].seq, 7);
+    assert_eq!(hits[0].stream, LogStream::Stderr);
+    assert!(hits[0].content_text.contains("REAL_PHRASE_SENTINEL"));
+    assert!(
+        hits.iter()
+            .all(|c| !c.content_text.contains("out-of-memory"))
+    );
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn search_logs_fts_unicode_quoted_phrase_skips_hyphenated_decoys_under_limit()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c26_unicode_phrase")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c26_unicode_phrase",
+        "exp_c26_unicode_phrase",
+        None,
+        1000,
+    )?)?;
+
+    let chunks = [
+        (1u64, "step 1 模型-精度 监控开启 decoy_1"),
+        (2u64, "step 2 模型/精度 校验通过 decoy_2"),
+        (3u64, "step 3 模型_精度 基线对齐 decoy_3"),
+        (4u64, "step 4 模型-精度 噪声输出 decoy_4"),
+        (
+            5u64,
+            "step 5 评估结果 模型 精度 达标 REAL_UNICODE_PHRASE_HIT",
+        ),
+        (
+            6u64,
+            "step 6 model übung 精度 verified UNICODE_CASE_PHRASE_HIT",
+        ),
+    ];
+    for (seq, text) in chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream: LogStream::Stdout,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + seq as i64,
+        })?;
+    }
+
+    let cn_hits = store.search_logs_fts(&exp.exp_id, "\"模型 精度\"", None, None, 2)?;
+    assert_eq!(cn_hits.len(), 1);
+    assert_eq!(cn_hits[0].seq, 5);
+    assert!(cn_hits[0].content_text.contains("REAL_UNICODE_PHRASE_HIT"));
+
+    let mixed_case_hits = store.search_logs_fts(&exp.exp_id, "\"Übung 精度\"", None, None, 2)?;
+    assert_eq!(mixed_case_hits.len(), 1);
+    assert_eq!(mixed_case_hits[0].seq, 6);
+    assert!(
+        mixed_case_hits[0]
+            .content_text
+            .contains("UNICODE_CASE_PHRASE_HIT")
+    );
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn search_logs_fts_dual_stream_shared_seq_and_zero_seq_quoted_phrase_preserves_sr012()
+-> Result<(), Box<dyn Error>> {
+    use std::collections::HashSet;
+
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_c26_sr012_phrase")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_c26_sr012_phrase",
+        "exp_c26_sr012_phrase",
+        None,
+        1000,
+    )?)?;
+
+    let rows = [
+        (
+            0u64,
+            LogStream::Stderr,
+            "ZERO_SEQ_STDERR preout of memorypost fallback hit",
+            true,
+        ),
+        (
+            0u64,
+            LogStream::Stdout,
+            "ZERO_SEQ_STDOUT CUDA out of memory probe ok",
+            false,
+        ),
+        (
+            1u64,
+            LogStream::Stdout,
+            "INFO seq 1 out-of-memory guard decoy",
+            false,
+        ),
+        (
+            1u64,
+            LogStream::Stderr,
+            "SHARED_SEQ_1_STDERR fatal out of memory on gpu1",
+            true,
+        ),
+        (
+            2u64,
+            LogStream::Stdout,
+            "SHARED_SEQ_2_STDOUT worker out of memory retry",
+            false,
+        ),
+        (
+            2u64,
+            LogStream::Stderr,
+            "SHARED_SEQ_2_STDERR worker out of memory abort",
+            true,
+        ),
+        (
+            3u64,
+            LogStream::Stdout,
+            "INFO seq 3 out-of-memory guard decoy",
+            false,
+        ),
+        (
+            4u64,
+            LogStream::Stdout,
+            "SEQ_4_STDOUT out of memory summary",
+            false,
+        ),
+        (
+            5u64,
+            LogStream::Stdout,
+            "SEQ_5_STDOUT out of memory cleanup",
+            false,
+        ),
+    ];
+    for (idx, (seq, stream, text, has_fatal_trace)) in rows.into_iter().enumerate() {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp.exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1000 + idx as i64,
+        })?;
+    }
+
+    let page1 = store.search_logs_fts(&exp.exp_id, "\"out of memory\"", None, None, 5)?;
+    assert_eq!(page1.len(), 5);
+    assert_eq!(
+        page1.iter().map(|c| (c.stream, c.seq)).collect::<Vec<_>>(),
+        vec![
+            (LogStream::Stderr, 0),
+            (LogStream::Stdout, 0),
+            (LogStream::Stderr, 1),
+            (LogStream::Stdout, 2),
+            (LogStream::Stderr, 2),
+        ]
+    );
+    assert!(page1[0].content_text.contains("ZERO_SEQ_STDERR"));
+    assert!(page1[1].content_text.contains("ZERO_SEQ_STDOUT"));
+    assert!(page1[2].content_text.contains("SHARED_SEQ_1_STDERR"));
+    assert!(
+        page1
+            .iter()
+            .all(|c| !c.content_text.contains("out-of-memory"))
+    );
+    let ids: HashSet<i64> = page1.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(ids.len(), page1.len());
+
+    let page2 = store.search_logs_fts(&exp.exp_id, "\"out of memory\"", None, Some(2), 5)?;
+    assert_eq!(
+        page2.iter().map(|c| (c.stream, c.seq)).collect::<Vec<_>>(),
+        vec![(LogStream::Stdout, 4), (LogStream::Stdout, 5)]
+    );
+
+    assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}

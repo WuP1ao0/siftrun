@@ -50,6 +50,24 @@ pub(crate) fn is_symbol_carrying_term(term: &str) -> bool {
         .any(|ch| !ch.is_alphanumeric() && !ch.is_whitespace())
 }
 
+pub(crate) fn requires_exact_substring_pushdown(term: &str) -> bool {
+    is_symbol_carrying_term(term) || term.chars().any(char::is_whitespace)
+}
+
+pub(crate) fn partition_exact_substring_terms(terms: &[String]) -> PartitionedSearchTerms {
+    let exact_terms: Vec<String> = terms
+        .iter()
+        .filter(|term| requires_exact_substring_pushdown(term))
+        .cloned()
+        .collect();
+    let mut partitioned = partition_search_terms(&exact_terms);
+    partitioned
+        .unicode_lower
+        .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    partitioned
+}
+
+#[cfg(test)]
 pub(crate) fn partition_symbol_search_terms(terms: &[String]) -> PartitionedSearchTerms {
     let symbol_terms: Vec<String> = terms
         .iter()
@@ -170,8 +188,9 @@ fn quote_fts5_term(term: &str) -> String {
 mod tests {
     use super::{
         escape_fts5_query, extract_search_terms, is_symbol_carrying_term,
-        matches_all_lowercase_terms, matches_all_terms_ignore_ascii_case, partition_search_terms,
-        partition_symbol_search_terms,
+        matches_all_lowercase_terms, matches_all_terms_ignore_ascii_case,
+        partition_exact_substring_terms, partition_search_terms, partition_symbol_search_terms,
+        requires_exact_substring_pushdown,
     };
 
     #[test]
@@ -355,6 +374,47 @@ mod tests {
         assert_eq!(
             partitioned.unicode_lower,
             vec!["精度=99%".to_owned(), "übung=1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn exact_substring_pushdown_covers_symbols_and_quoted_phrases_only() {
+        for exact in [
+            "out of memory",
+            "CUDA out of memory",
+            "模型 精度",
+            "C++",
+            "lr=1e-4",
+            "error[E0308]",
+            "Acc@1",
+        ] {
+            assert!(
+                requires_exact_substring_pushdown(exact),
+                "expected exact pushdown term: {exact}"
+            );
+        }
+        for plain in ["NCCL", "timeout", "进度", "Übung"] {
+            assert!(
+                !requires_exact_substring_pushdown(plain),
+                "expected plain non-pushdown term: {plain}"
+            );
+        }
+
+        let terms = extract_search_terms(
+            "NCCL timeout 进度 Übung \"out of memory\" \"CUDA out of memory\" \"out of memory\" C++ \"模型 精度\" \"Übung 精度\"",
+        );
+        let partitioned = partition_exact_substring_terms(&terms);
+        assert_eq!(
+            partitioned.ascii_lower,
+            vec![
+                "cuda out of memory".to_owned(),
+                "out of memory".to_owned(),
+                "c++".to_owned(),
+            ]
+        );
+        assert_eq!(
+            partitioned.unicode_lower,
+            vec!["übung 精度".to_owned(), "模型 精度".to_owned()]
         );
     }
 }
