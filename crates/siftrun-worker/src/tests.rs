@@ -23,9 +23,11 @@ use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::{StreamCoalescer, find_frame_split};
 use crate::runtime::{WorkerRuntime, describe_silent_exit_hint, executors_from_iter};
 use crate::summary::{
-    SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
-    normalize_volatile_fatal_signature, parse_search_terms, strip_rank_prefix,
-    truncate_fatal_line_head_tail, truncate_line_around_match,
+    ParsedSearchTerm, SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
+    has_assertion_failed, is_fatal_diagnostic_line, line_matches_parsed_term,
+    line_matches_search_term, normalize_volatile_fatal_signature, parse_search_terms,
+    parse_structured_search_terms, strip_rank_prefix, truncate_fatal_line_head_tail,
+    truncate_line_around_match,
 };
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
@@ -7321,7 +7323,7 @@ fn search_unicode_case_folding_parity_and_safe_truncation_around_match()
 
     let expanding_prefix = "İ".repeat(160);
     let long_dotted_i = format!("{expanding_prefix} tail übung_eval_pass suffix_end");
-    let terms_uebung = parse_search_terms("ÜBUNG");
+    let terms_uebung = parse_structured_search_terms("ÜBUNG");
     let clipped_dotted_i = truncate_line_around_match(&long_dotted_i, &terms_uebung, 120);
     assert!(clipped_dotted_i.len() <= 120);
     assert!(clipped_dotted_i.contains("übung_eval_pass"));
@@ -7341,7 +7343,7 @@ fn search_unicode_case_folding_parity_and_safe_truncation_around_match()
         "结尾".repeat(30)
     );
     for query in ["ÜBUNG", "验证集准确率", "ß", "İ"] {
-        let terms = parse_search_terms(query);
+        let terms = parse_structured_search_terms(query);
         for max_bytes in [2usize, 16, 64, 120, 200] {
             let truncated = truncate_line_around_match(&mixed_long, &terms, max_bytes);
             assert!(truncated.len() <= max_bytes);
@@ -9728,6 +9730,470 @@ fn summary_prioritizes_cpp_cuda_dynamo_asan_and_curl_fatals_over_35_distinct_tea
     assert!(!fp_joined.contains("curl: (1234)"));
     assert!(!fp_joined.contains("BackendCompilerFailedHelper"));
     assert!(fp_joined.contains("subsystem_quartz"));
+
+    Ok(())
+}
+
+#[test]
+fn search_exact_cpp_and_quoted_phrase_reject_false_positives_and_rank_exact_first()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        parse_structured_search_terms("C++ \"CUDA out of memory\""),
+        vec![
+            ParsedSearchTerm {
+                text: "c++".to_owned(),
+                quoted: false,
+            },
+            ParsedSearchTerm {
+                text: "cuda out of memory".to_owned(),
+                quoted: true,
+            },
+        ]
+    );
+    assert!(!line_matches_search_term(
+        "build step 0: gcc -c src/module_0.c -o build/module_0.o",
+        "c++",
+    ));
+    assert!(!line_matches_search_term("gcc -g main.c", "g++"));
+    assert!(!line_matches_search_term("alpha beta", "a+"));
+    assert!(!line_matches_search_term("epoch 1 error", "e_1"));
+    assert!(line_matches_search_term(
+        "fatal: c++ abi mismatch real_cpp_sentinel",
+        "c++",
+    ));
+    assert!(!line_matches_parsed_term(
+        "info unrelated cuda memory note out of order",
+        &ParsedSearchTerm {
+            text: "cuda out of memory".to_owned(),
+            quoted: true,
+        },
+    ));
+    assert!(line_matches_search_term(
+        "epoch 1 train loss 0.42",
+        "train_loss",
+    ));
+    assert!(!line_matches_parsed_term(
+        "epoch 1 train loss 0.42",
+        &ParsedSearchTerm {
+            text: "train_loss".to_owned(),
+            quoted: true,
+        },
+    ));
+
+    let exp_cpp = ExperimentId::new("exp_c20_cpp_exact")?;
+    let mut cpp_chunks = Vec::new();
+    for idx in 0..15u64 {
+        cpp_chunks.push(make_chunk_record(
+            &exp_cpp,
+            i64::try_from(idx + 1).unwrap_or(1),
+            idx + 1,
+            LogStream::Stdout,
+            false,
+            format!("build step {idx}: gcc -c src/module_{idx}.c -o build/module_{idx}.o\n"),
+        ));
+    }
+    cpp_chunks.push(make_chunk_record(
+        &exp_cpp,
+        16,
+        16,
+        LogStream::Stdout,
+        true,
+        "fatal: C++ ABI mismatch (_GLIBCXX_USE_CXX11_ABI=0) REAL_CPP_SENTINEL\n".to_owned(),
+    ));
+
+    let cpp_views = chunks_to_matching_line_views(&cpp_chunks, "C++", 5, 256);
+    assert_eq!(cpp_views.len(), 1);
+    assert!(cpp_views[0].text.contains("REAL_CPP_SENTINEL"));
+    assert!(!cpp_views.iter().any(|l| l.text.contains("gcc -c")));
+
+    let temp = TempWorkspace::new("c20_t3_search_parity")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9201)));
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_000_920_000)),
+        make_config(temp.path.clone(), false, 1_000)?,
+    )?;
+    seed_experiment_for_summary_test(&store, &exp_cpp, "c20_cpp_exact")?;
+    for chunk in &cpp_chunks {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_cpp.clone(),
+            stream: chunk.stream,
+            seq: chunk.seq,
+            raw_bytes: chunk.raw_bytes,
+            compacted_bytes: chunk.compacted_bytes,
+            raw_line_count: chunk.raw_line_count,
+            compacted_line_count: chunk.compacted_line_count,
+            has_fatal_trace: chunk.has_fatal_trace,
+            content_text: chunk.content_text.clone(),
+            artifact_ref: None,
+            created_at_ms: chunk.created_at_ms,
+        })?;
+    }
+    let cpp_rt_env = runtime.query_log_and_metrics(
+        RequestId::new("req_c20_cpp_search")?,
+        LogAndMetricsInput {
+            exp_id: exp_cpp,
+            mode: LogQueryMode::Search,
+            query: Some("C++".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(5),
+        },
+    );
+    assert_eq!(cpp_rt_env.status, EnvelopeStatus::Ok);
+    let cpp_rt_data = cpp_rt_env.data.ok_or("missing cpp runtime search data")?;
+    assert_eq!(cpp_rt_data.log_lines.len(), 1);
+    assert!(cpp_rt_data.log_lines[0].text.contains("REAL_CPP_SENTINEL"));
+    assert!(
+        !cpp_rt_data
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("gcc -c"))
+    );
+
+    let exp_phrase = ExperimentId::new("exp_c20_quoted_phrase")?;
+    let mixed_phrase_content = concat!(
+        "INFO startup header line 0\n",
+        "INFO unrelated CUDA memory note out of order\n",
+        "INFO middle separator line 1\n",
+        "RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB\n",
+        "INFO middle separator line 3\n",
+    );
+    let phrase_chunk = make_chunk_record(
+        &exp_phrase,
+        1,
+        1,
+        LogStream::Stdout,
+        true,
+        mixed_phrase_content.to_owned(),
+    );
+    let phrase_views = chunks_to_matching_line_views(
+        std::slice::from_ref(&phrase_chunk),
+        "\"CUDA out of memory\"",
+        5,
+        256,
+    );
+    assert!(!phrase_views.is_empty());
+    assert!(
+        phrase_views[0]
+            .text
+            .contains("RuntimeError: CUDA out of memory")
+    );
+    assert!(!phrase_views.iter().any(|l| l.text.contains("out of order")));
+
+    seed_experiment_for_summary_test(&store, &exp_phrase, "c20_quoted_phrase")?;
+    let out_of_order_only = "INFO unrelated CUDA memory note out of order\n";
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_phrase.clone(),
+        stream: LogStream::Stdout,
+        seq: 1,
+        raw_bytes: out_of_order_only.len(),
+        compacted_bytes: out_of_order_only.len(),
+        raw_line_count: 1,
+        compacted_line_count: 1,
+        has_fatal_trace: false,
+        content_text: out_of_order_only.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_920_100,
+    })?;
+    store.append_log_chunk(&NewLogChunk {
+        exp_id: exp_phrase.clone(),
+        stream: LogStream::Stdout,
+        seq: 2,
+        raw_bytes: mixed_phrase_content.len(),
+        compacted_bytes: mixed_phrase_content.len(),
+        raw_line_count: 5,
+        compacted_line_count: 5,
+        has_fatal_trace: true,
+        content_text: mixed_phrase_content.to_owned(),
+        artifact_ref: None,
+        created_at_ms: 1_700_000_920_101,
+    })?;
+    let fts_phrase_hits =
+        store.search_logs_fts(&exp_phrase, "\"CUDA out of memory\"", None, None, 5)?;
+    assert_eq!(fts_phrase_hits.len(), 1);
+    assert_eq!(fts_phrase_hits[0].seq, 2);
+
+    let exp_compound = ExperimentId::new("exp_c20_compound_rank")?;
+    let subtoken_only_chunk = make_chunk_record(
+        &exp_compound,
+        1,
+        1,
+        LogStream::Stdout,
+        false,
+        "step 1: train loss = 0.812\n".to_owned(),
+    );
+    let subtoken_views = chunks_to_matching_line_views(
+        std::slice::from_ref(&subtoken_only_chunk),
+        "train_loss",
+        5,
+        256,
+    );
+    assert_eq!(subtoken_views.len(), 1);
+    assert!(subtoken_views[0].text.contains("train loss = 0.812"));
+
+    let mixed_rank_chunk = make_chunk_record(
+        &exp_compound,
+        2,
+        2,
+        LogStream::Stdout,
+        false,
+        concat!(
+            "step 1: train loss = 0.812\n",
+            "step 2: separator line\n",
+            "step 3: train_loss = 0.415\n",
+        )
+        .to_owned(),
+    );
+    let ranked_views = chunks_to_matching_line_views(
+        std::slice::from_ref(&mixed_rank_chunk),
+        "train_loss",
+        5,
+        256,
+    );
+    assert!(ranked_views.len() >= 2);
+    assert!(ranked_views[0].text.contains("train_loss = 0.415"));
+    assert!(ranked_views[1].text.contains("train loss = 0.812"));
+
+    let long_quoted_center_line = format!(
+        "train loss header {} late_exact_sentinel_token tail",
+        "x".repeat(260)
+    );
+    let quoted_and_exact_terms =
+        parse_structured_search_terms("\"train_loss\" late_exact_sentinel_token");
+    let clipped_quoted =
+        truncate_line_around_match(&long_quoted_center_line, &quoted_and_exact_terms, 96);
+    assert!(clipped_quoted.len() <= 96);
+    assert!(clipped_quoted.contains("late_exact_sentinel_token"));
+
+    Ok(())
+}
+
+#[test]
+fn summary_prioritizes_infra_and_signal_fatals_over_35_distinct_teardown_lines()
+-> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, &str); 13] = [
+        (
+            "bare_enospc",
+            "cp: error writing '/mnt/ckpt/model.pt': No space left on device",
+            "No space left on device",
+        ),
+        (
+            "bare_edquot",
+            "write failed: Disk quota exceeded",
+            "Disk quota exceeded",
+        ),
+        (
+            "mpirun_sig9",
+            "mpirun noticed that process rank 3 with PID 48120 on node gpu04 exited on signal 9 (Killed).",
+            "exited on signal 9",
+        ),
+        (
+            "ssh_perm_denied",
+            "git@github.com: Permission denied (publickey).",
+            "Permission denied (publickey)",
+        ),
+        (
+            "ssh_perm_denied_multi_method",
+            "git@github.com: Permission denied (publickey,keyboard-interactive).",
+            "Permission denied (publickey,keyboard-interactive)",
+        ),
+        (
+            "colon_perm_denied",
+            "bash: ./run_train.sh: Permission denied",
+            "Permission denied",
+        ),
+        ("bare_aborted", "Aborted", "Aborted"),
+        (
+            "shell_aborted",
+            "run.sh: line 12: 4512 Aborted   python train.py",
+            "4512 Aborted",
+        ),
+        (
+            "shell_pid_eq_aborted",
+            "bash: pid=4512 Aborted",
+            "pid=4512 Aborted",
+        ),
+        (
+            "shell_bracket_pid_aborted",
+            "sh: [4512] Aborted",
+            "[4512] Aborted",
+        ),
+        (
+            "shell_oom_killed",
+            "run.sh: line 4: 18492 Killed   python train.py",
+            "18492 Killed",
+        ),
+        (
+            "exited_with_signal_11",
+            "worker rank 1 exited with signal 11",
+            "exited with signal 11",
+        ),
+        (
+            "terminated_with_signal_8",
+            "child process terminated with signal 8",
+            "terminated with signal 8",
+        ),
+    ];
+
+    for (case_idx, (name, fatal_line, expected_needle)) in cases.iter().enumerate() {
+        for has_fatal_flag in [false, true] {
+            let exp_id = ExperimentId::new(format!(
+                "exp_c20_v18d_{name}_{}",
+                usize::from(has_fatal_flag)
+            ))?;
+            let mut lines: Vec<String> = (0..10u32)
+                .map(|i| format!("INFO warmup_batch_{i} elapsed=0.{i}s"))
+                .collect();
+            lines.push((*fatal_line).to_owned());
+            lines.extend(distinct_teardown_35_lines("INFO teardown"));
+            let chunk = make_chunk_record(
+                &exp_id,
+                i64::try_from(case_idx + 1).unwrap_or(1),
+                1,
+                LogStream::Stdout,
+                has_fatal_flag,
+                format!("{}\n", lines.join("\n")),
+            );
+            let (selected, envelope_bytes) =
+                assemble_summary_bounded_envelope(&exp_id, &[chunk], 12)?;
+            assert!(envelope_bytes <= MAX_ENVELOPE_BYTES);
+            let joined = selected.join("\n");
+            assert!(
+                joined.contains(expected_needle),
+                "case {name} (has_fatal={has_fatal_flag}) missing '{expected_needle}' in summary:\n{joined}"
+            );
+        }
+    }
+
+    assert!(is_fatal_diagnostic_line("bash: pid=4512 Aborted"));
+    assert!(is_fatal_diagnostic_line("sh: [4512] Aborted"));
+    assert!(is_fatal_diagnostic_line("sh: (4512 Aborted"));
+    assert!(is_fatal_diagnostic_line(
+        "git@github.com: Permission denied (publickey,keyboard-interactive)."
+    ));
+    assert!(is_fatal_diagnostic_line(
+        "git@github.com: Permission denied (publickey,gssapi-keyex,gssapi-with-mic)."
+    ));
+    assert!(!is_fatal_diagnostic_line("0 aborted tasks"));
+    assert!(!is_fatal_diagnostic_line("0 killed workers"));
+    assert!(!is_fatal_diagnostic_line("INFO: permission denied_count=0"));
+
+    let fp_exp_id = ExperimentId::new("exp_c20_v18d_anti_fp")?;
+    let mut fp_lines = vec![
+        "user aborted cleanly".to_owned(),
+        "operation aborted".to_owned(),
+        "0 aborted tasks".to_owned(),
+        "0 killed workers".to_owned(),
+        "INFO: permission denied_count=0".to_owned(),
+        "permission denied errors are caught".to_owned(),
+        "process killed cleanly".to_owned(),
+        "killed 0 workers".to_owned(),
+        "received signal 110 during telemetry".to_owned(),
+    ];
+    fp_lines.extend(distinct_teardown_35_lines("INFO teardown"));
+    let fp_chunk = make_chunk_record(
+        &fp_exp_id,
+        99,
+        1,
+        LogStream::Stdout,
+        false,
+        format!("{}\n", fp_lines.join("\n")),
+    );
+    let (fp_selected, fp_bytes) = assemble_summary_bounded_envelope(&fp_exp_id, &[fp_chunk], 12)?;
+    assert!(fp_bytes <= MAX_ENVELOPE_BYTES);
+    let fp_joined = fp_selected.join("\n");
+    assert!(!fp_joined.contains("user aborted cleanly"));
+    assert!(!fp_joined.contains("operation aborted"));
+    assert!(!fp_joined.contains("0 aborted tasks"));
+    assert!(!fp_joined.contains("0 killed workers"));
+    assert!(!fp_joined.contains("permission denied_count=0"));
+    assert!(!fp_joined.contains("permission denied errors are caught"));
+    assert!(!fp_joined.contains("process killed cleanly"));
+    assert!(!fp_joined.contains("killed 0 workers"));
+    assert!(!fp_joined.contains("signal 110"));
+    assert!(fp_joined.contains("subsystem_quartz"));
+
+    Ok(())
+}
+
+#[test]
+fn has_assertion_failed_and_shell_termination_scans_are_linear_on_repeated_tokens() {
+    let repeated_assertion = "assertion ".repeat(4096);
+    assert!(!has_assertion_failed(&repeated_assertion));
+    assert!(has_assertion_failed(
+        "python: indexing.cu:1289: assertion `srcindex < srcselectdimsize` failed."
+    ));
+    assert!(has_assertion_failed(
+        "my_assertion assertion x > 0 failed: bad input"
+    ));
+    assert!(!has_assertion_failed(
+        "info assertion 'x' failed_gracefully with fallback"
+    ));
+    assert!(!has_assertion_failed("info my_assertion failed."));
+
+    let repeated_aborted = format!("INFO {}", "1 aborted ".repeat(2048));
+    assert!(!is_fatal_diagnostic_line(&repeated_aborted));
+
+    let repeated_killed = format!("INFO {}", "1 killed ".repeat(4096));
+    assert!(!is_fatal_diagnostic_line(&repeated_killed));
+}
+
+#[test]
+fn in_memory_store_search_logs_fts_sorts_by_seq_and_chunk_id_before_limit()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    store.ensure_workspace(&siftrun_core::WorkspaceRecord {
+        workspace_id: WorkspaceId::new("lab_ws")?,
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_700_000_930_000,
+        updated_at_ms: 1_700_000_930_000,
+    })?;
+    let exp_id = ExperimentId::new("exp_c20_fts_order_parity")?;
+    seed_experiment_for_summary_test(&store, &exp_id, "c20_fts_order_parity")?;
+
+    let entries = [
+        (LogStream::Stdout, 2u64, "C++ mismatch later seq=2 stdout\n"),
+        (LogStream::Stderr, 0u64, "C++ mismatch early seq=0 stderr\n"),
+        (LogStream::Stdout, 0u64, "C++ mismatch early seq=0 stdout\n"),
+    ];
+    for (idx, (stream, seq, text)) in entries.into_iter().enumerate() {
+        store.append_log_chunk(&NewLogChunk {
+            exp_id: exp_id.clone(),
+            stream,
+            seq,
+            raw_bytes: text.len(),
+            compacted_bytes: text.len(),
+            raw_line_count: 1,
+            compacted_line_count: 1,
+            has_fatal_trace: false,
+            content_text: text.to_owned(),
+            artifact_ref: None,
+            created_at_ms: 1_700_000_930_001 + i64::try_from(idx).unwrap_or(0),
+        })?;
+    }
+
+    let empty = store.search_logs_fts(&exp_id, "C++", None, None, 0)?;
+    assert!(empty.is_empty());
+
+    let top_two = store.search_logs_fts(&exp_id, "C++", None, None, 2)?;
+    assert_eq!(top_two.len(), 2);
+    assert_eq!(top_two[0].seq, 0);
+    assert_eq!(top_two[0].stream, LogStream::Stderr);
+    assert_eq!(top_two[1].seq, 0);
+    assert_eq!(top_two[1].stream, LogStream::Stdout);
+    assert!(top_two[0].chunk_id < top_two[1].chunk_id);
+
+    let all_three = store.search_logs_fts(&exp_id, "C++", None, None, 5)?;
+    assert_eq!(all_three.len(), 3);
+    assert_eq!(all_three[2].seq, 2);
+    assert_eq!(all_three[2].stream, LogStream::Stdout);
 
     Ok(())
 }

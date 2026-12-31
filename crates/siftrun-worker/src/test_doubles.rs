@@ -17,7 +17,22 @@ use siftrun_core::{
 };
 use tokio::sync::Notify;
 
-use crate::summary::{line_matches_search_term, parse_search_terms};
+use crate::summary::{ParsedSearchTerm, line_matches_parsed_term, parse_structured_search_terms};
+
+fn chunk_matches_structured_term(lower: &str, term: &ParsedSearchTerm) -> bool {
+    if term.text.is_empty() {
+        return false;
+    }
+    let has_symbol = term
+        .text
+        .chars()
+        .any(|ch| !ch.is_alphanumeric() && !ch.is_whitespace());
+    if term.quoted || has_symbol {
+        lower.contains(term.text.as_str())
+    } else {
+        line_matches_parsed_term(lower, term)
+    }
+}
 
 fn lock_guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -671,15 +686,18 @@ impl ExperimentStore for InMemoryStore {
         after_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let guard = lock_guard(&self.state);
-        let terms = parse_search_terms(query);
+        let terms = parse_structured_search_terms(query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
         let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
         let chunks = guard.chunks.get(exp_id).cloned().unwrap_or_default();
-        let has_non_ascii_terms = terms.iter().any(|term| !term.is_ascii());
-        let matches = chunks
+        let has_non_ascii_terms = terms.iter().any(|term| !term.text.is_ascii());
+        let mut matches: Vec<LogChunkRecord> = chunks
             .into_iter()
             .filter(|chunk| stream.is_none_or(|s| chunk.stream == s))
             .filter(|chunk| after_seq.is_none_or(|seq| chunk.seq > seq))
@@ -691,10 +709,11 @@ impl ExperimentStore for InMemoryStore {
                 };
                 terms
                     .iter()
-                    .all(|term| line_matches_search_term(&lower, term))
+                    .all(|term| chunk_matches_structured_term(&lower, term))
             })
-            .take(max_items)
             .collect();
+        matches.sort_by_key(|chunk| (chunk.seq, chunk.chunk_id));
+        matches.truncate(max_items);
         Ok(matches)
     }
 

@@ -1929,7 +1929,7 @@ fn is_validation_error_detail_line(line: &str) -> bool {
         && (body.contains("[type=") || body.contains("For further information visit"))
 }
 
-fn has_assertion_failed(lower: &str) -> bool {
+pub(crate) fn has_assertion_failed(lower: &str) -> bool {
     let bytes = lower.as_bytes();
     let mut search_from = 0usize;
     while let Some(rel) = lower[search_from..].find("assertion ") {
@@ -1951,6 +1951,7 @@ fn has_assertion_failed(lower: &str) -> bool {
                 }
                 f_pos = end_idx;
             }
+            return false;
         }
         search_from = pos + "assertion ".len();
     }
@@ -2090,7 +2091,7 @@ fn advance_fatal_continuation(
     false
 }
 
-fn is_fatal_diagnostic_line(line: &str) -> bool {
+pub(crate) fn is_fatal_diagnostic_line(line: &str) -> bool {
     let (body, _) = strip_rank_prefix(line);
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -2150,6 +2151,12 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
         "due to time limit",
         "cancelled at",
         "killed by signal",
+        "killed process",
+        "exited on signal",
+        "exited with signal",
+        "terminated with signal",
+        "no space left on device",
+        "disk quota exceeded",
         "srun: error",
         "panicked at",
         "segmentation fault",
@@ -2191,6 +2198,10 @@ fn is_fatal_diagnostic_line(line: &str) -> bool {
         || is_sanitizer_fatal_line(&lower)
         || has_standalone_word(&lower, "floating point exception")
         || has_standalone_word(&lower, "sigfpe")
+        || has_permission_denied_fatal(&lower)
+        || has_shell_killed(&lower)
+        || has_shell_or_bare_aborted(&lower)
+        || has_fatal_signal_number(&lower)
     {
         return true;
     }
@@ -2395,11 +2406,199 @@ fn has_standalone_special_float_token(lower: &str) -> bool {
     false
 }
 
+fn has_permission_denied_fatal(lower: &str) -> bool {
+    if lower.contains("permission denied (publickey") {
+        return true;
+    }
+    let needle = ": permission denied";
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let end_idx = search_from + rel + needle.len();
+        if end_idx == bytes.len() || !is_word_byte(bytes[end_idx]) {
+            return true;
+        }
+        search_from = end_idx;
+    }
+    false
+}
+
+fn earliest_shell_prefix_end(lower: &str) -> Option<usize> {
+    const PREFIXES: [&str; 5] = ["line ", "bash:", "sh:", "pid", "task"];
+    PREFIXES
+        .iter()
+        .filter_map(|needle| lower.find(needle).map(|pos| pos + needle.len()))
+        .min()
+}
+
+fn matches_shell_pid_termination_at(
+    bytes: &[u8],
+    idx: usize,
+    word_len: usize,
+    earliest_prefix_end: Option<usize>,
+) -> bool {
+    let n = bytes.len();
+    let after_idx = idx + word_len;
+    if idx == 0 || !matches!(bytes[idx - 1], b' ' | b'\t') {
+        return false;
+    }
+    let after_ok = after_idx == n
+        || matches!(
+            bytes[after_idx],
+            b' ' | b'\t' | b'.' | b',' | b':' | b';' | b'(' | b')'
+        );
+    if !after_ok {
+        return false;
+    }
+    let mut digits_end = idx - 1;
+    while digits_end > 0 && matches!(bytes[digits_end - 1], b' ' | b'\t') {
+        digits_end -= 1;
+    }
+    let closing_delim = if digits_end > 0 && matches!(bytes[digits_end - 1], b']' | b')') {
+        let d = bytes[digits_end - 1];
+        digits_end -= 1;
+        Some(d)
+    } else {
+        None
+    };
+    let mut digits_start = digits_end;
+    while digits_start > 0 && bytes[digits_start - 1].is_ascii_digit() {
+        digits_start -= 1;
+    }
+    if digits_start == digits_end {
+        return false;
+    }
+    let nonzero_pid = bytes[digits_start..digits_end].iter().any(|&b| b != b'0');
+    if !nonzero_pid {
+        return false;
+    }
+    if let Some(close) = closing_delim {
+        let expected_open = if close == b']' { b'[' } else { b'(' };
+        if digits_start == 0 || bytes[digits_start - 1] != expected_open {
+            return false;
+        }
+    }
+    if digits_start == 0 {
+        return true;
+    }
+    earliest_prefix_end.is_some_and(|end| end <= digits_start)
+        && matches!(
+            bytes[digits_start - 1],
+            b' ' | b'\t' | b':' | b'[' | b'(' | b'='
+        )
+}
+
+fn matches_shell_killed_at(bytes: &[u8], idx: usize, earliest_prefix_end: Option<usize>) -> bool {
+    let n = bytes.len();
+    let after_idx = idx + 6;
+    if idx == 0 && (after_idx == n || bytes[after_idx..].starts_with(b" (")) {
+        return true;
+    }
+    if after_idx == n && idx >= 2 && bytes[idx - 1] == b' ' && matches!(bytes[idx - 2], b':' | b')')
+    {
+        return true;
+    }
+    matches_shell_pid_termination_at(bytes, idx, 6, earliest_prefix_end)
+}
+
+fn has_shell_killed(lower: &str) -> bool {
+    let Some(first_rel) = lower.find("killed") else {
+        return false;
+    };
+    let bytes = lower.as_bytes();
+    let earliest_prefix_end = earliest_shell_prefix_end(lower);
+    let mut pos = first_rel;
+    loop {
+        if matches_shell_killed_at(bytes, pos, earliest_prefix_end) {
+            return true;
+        }
+        let search_from = pos + 6;
+        let Some(rel) = lower[search_from..].find("killed") else {
+            return false;
+        };
+        pos = search_from + rel;
+    }
+}
+
+fn matches_shell_aborted_at(bytes: &[u8], idx: usize, earliest_prefix_end: Option<usize>) -> bool {
+    let n = bytes.len();
+    let after_idx = idx + 7;
+    if idx == 0 && (after_idx == n || bytes[after_idx..].starts_with(b" (")) {
+        return true;
+    }
+    matches_shell_pid_termination_at(bytes, idx, 7, earliest_prefix_end)
+}
+
+fn has_shell_or_bare_aborted(lower: &str) -> bool {
+    let Some(first_rel) = lower.find("aborted") else {
+        return false;
+    };
+    let bytes = lower.as_bytes();
+    let earliest_prefix_end = earliest_shell_prefix_end(lower);
+    let mut pos = first_rel;
+    loop {
+        if matches_shell_aborted_at(bytes, pos, earliest_prefix_end) {
+            return true;
+        }
+        let search_from = pos + 7;
+        let Some(rel) = lower[search_from..].find("aborted") else {
+            return false;
+        };
+        pos = search_from + rel;
+    }
+}
+
+fn matches_fatal_signal_number_at(bytes: &[u8], idx: usize) -> bool {
+    if !bytes[idx..].starts_with(b"signal ") {
+        return false;
+    }
+    if idx > 0 && is_word_byte(bytes[idx - 1]) {
+        return false;
+    }
+    let after_prefix = idx + 7;
+    if after_prefix >= bytes.len() {
+        return false;
+    }
+    let sig_len = match bytes[after_prefix] {
+        b'6' | b'7' | b'8' | b'9' => 1,
+        b'1' if after_prefix + 1 < bytes.len() && bytes[after_prefix + 1] == b'1' => 2,
+        _ => return false,
+    };
+    let right_idx = after_prefix + sig_len;
+    right_idx == bytes.len() || !is_word_byte(bytes[right_idx])
+}
+
+fn has_fatal_signal_number(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("signal ") {
+        let pos = search_from + rel;
+        if matches_fatal_signal_number_at(bytes, pos) {
+            return true;
+        }
+        search_from = pos + 7;
+    }
+    false
+}
+
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSearchTerm {
+    pub(crate) text: String,
+    pub(crate) quoted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermMatchKind {
+    None,
+    Subtoken,
+    Exact,
+}
+
+pub(crate) fn parse_structured_search_terms(query: &str) -> Vec<ParsedSearchTerm> {
     let sanitized: String = query.chars().filter(|&ch| ch != '\0').collect();
     let chars: Vec<char> = sanitized.chars().collect();
     let n = chars.len();
@@ -2432,7 +2631,10 @@ pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
             }
             let trimmed = phrase.trim();
             if !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric) {
-                terms.push(trimmed.to_lowercase());
+                terms.push(ParsedSearchTerm {
+                    text: trimmed.to_lowercase(),
+                    quoted: true,
+                });
             }
         } else {
             let mut token = String::new();
@@ -2442,7 +2644,10 @@ pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
             }
             let trimmed = token.trim();
             if !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric) {
-                terms.push(trimmed.to_lowercase());
+                terms.push(ParsedSearchTerm {
+                    text: trimmed.to_lowercase(),
+                    quoted: false,
+                });
             }
         }
     }
@@ -2450,6 +2655,50 @@ pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
     terms
 }
 
+#[cfg(test)]
+pub(crate) fn parse_search_terms(query: &str) -> Vec<String> {
+    parse_structured_search_terms(query)
+        .into_iter()
+        .map(|term| term.text)
+        .collect()
+}
+
+fn line_matches_subtoken_fallback(line_lower: &str, term: &str) -> bool {
+    if term.is_empty() || term.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut subtoken_count = 0usize;
+    for part in term
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+    {
+        if part.chars().count() < 2 || !line_lower.contains(part) {
+            return false;
+        }
+        subtoken_count += 1;
+    }
+    subtoken_count >= 2
+}
+
+fn match_parsed_term(line_lower: &str, term: &ParsedSearchTerm) -> TermMatchKind {
+    if term.text.is_empty() {
+        return TermMatchKind::None;
+    }
+    if line_lower.contains(term.text.as_str()) {
+        return TermMatchKind::Exact;
+    }
+    if !term.quoted && line_matches_subtoken_fallback(line_lower, &term.text) {
+        return TermMatchKind::Subtoken;
+    }
+    TermMatchKind::None
+}
+
+#[cfg(test)]
+pub(crate) fn line_matches_parsed_term(line_lower: &str, term: &ParsedSearchTerm) -> bool {
+    match_parsed_term(line_lower, term) != TermMatchKind::None
+}
+
+#[cfg(test)]
 pub(crate) fn line_matches_search_term(line_lower: &str, term: &str) -> bool {
     if term.is_empty() {
         return false;
@@ -2457,14 +2706,7 @@ pub(crate) fn line_matches_search_term(line_lower: &str, term: &str) -> bool {
     if line_lower.contains(term) {
         return true;
     }
-    let mut subtokens = term
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .peekable();
-    if subtokens.peek().is_none() {
-        return false;
-    }
-    subtokens.all(|part| line_lower.contains(part))
+    line_matches_subtoken_fallback(line_lower, term)
 }
 
 struct SearchIndexedLine<'a> {
@@ -2473,7 +2715,8 @@ struct SearchIndexedLine<'a> {
     seq: u64,
     stream: LogStream,
     text: &'a str,
-    score: usize,
+    exact_score: usize,
+    total_score: usize,
 }
 
 pub(crate) fn chunks_to_matching_line_views(
@@ -2485,12 +2728,12 @@ pub(crate) fn chunks_to_matching_line_views(
     if max_lines == 0 || chunks.is_empty() {
         return Vec::new();
     }
-    let terms = parse_search_terms(query);
-    if terms.is_empty() {
+    let parsed_terms = parse_structured_search_terms(query);
+    if parsed_terms.is_empty() {
         return fallback_first_lines(chunks, max_lines, max_line_bytes);
     }
 
-    let has_non_ascii_terms = terms.iter().any(|term| !term.is_ascii());
+    let has_non_ascii_terms = parsed_terms.iter().any(|term| !term.text.is_ascii());
     let mut per_chunk_lines: Vec<Vec<&str>> = Vec::with_capacity(chunks.len());
     let mut full_matches: Vec<SearchIndexedLine<'_>> = Vec::new();
     let mut partial_matches: Vec<SearchIndexedLine<'_>> = Vec::new();
@@ -2506,27 +2749,39 @@ pub(crate) fn chunks_to_matching_line_views(
             } else {
                 line.to_ascii_lowercase()
             };
-            let score = terms
-                .iter()
-                .filter(|term| line_matches_search_term(&lower, term))
-                .count();
-            if score == terms.len() {
+            let mut exact_score = 0usize;
+            let mut total_score = 0usize;
+            for term in &parsed_terms {
+                match match_parsed_term(&lower, term) {
+                    TermMatchKind::Exact => {
+                        exact_score += 1;
+                        total_score += 1;
+                    }
+                    TermMatchKind::Subtoken => {
+                        total_score += 1;
+                    }
+                    TermMatchKind::None => {}
+                }
+            }
+            if total_score == parsed_terms.len() {
                 full_matches.push(SearchIndexedLine {
                     chunk_idx,
                     line_idx,
                     seq: chunk.seq,
                     stream: chunk.stream,
                     text: line,
-                    score,
+                    exact_score,
+                    total_score,
                 });
-            } else if score > 0 {
+            } else if total_score > 0 {
                 partial_matches.push(SearchIndexedLine {
                     chunk_idx,
                     line_idx,
                     seq: chunk.seq,
                     stream: chunk.stream,
                     text: line,
-                    score,
+                    exact_score,
+                    total_score,
                 });
             }
         }
@@ -2537,9 +2792,17 @@ pub(crate) fn chunks_to_matching_line_views(
         return fallback_first_lines(chunks, max_lines, max_line_bytes);
     }
 
+    full_matches.sort_by(|a, b| {
+        b.exact_score
+            .cmp(&a.exact_score)
+            .then_with(|| a.chunk_idx.cmp(&b.chunk_idx))
+            .then_with(|| a.line_idx.cmp(&b.line_idx))
+    });
+
     partial_matches.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
+        b.total_score
+            .cmp(&a.total_score)
+            .then_with(|| b.exact_score.cmp(&a.exact_score))
             .then_with(|| a.chunk_idx.cmp(&b.chunk_idx))
             .then_with(|| a.line_idx.cmp(&b.line_idx))
     });
@@ -2557,7 +2820,7 @@ pub(crate) fn chunks_to_matching_line_views(
             selected.push(LogLineView {
                 seq: item.seq,
                 stream: item.stream,
-                text: truncate_line_around_match(item.text, &terms, max_line_bytes),
+                text: truncate_line_around_match(item.text, &parsed_terms, max_line_bytes),
             });
         }
     }
@@ -2636,21 +2899,29 @@ fn map_lower_byte_offset_to_original(line: &str, lower_target_byte: usize) -> Op
     }
 }
 
-pub(crate) fn truncate_line_around_match(line: &str, terms: &[String], max_bytes: usize) -> String {
+pub(crate) fn truncate_line_around_match(
+    line: &str,
+    terms: &[ParsedSearchTerm],
+    max_bytes: usize,
+) -> String {
     if line.len() <= max_bytes {
         return line.to_owned();
     }
-    let has_non_ascii_terms = terms.iter().any(|term| !term.is_ascii());
+    let has_non_ascii_terms = terms.iter().any(|term| !term.text.is_ascii());
     let lower = if has_non_ascii_terms {
         line.to_lowercase()
     } else {
         line.to_ascii_lowercase()
     };
     let earliest_match = terms.iter().filter_map(|term| {
-        if let Some(pos) = lower.find(term.as_str()) {
+        if let Some(pos) = lower.find(term.text.as_str()) {
             return Some(pos);
         }
-        term.split(|c: char| !c.is_alphanumeric())
+        if term.quoted || !line_matches_subtoken_fallback(&lower, &term.text) {
+            return None;
+        }
+        term.text
+            .split(|c: char| !c.is_alphanumeric())
             .filter(|part| !part.is_empty())
             .filter_map(|part| lower.find(part))
             .min()
