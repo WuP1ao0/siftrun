@@ -12,12 +12,12 @@ use siftrun_core::{
     DEFAULT_RECENT_LIMIT, ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination,
     ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord,
     ExperimentStatus, ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
-    LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ID_LEN, MAX_LOG_LIMIT,
-    MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment, NewLogChunk,
-    PaperAuditor, RequestId, ResponseEnvelope, StatusTransition, TruncationMeta, WorkspaceRecord,
-    WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor, encode_seq_cursor,
-    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
-    validate_timeout_secs, validate_wait_secs,
+    LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES,
+    MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery,
+    NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, StatusTransition,
+    TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, decode_seq_cursor,
+    encode_seq_cursor, truncate_utf8_bytes, validate_env_map, validate_experiment_name,
+    validate_relative_path, validate_timeout_secs, validate_wait_secs,
 };
 use tokio::sync::Notify;
 
@@ -25,8 +25,8 @@ use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
 use crate::summary::{
-    SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_METRIC_SCAN_LIMIT, SummaryAssemblyInput,
-    assemble_summary, chunks_to_matching_line_views, merge_summary_chunks,
+    SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES, SUMMARY_METRIC_SCAN_LIMIT,
+    SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views, merge_summary_chunks,
 };
 
 const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
@@ -39,6 +39,8 @@ const STILL_RUNNING_NEXT_HINT: &str = "still running; wait via exp_control(actio
 const TERMINAL_NEXT_HINT: &str =
     "completed; inline summary included (or query log_and_metrics for full logs/metrics)";
 const INLINE_SUMMARY_LIMIT: u32 = 12;
+const MAX_INLINE_COBUDGET_AUDIT_BYTES: usize = 1_200;
+const INLINE_SUMMARY_EXTRA_MARGIN_BYTES: usize = 96;
 const AUDIT_TIMEOUT_REASON: &str = "audit_timeout";
 const CANCEL_WAIT_TIMEOUT_MS: u64 = 1_500;
 const MAX_LINE_VIEW_BYTES: usize = 1_024;
@@ -472,16 +474,26 @@ impl WorkerRuntime {
             .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))
     }
 
-    fn build_inline_summary(&self, exp_id: &ExperimentId) -> Option<LogAndMetricsData> {
-        self.query_log_and_metrics_inner(LogAndMetricsInput {
-            exp_id: exp_id.clone(),
-            mode: LogQueryMode::Summary,
-            query: None,
-            stream: None,
-            metric_names: None,
-            cursor: None,
-            limit: Some(INLINE_SUMMARY_LIMIT),
-        })
+    fn build_inline_summary(
+        &self,
+        exp_id: &ExperimentId,
+        max_data_bytes: Option<usize>,
+    ) -> Option<LogAndMetricsData> {
+        if max_data_bytes == Some(0) {
+            return None;
+        }
+        self.query_log_and_metrics_with_budget(
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(INLINE_SUMMARY_LIMIT),
+            },
+            max_data_bytes,
+        )
         .ok()
         .map(|(data, _)| data)
     }
@@ -718,15 +730,20 @@ impl WorkerRuntime {
         let final_rec = self
             .wait_for_experiment_bounded(&record.exp_id, wait_secs)
             .await?;
-        let (exit_code, summary, next_hint) = if final_rec.status.is_terminal() {
-            (
-                final_rec.exit_code,
-                self.build_inline_summary(&final_rec.exp_id),
-                TERMINAL_NEXT_HINT.to_owned(),
-            )
-        } else {
-            (None, None, STILL_RUNNING_NEXT_HINT.to_owned())
-        };
+        if final_rec.status.is_terminal() {
+            let mut outer = ExpSubmitData {
+                exp_id: final_rec.exp_id.clone(),
+                status: final_rec.status,
+                deduplicated: false,
+                audit_summary: cobudget_audit_summary_for_inline(audit_summary),
+                exit_code: final_rec.exit_code,
+                summary: None,
+                next_hint: TERMINAL_NEXT_HINT.to_owned(),
+            };
+            let budget = compute_inline_summary_budget(&outer);
+            outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
+            return Ok((outer, degraded));
+        }
 
         Ok((
             ExpSubmitData {
@@ -734,9 +751,9 @@ impl WorkerRuntime {
                 status: final_rec.status,
                 deduplicated: false,
                 audit_summary,
-                exit_code,
-                summary,
-                next_hint,
+                exit_code: None,
+                summary: None,
+                next_hint: STILL_RUNNING_NEXT_HINT.to_owned(),
             },
             degraded,
         ))
@@ -767,24 +784,29 @@ impl WorkerRuntime {
             .wait_for_experiment_bounded(&existing.exp_id, wait_secs)
             .await?;
         let audit_summary = self.store.get_latest_audit(&final_rec.exp_id)?;
-        let (exit_code, summary, next_hint) = if final_rec.status.is_terminal() {
-            (
-                final_rec.exit_code,
-                self.build_inline_summary(&final_rec.exp_id),
-                TERMINAL_NEXT_HINT.to_owned(),
-            )
-        } else {
-            (None, None, STILL_RUNNING_NEXT_HINT.to_owned())
-        };
+        if final_rec.status.is_terminal() {
+            let mut outer = ExpSubmitData {
+                exp_id: final_rec.exp_id.clone(),
+                status: final_rec.status,
+                deduplicated: true,
+                audit_summary: cobudget_audit_summary_for_inline(audit_summary),
+                exit_code: final_rec.exit_code,
+                summary: None,
+                next_hint: TERMINAL_NEXT_HINT.to_owned(),
+            };
+            let budget = compute_inline_summary_budget(&outer);
+            outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
+            return Ok((outer, false));
+        }
         Ok((
             ExpSubmitData {
                 exp_id: final_rec.exp_id,
                 status: final_rec.status,
                 deduplicated: true,
                 audit_summary,
-                exit_code,
-                summary,
-                next_hint,
+                exit_code: None,
+                summary: None,
+                next_hint: STILL_RUNNING_NEXT_HINT.to_owned(),
             },
             false,
         ))
@@ -896,32 +918,33 @@ impl WorkerRuntime {
                 let initial = self.store.get_experiment(&exp_id)?.ok_or_else(|| {
                     CoreError::NotFound(format!("experiment not found: {exp_id}"))
                 })?;
-                let (record, summary) = if wait_secs > 0 {
-                    let waited = self.wait_for_experiment_bounded(&exp_id, wait_secs).await?;
-                    let inline_summary = if waited.status.is_terminal() {
-                        self.build_inline_summary(&exp_id)
-                    } else {
-                        None
-                    };
-                    (waited, inline_summary)
+                let record = if wait_secs > 0 {
+                    self.wait_for_experiment_bounded(&exp_id, wait_secs).await?
                 } else {
-                    (initial.clone(), None)
+                    initial.clone()
                 };
                 let audit_summary = self.store.get_latest_audit(&exp_id)?;
-                Ok((
-                    ExpControlData {
-                        action: ControlAction::Status,
-                        exp_id: Some(record.exp_id),
-                        previous_status: Some(initial.status),
-                        current_status: Some(record.status),
-                        new_exp_id: None,
-                        exit_code: record.exit_code,
-                        recovered_exp_ids: Vec::new(),
-                        audit_summary,
-                        summary,
+                let attach_inline = wait_secs > 0 && record.status.is_terminal();
+                let mut outer = ExpControlData {
+                    action: ControlAction::Status,
+                    exp_id: Some(record.exp_id),
+                    previous_status: Some(initial.status),
+                    current_status: Some(record.status),
+                    new_exp_id: None,
+                    exit_code: record.exit_code,
+                    recovered_exp_ids: Vec::new(),
+                    audit_summary: if attach_inline {
+                        cobudget_audit_summary_for_inline(audit_summary)
+                    } else {
+                        audit_summary
                     },
-                    false,
-                ))
+                    summary: None,
+                };
+                if attach_inline {
+                    let budget = compute_inline_summary_budget(&outer);
+                    outer.summary = self.build_inline_summary(&exp_id, Some(budget));
+                }
+                Ok((outer, false))
             }
             ControlAction::Cancel => {
                 let exp_id = require_exp_id(input.exp_id, "cancel")?;
@@ -1158,26 +1181,28 @@ impl WorkerRuntime {
         let final_rec = self
             .wait_for_experiment_bounded(&created.exp_id, wait_secs)
             .await?;
-        let summary = if final_rec.status.is_terminal() {
-            self.build_inline_summary(&final_rec.exp_id)
-        } else {
-            None
-        };
-
-        Ok((
-            ExpControlData {
-                action: ControlAction::Retry,
-                exp_id: Some(original.exp_id),
-                previous_status: Some(original.status),
-                current_status: Some(final_rec.status),
-                new_exp_id: Some(final_rec.exp_id),
-                exit_code: final_rec.exit_code,
-                recovered_exp_ids: Vec::new(),
-                audit_summary,
-                summary,
+        let attach_inline = final_rec.status.is_terminal();
+        let mut outer = ExpControlData {
+            action: ControlAction::Retry,
+            exp_id: Some(original.exp_id),
+            previous_status: Some(original.status),
+            current_status: Some(final_rec.status),
+            new_exp_id: Some(final_rec.exp_id.clone()),
+            exit_code: final_rec.exit_code,
+            recovered_exp_ids: Vec::new(),
+            audit_summary: if attach_inline {
+                cobudget_audit_summary_for_inline(audit_summary)
+            } else {
+                audit_summary
             },
-            degraded,
-        ))
+            summary: None,
+        };
+        if attach_inline {
+            let budget = compute_inline_summary_budget(&outer);
+            outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
+        }
+
+        Ok((outer, degraded))
     }
 
     pub fn query_log_and_metrics(
@@ -1211,6 +1236,14 @@ impl WorkerRuntime {
     fn query_log_and_metrics_inner(
         &self,
         input: LogAndMetricsInput,
+    ) -> Result<(LogAndMetricsData, Option<TruncationMeta>), CoreError> {
+        self.query_log_and_metrics_with_budget(input, None)
+    }
+
+    fn query_log_and_metrics_with_budget(
+        &self,
+        input: LogAndMetricsInput,
+        max_data_bytes: Option<usize>,
     ) -> Result<(LogAndMetricsData, Option<TruncationMeta>), CoreError> {
         if self.store.get_experiment(&input.exp_id)?.is_none() {
             return Err(CoreError::NotFound(format!(
@@ -1269,6 +1302,7 @@ impl WorkerRuntime {
                 artifact_ref: artifact_ref.as_ref(),
                 line_limit: max_items,
                 metric_limit: max_items,
+                max_data_bytes,
             });
             return Ok((
                 LogAndMetricsData {
@@ -1662,6 +1696,25 @@ impl WorkerRuntime {
             fallback_ms
         }
     }
+}
+
+fn cobudget_audit_summary_for_inline(audit: Option<AuditSummary>) -> Option<AuditSummary> {
+    let mut summary = audit?;
+    while summary.findings.len() > 1
+        && serde_json::to_string(&summary).map_or(usize::MAX, |s| s.len())
+            > MAX_INLINE_COBUDGET_AUDIT_BYTES
+    {
+        summary.findings.pop();
+    }
+    Some(summary)
+}
+
+fn compute_inline_summary_budget<T: serde::Serialize>(outer_without_summary: &T) -> usize {
+    let outer_bytes =
+        serde_json::to_string(outer_without_summary).map_or(MAX_ENVELOPE_BYTES, |s| s.len());
+    MAX_ENVELOPE_BYTES.saturating_sub(
+        SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES + INLINE_SUMMARY_EXTRA_MARGIN_BYTES + outer_bytes,
+    )
 }
 
 pub(crate) fn describe_silent_exit_hint(code: Option<i32>) -> Option<&'static str> {

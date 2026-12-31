@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siftrun_core::{
-    ArtifactRef, AuditMode, AuditRequest, AuditVerdict, CompressionStats, ControlAction, CoreError,
-    ENVELOPE_VERSION, EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlData, ExpControlInput,
-    ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentStatus, ExperimentStore,
-    ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogQueryMode,
-    LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS, MetricQuery,
-    MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope,
-    StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId, WorkspaceStatusData,
-    WorkspaceStatusInput,
+    ArtifactRef, AuditMode, AuditRequest, AuditSeverity, AuditVerdict, CompressionStats,
+    ControlAction, CoreError, ENVELOPE_VERSION, EnvelopeStatus, ErrorCode, ExecTargetSpec,
+    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentStatus,
+    ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
+    LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS,
+    MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor,
+    RequestId, ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId,
+    WorkspaceStatusData, WorkspaceStatusInput,
 };
 use tokio::sync::Notify;
 
@@ -6826,6 +6826,7 @@ fn assemble_summary_bounded_envelope(
         artifact_ref: None,
         line_limit,
         metric_limit: 12,
+        max_data_bytes: None,
     });
     let data = LogAndMetricsData {
         exp_id: exp_id.clone(),
@@ -7622,5 +7623,386 @@ fn in_memory_store_query_metrics_parity_filtered_rare_series_and_long_run_anchor
     for pair in prio_result.windows(2) {
         assert!(pair[0].metric_id < pair[1].metric_id);
     }
+    Ok(())
+}
+
+fn build_deep_flash_attention_failure_streams() -> (Vec<u8>, Vec<u8>) {
+    let stdout = concat!(
+        "{\"step\":10,\"epoch\":1,\"train_loss\":2.14,\"val_loss\":2.31,\"train_acc\":0.61,\"val_acc\":0.58,\"grad_norm\":1.42,\"lr\":0.0003,\"throughput\":128.5,\"gpu_mem_gb\":18.4,\"step_time_ms\":74.2,\"perplexity\":8.51}\n",
+        "{\"step\":20,\"epoch\":1,\"train_loss\":1.78,\"val_loss\":1.94,\"train_acc\":0.69,\"val_acc\":0.65,\"grad_norm\":1.85,\"lr\":0.00028,\"throughput\":131.2,\"gpu_mem_gb\":19.1,\"step_time_ms\":72.8,\"perplexity\":5.93}\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let mut stderr = String::from("Traceback (most recent call last):\n");
+    for idx in 0..16u32 {
+        stderr.push_str(&format!(
+            "  File \"/opt/conda/lib/python3.11/site-packages/torch/nn/modules/module_{idx}.py\", line {}, in _call_impl\n    return forward_call(*args, **kwargs)\n",
+            100 + idx * 7
+        ));
+    }
+    stderr
+        .push_str("  File \"/workspace/models/flash_attention_kernel.py\", line 187, in forward\n");
+    stderr.push_str(
+        "    out = flash_attn_cuda.varlen_fwd(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen)\n",
+    );
+    stderr.push_str(
+        "  File \"/opt/conda/lib/python3.11/site-packages/flash_attn/flash_attn_interface.py\", line 92, in varlen_fwd\n",
+    );
+    stderr.push_str("    return _flash_attn_varlen_forward(q, k, v, dropout_p, softmax_scale)\n");
+    stderr.push_str(
+        "RuntimeError: CUDA illegal memory access in flash attention kernel (ROOT_CAUSE_SENTINEL)\n",
+    );
+    (stdout, stderr.into_bytes())
+}
+
+#[test]
+fn inline_summary_and_audit_cobudget_preserves_root_cause_across_all_four_zero_polling_paths()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("c15_t2_cobudget_all_paths")?;
+        let store = Arc::new(InMemoryStore::new());
+        let (stdout_bytes, stderr_bytes) = build_deep_flash_attention_failure_streams();
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![
+                (LogStream::Stdout, stdout_bytes),
+                (LogStream::Stderr, stderr_bytes),
+            ],
+            Some(1),
+            Some(9150),
+        ));
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(JsonCompactingLogProcessor),
+            Arc::new(WarningAuditorStub::new(16)),
+            Arc::new(FakeClock::new(1_700_000_600_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+
+        let assert_cobudget_audit_and_summary =
+            |label: &str,
+             raw_len: usize,
+             truncated: bool,
+             truncation_meta: &Option<siftrun_core::TruncationMeta>,
+             audit: Option<&siftrun_core::AuditSummary>,
+             summary: Option<&LogAndMetricsData>|
+             -> Result<(), Box<dyn Error>> {
+                assert!(
+                    raw_len <= MAX_ENVELOPE_BYTES,
+                    "{label}: envelope exceeded 4KB ({raw_len})"
+                );
+                assert!(!truncated, "{label}: envelope unexpectedly truncated");
+                assert!(
+                    truncation_meta.is_none(),
+                    "{label}: truncation_meta should be None"
+                );
+                let audit = audit.ok_or(format!("{label}: missing audit_summary"))?;
+                assert_eq!(audit.findings_total, 16, "{label}: findings_total mismatch");
+                assert!(
+                    !audit.findings.is_empty() && audit.findings.len() < 16,
+                    "{label}: expected co-budgeted findings in 1..16, got {}",
+                    audit.findings.len()
+                );
+                assert_eq!(
+                    audit.findings[0].severity,
+                    AuditSeverity::Critical,
+                    "{label}: highest severity finding should remain first"
+                );
+                let audit_json_len = serde_json::to_string(audit)?.len();
+                assert!(
+                    audit_json_len <= 1_200,
+                    "{label}: co-budgeted audit_summary exceeded 1200 B ({audit_json_len})"
+                );
+                let summary = summary.ok_or(format!("{label}: missing inline summary"))?;
+                let joined: String = summary
+                    .log_lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    joined.contains("flash_attention_kernel.py"),
+                    "{label}: missing user frame in summary.log_lines: {joined}"
+                );
+                assert!(
+                    joined.contains("ROOT_CAUSE_SENTINEL"),
+                    "{label}: missing root cause sentinel in summary.log_lines: {joined}"
+                );
+                Ok(())
+            };
+
+        let mut submit_input = sample_submit_input("cobudget_submit", Some("idem_cobudget_v13"));
+        submit_input.wait_secs = Some(5);
+        let submit_json = runtime
+            .submit_experiment_json(RequestId::new("req_c15_submit_wait")?, submit_input.clone())
+            .await;
+        let submit_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(submit_json.as_str())?;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing submit wait data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Failed);
+        assert_eq!(submit_data.exit_code, Some(1));
+        assert!(!submit_data.deduplicated);
+        assert_cobudget_audit_and_summary(
+            "submit_wait",
+            submit_json.len(),
+            submit_env.truncated,
+            &submit_env.truncation_meta,
+            submit_data.audit_summary.as_ref(),
+            submit_data.summary.as_ref(),
+        )?;
+
+        let stored_audit = store
+            .get_latest_audit(&submit_data.exp_id)?
+            .ok_or("missing persisted audit in store")?;
+        assert_eq!(stored_audit.findings_total, 16);
+        assert_eq!(stored_audit.findings.len(), 16);
+        assert!(serde_json::to_string(&stored_audit)?.len() >= 2_800);
+
+        let dedup_json = runtime
+            .submit_experiment_json(RequestId::new("req_c15_dedup_wait")?, submit_input)
+            .await;
+        let dedup_env: ResponseEnvelope<ExpSubmitData> = serde_json::from_str(dedup_json.as_str())?;
+        assert_eq!(dedup_env.status, EnvelopeStatus::Ok);
+        let dedup_data = dedup_env.data.ok_or("missing dedup wait data")?;
+        assert!(dedup_data.deduplicated);
+        assert_eq!(dedup_data.exp_id, submit_data.exp_id);
+        assert_cobudget_audit_and_summary(
+            "dedup_wait",
+            dedup_json.len(),
+            dedup_env.truncated,
+            &dedup_env.truncation_meta,
+            dedup_data.audit_summary.as_ref(),
+            dedup_data.summary.as_ref(),
+        )?;
+
+        let status_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_c15_status_wait")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(submit_data.exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(5),
+                },
+            )
+            .await;
+        let status_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(status_json.as_str())?;
+        assert_eq!(status_env.status, EnvelopeStatus::Ok);
+        let status_data = status_env.data.ok_or("missing status wait data")?;
+        assert_eq!(status_data.current_status, Some(ExperimentStatus::Failed));
+        assert_cobudget_audit_and_summary(
+            "status_wait",
+            status_json.len(),
+            status_env.truncated,
+            &status_env.truncation_meta,
+            status_data.audit_summary.as_ref(),
+            status_data.summary.as_ref(),
+        )?;
+
+        let retry_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_c15_retry_wait")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(submit_data.exp_id.clone()),
+                    reason: Some("retry_with_cobudget".to_owned()),
+                    wait_secs: Some(5),
+                },
+            )
+            .await;
+        let retry_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(retry_json.as_str())?;
+        assert_eq!(retry_env.status, EnvelopeStatus::Ok);
+        let retry_data = retry_env.data.ok_or("missing retry wait data")?;
+        assert_eq!(retry_data.current_status, Some(ExperimentStatus::Failed));
+        let retry_exp_id = retry_data
+            .new_exp_id
+            .clone()
+            .ok_or("missing retry new_exp_id")?;
+        assert_cobudget_audit_and_summary(
+            "retry_wait",
+            retry_json.len(),
+            retry_env.truncated,
+            &retry_env.truncation_meta,
+            retry_data.audit_summary.as_ref(),
+            retry_data.summary.as_ref(),
+        )?;
+        let stored_retry_audit = store
+            .get_latest_audit(&retry_exp_id)?
+            .ok_or("missing persisted retry audit in store")?;
+        assert_eq!(stored_retry_audit.findings_total, 16);
+        assert_eq!(stored_retry_audit.findings.len(), 16);
+
+        let mut no_wait_input = sample_submit_input("cobudget_no_wait", None);
+        no_wait_input.wait_secs = Some(0);
+        let no_wait_json = runtime
+            .submit_experiment_json(RequestId::new("req_c15_submit_nowait")?, no_wait_input)
+            .await;
+        assert!(no_wait_json.len() <= MAX_ENVELOPE_BYTES);
+        let no_wait_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(no_wait_json.as_str())?;
+        assert_eq!(no_wait_env.status, EnvelopeStatus::Ok);
+        assert!(!no_wait_env.truncated);
+        assert!(no_wait_env.truncation_meta.is_none());
+        let no_wait_data = no_wait_env.data.ok_or("missing wait_secs=0 submit data")?;
+        assert!(no_wait_data.summary.is_none());
+        let full_audit = no_wait_data
+            .audit_summary
+            .ok_or("missing wait_secs=0 audit_summary")?;
+        assert_eq!(full_audit.findings_total, 16);
+        assert_eq!(full_audit.findings.len(), 16);
+        let _ = runtime.wait_for_experiment(&no_wait_data.exp_id).await?;
+
+        let none_wait_input = sample_submit_input("cobudget_none_wait", None);
+        let none_wait_json = runtime
+            .submit_experiment_json(RequestId::new("req_c15_submit_nonewait")?, none_wait_input)
+            .await;
+        assert!(none_wait_json.len() <= MAX_ENVELOPE_BYTES);
+        let none_wait_env: ResponseEnvelope<ExpSubmitData> =
+            serde_json::from_str(none_wait_json.as_str())?;
+        assert_eq!(none_wait_env.status, EnvelopeStatus::Ok);
+        assert!(!none_wait_env.truncated);
+        assert!(none_wait_env.truncation_meta.is_none());
+        let none_wait_data = none_wait_env
+            .data
+            .ok_or("missing wait_secs=None submit data")?;
+        assert!(none_wait_data.summary.is_none());
+        let none_full_audit = none_wait_data
+            .audit_summary
+            .ok_or("missing wait_secs=None audit_summary")?;
+        assert_eq!(none_full_audit.findings_total, 16);
+        assert_eq!(none_full_audit.findings.len(), 16);
+        let _ = runtime.wait_for_experiment(&none_wait_data.exp_id).await?;
+
+        let status_nowait_json = runtime
+            .control_experiment_json(
+                RequestId::new("req_c15_status_nowait")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(submit_data.exp_id),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        assert!(status_nowait_json.len() <= MAX_ENVELOPE_BYTES);
+        let status_nowait_env: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(status_nowait_json.as_str())?;
+        assert!(!status_nowait_env.truncated);
+        assert!(status_nowait_env.truncation_meta.is_none());
+        let status_nowait_data = status_nowait_env
+            .data
+            .ok_or("missing wait_secs=0 status data")?;
+        assert!(status_nowait_data.summary.is_none());
+        let status_full_audit = status_nowait_data
+            .audit_summary
+            .ok_or("missing wait_secs=0 status audit_summary")?;
+        assert_eq!(status_full_audit.findings_total, 16);
+        assert_eq!(status_full_audit.findings.len(), 16);
+
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
+-> Result<(), Box<dyn Error>> {
+    let exp_id = ExperimentId::new("exp_c15_custom_budget")?;
+    let (_, stderr_bytes) = build_deep_flash_attention_failure_streams();
+    let stderr_text = String::from_utf8(stderr_bytes)?;
+    let fatal_chunk = make_chunk_record(&exp_id, 1, 1, LogStream::Stderr, true, stderr_text);
+    let compression = CompressionStats {
+        raw_bytes: 4_096,
+        compacted_bytes: 2_048,
+        compression_ratio: 0.5,
+        has_fatal_trace: true,
+    };
+    let metric_records: Vec<MetricRecord> = (0..12i64)
+        .map(|idx| MetricRecord {
+            metric_id: idx + 1,
+            exp_id: exp_id.clone(),
+            name: format!("metric_series_{idx:02}_validation_score"),
+            step: Some(100 + idx),
+            epoch: Some(1),
+            value_f64: Some(0.5 + (idx as f64) * 0.01),
+            special_value: None,
+            unit: Some("%".to_owned()),
+            is_anomaly: false,
+            source_seq: 1,
+            recorded_at_ms: 1_700_000_600_000 + idx,
+        })
+        .collect();
+
+    let cap = 1_800usize;
+    let tight = assemble_summary(SummaryAssemblyInput {
+        exp_id: &exp_id,
+        compression: &compression,
+        chunks: &[fatal_chunk],
+        metric_records: &metric_records,
+        artifact_ref: None,
+        line_limit: 12,
+        metric_limit: 12,
+        max_data_bytes: Some(cap),
+    });
+    let tight_data = LogAndMetricsData {
+        exp_id: exp_id.clone(),
+        mode: LogQueryMode::Summary,
+        compression: compression.clone(),
+        log_lines: tight.log_lines,
+        metrics: tight.metrics,
+        anomalies_detected: tight.anomalies_detected,
+        artifact_ref: None,
+    };
+    let tight_len = serde_json::to_string(&tight_data)?.len();
+    assert!(tight_len <= cap);
+    assert!(tight_data.metrics.len() < 12);
+    let joined: String = tight_data
+        .log_lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("flash_attention_kernel.py"));
+    assert!(joined.contains("ROOT_CAUSE_SENTINEL"));
+
+    let ok_chunk = make_chunk_record(
+        &exp_id,
+        2,
+        2,
+        LogStream::Stdout,
+        false,
+        "training step completed cleanly\n".to_owned(),
+    );
+    let ok_compression = CompressionStats {
+        raw_bytes: 256,
+        compacted_bytes: 128,
+        compression_ratio: 0.5,
+        has_fatal_trace: false,
+    };
+    let nonfatal_cap = 1_000usize;
+    let nonfatal = assemble_summary(SummaryAssemblyInput {
+        exp_id: &exp_id,
+        compression: &ok_compression,
+        chunks: &[ok_chunk],
+        metric_records: &metric_records,
+        artifact_ref: None,
+        line_limit: 12,
+        metric_limit: 12,
+        max_data_bytes: Some(nonfatal_cap),
+    });
+    let nonfatal_data = LogAndMetricsData {
+        exp_id,
+        mode: LogQueryMode::Summary,
+        compression: ok_compression,
+        log_lines: nonfatal.log_lines,
+        metrics: nonfatal.metrics,
+        anomalies_detected: nonfatal.anomalies_detected,
+        artifact_ref: None,
+    };
+    let nonfatal_len = serde_json::to_string(&nonfatal_data)?.len();
+    assert!(nonfatal_len <= nonfatal_cap);
     Ok(())
 }

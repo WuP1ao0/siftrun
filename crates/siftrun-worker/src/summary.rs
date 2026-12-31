@@ -10,7 +10,7 @@ pub(crate) const SUMMARY_MAX_METRICS: usize = 12;
 pub(crate) const SUMMARY_METRIC_SCAN_LIMIT: u32 = 4_096;
 pub(crate) const SUMMARY_CHUNK_SCAN_MIN_LIMIT: u32 = 100;
 
-const SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES: usize = 140 + MAX_ID_LEN;
+pub(crate) const SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES: usize = 140 + MAX_ID_LEN;
 const SUMMARY_SAFETY_MARGIN_BYTES: usize = 48;
 const SUMMARY_MIN_DIAGNOSTIC_LOG_BUDGET_BYTES: usize = 1_400;
 const SUMMARY_MIN_FALLBACK_LINE_BYTES: usize = 96;
@@ -97,6 +97,7 @@ pub(crate) struct SummaryAssemblyInput<'a> {
     pub(crate) artifact_ref: Option<&'a ArtifactRef>,
     pub(crate) line_limit: usize,
     pub(crate) metric_limit: usize,
+    pub(crate) max_data_bytes: Option<usize>,
 }
 
 pub(crate) struct SummaryAssemblyOutput {
@@ -128,8 +129,12 @@ pub(crate) fn assemble_summary(input: SummaryAssemblyInput<'_>) -> SummaryAssemb
         || !tiered_lines.fatal_stdout_or_chunk.is_empty()
         || !tiered_lines.other_stderr.is_empty();
 
-    let max_data_bytes = MAX_ENVELOPE_BYTES
-        .saturating_sub(SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES + SUMMARY_SAFETY_MARGIN_BYTES);
+    let max_data_bytes = input.max_data_bytes.unwrap_or_else(|| {
+        MAX_ENVELOPE_BYTES
+            .saturating_sub(SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES + SUMMARY_SAFETY_MARGIN_BYTES)
+    });
+    let diag_log_reserve =
+        SUMMARY_MIN_DIAGNOSTIC_LOG_BUDGET_BYTES.min(max_data_bytes.saturating_mul(2) / 3);
     let mut base_bytes = measure_summary_base_bytes(
         input.exp_id,
         input.compression,
@@ -139,7 +144,7 @@ pub(crate) fn assemble_summary(input: SummaryAssemblyInput<'_>) -> SummaryAssemb
     );
 
     if has_high_priority_diagnostics {
-        while max_data_bytes.saturating_sub(base_bytes) < SUMMARY_MIN_DIAGNOSTIC_LOG_BUDGET_BYTES {
+        while max_data_bytes.saturating_sub(base_bytes) < diag_log_reserve {
             let Some(last) = metrics.last() else {
                 break;
             };
@@ -155,6 +160,19 @@ pub(crate) fn assemble_summary(input: SummaryAssemblyInput<'_>) -> SummaryAssemb
                 input.artifact_ref,
             );
         }
+    }
+
+    while base_bytes > max_data_bytes {
+        if metrics.pop().is_none() {
+            break;
+        }
+        base_bytes = measure_summary_base_bytes(
+            input.exp_id,
+            input.compression,
+            &metrics,
+            anomalies_detected,
+            input.artifact_ref,
+        );
     }
 
     let log_byte_budget = max_data_bytes.saturating_sub(base_bytes);
