@@ -68,6 +68,14 @@ impl TryFrom<&str> for WorkspaceId {
     }
 }
 
+impl core::str::FromStr for WorkspaceId {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
 impl AsRef<str> for WorkspaceId {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -125,6 +133,14 @@ impl TryFrom<&str> for ExperimentId {
     }
 }
 
+impl core::str::FromStr for ExperimentId {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
 impl AsRef<str> for ExperimentId {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -178,6 +194,14 @@ impl TryFrom<&str> for RequestId {
     type Error = CoreError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl core::str::FromStr for RequestId {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_from(value.to_owned())
     }
 }
@@ -264,6 +288,14 @@ impl TryFrom<&str> for ArtifactRef {
     type Error = CoreError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl core::str::FromStr for ArtifactRef {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_from(value.to_owned())
     }
 }
@@ -384,4 +416,117 @@ pub fn validate_env_map(env: &BTreeMap<String, String>) -> Result<(), CoreError>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArtifactRef, ExperimentId, RequestId, WorkspaceId};
+    use crate::error::CoreError;
+
+    macro_rules! assert_parse_matches_try_from {
+        ($id:ident, $inputs:expr) => {
+            for input in $inputs {
+                let parsed = input.parse::<$id>();
+                let converted = $id::try_from(*input);
+                assert_eq!(parsed, converted, "mismatch for input: {input}");
+            }
+        };
+    }
+
+    macro_rules! assert_identifier_from_str {
+        ($id:ident, $kind:literal) => {{
+            let valid = ["workspace_01", "abc-DEF_123"];
+            let traversal = ["../escape", "a/b", "a\\b"];
+            let invalid = ["bad name", "bad$name", "é"];
+            assert_parse_matches_try_from!($id, &valid);
+            assert_parse_matches_try_from!($id, &[""]);
+            assert_parse_matches_try_from!($id, &traversal);
+            assert_parse_matches_try_from!($id, &invalid);
+            for input in valid {
+                assert!($id::try_from(input).is_ok(), "expected valid: {input}");
+                assert_eq!(input.parse::<$id>(), $id::try_from(input));
+            }
+            assert_eq!(
+                "".parse::<$id>(),
+                Err(CoreError::InvalidInput(
+                    concat!($kind, " must not be empty").to_owned()
+                ))
+            );
+            for input in traversal {
+                assert_eq!(
+                    input.parse::<$id>(),
+                    Err(CoreError::PathTraversalDenied(
+                        concat!($kind, " contains forbidden path sequence").to_owned()
+                    ))
+                );
+            }
+            for input in invalid {
+                assert_eq!(
+                    input.parse::<$id>(),
+                    Err(CoreError::InvalidInput(
+                        concat!($kind, " must contain only ASCII alphanumeric, '-', or '_'")
+                            .to_owned()
+                    ))
+                );
+            }
+        }};
+    }
+
+    #[test]
+    fn workspace_id_from_str_matches_try_from() {
+        assert_identifier_from_str!(WorkspaceId, "workspace_id");
+    }
+
+    #[test]
+    fn experiment_id_from_str_matches_try_from() {
+        assert_identifier_from_str!(ExperimentId, "exp_id");
+    }
+
+    #[test]
+    fn request_id_from_str_matches_try_from() {
+        assert_identifier_from_str!(RequestId, "request_id");
+    }
+
+    #[test]
+    fn artifact_ref_from_str_matches_try_from() {
+        let valid = ["artifacts/run.json", "report.txt", "a_b-c.txt"];
+        let traversal = ["../escape", "a/../b", "/abs/path"];
+        let invalid = ["", "bad name", "bad$name", "é"];
+        assert_parse_matches_try_from!(ArtifactRef, &valid);
+        assert_parse_matches_try_from!(ArtifactRef, &traversal);
+        assert_parse_matches_try_from!(ArtifactRef, &invalid);
+        for input in valid {
+            assert!(
+                ArtifactRef::try_from(input).is_ok(),
+                "expected valid: {input}"
+            );
+            assert_eq!(input.parse::<ArtifactRef>(), ArtifactRef::try_from(input));
+        }
+        assert_eq!(
+            "".parse::<ArtifactRef>(),
+            Err(CoreError::InvalidInput(
+                "artifact_ref must not be empty".to_owned()
+            ))
+        );
+        assert_eq!(
+            "../escape".parse::<ArtifactRef>(),
+            Err(CoreError::PathTraversalDenied(
+                "parent traversal segment is not allowed: ../escape".to_owned()
+            ))
+        );
+        assert_eq!(
+            "/abs/path".parse::<ArtifactRef>(),
+            Err(CoreError::PathTraversalDenied(
+                "absolute path is not allowed: /abs/path".to_owned()
+            ))
+        );
+        for input in ["bad name", "bad$name", "é"] {
+            assert_eq!(
+                input.parse::<ArtifactRef>(),
+                Err(CoreError::InvalidInput(
+                    "artifact_ref contains unsupported character".to_owned()
+                ))
+            );
+        }
+    }
 }
