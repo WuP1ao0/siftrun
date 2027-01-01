@@ -8,6 +8,7 @@ use siftrun_mcp::cli::{
     resolve_workspace_arg, usage_text, version_text,
 };
 use siftrun_mcp::config::load_workspace_with_overrides;
+use siftrun_mcp::install::{HomePaths, run_doctor, run_install, run_uninstall};
 use siftrun_mcp::runtime::bootstrap_runtime;
 use siftrun_mcp::transport::serve_stdio;
 
@@ -21,6 +22,29 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), McpAppError> {
         }
         CliAction::Version => {
             eprintln!("{}", version_text());
+            return Ok(());
+        }
+        CliAction::Install(opts) => {
+            let current_exe = std::env::current_exe()?;
+            let paths = HomePaths::from_env();
+            for line in run_install(&current_exe, &paths, &opts)? {
+                eprintln!("{line}");
+            }
+            return Ok(());
+        }
+        CliAction::Uninstall(opts) => {
+            let paths = HomePaths::from_env();
+            for line in run_uninstall(&paths, &opts)? {
+                eprintln!("{line}");
+            }
+            return Ok(());
+        }
+        CliAction::Doctor(opts) => {
+            let current_exe = std::env::current_exe()?;
+            let paths = HomePaths::from_env();
+            for line in run_doctor(&current_exe, &paths, &opts)? {
+                eprintln!("{line}");
+            }
             return Ok(());
         }
         CliAction::Serve(opts) => opts,

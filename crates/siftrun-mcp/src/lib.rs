@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod install;
 pub mod runtime;
 pub mod schema;
 pub mod server;
