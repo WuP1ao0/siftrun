@@ -26,7 +26,7 @@ jobs:
             asset: siftrun-mcp-linux-x86_64
             ext: ""
           - id: macos-arm64
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
             asset: siftrun-mcp-macos-arm64
             ext: ""
@@ -38,7 +38,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: ${{ matrix.target }}
           components: clippy
