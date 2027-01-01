@@ -1,10 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use siftrun_core::{
     ArtifactRef, AuditMode, AuditRequest, AuditSummary, AuditVerdict, AuditorStatus, BoundedJson,
@@ -14,11 +15,12 @@ use siftrun_core::{
     ExperimentStatus, ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
     LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES,
     MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery,
-    NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, StatusTransition,
-    TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, encode_seq_cursor,
-    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
-    validate_timeout_secs, validate_wait_secs,
+    NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, RuntimeEnvSnapshot,
+    SAFE_RPC_WAIT_SECS, StatusTransition, TruncationMeta, WorkspaceRecord, WorkspaceStatusData,
+    WorkspaceStatusInput, encode_seq_cursor, truncate_utf8_bytes, validate_env_map,
+    validate_experiment_name, validate_relative_path, validate_timeout_secs, validate_wait_secs,
 };
+use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 use crate::config::WorkerConfig;
@@ -53,6 +55,56 @@ const MAX_FATAL_RECOVERY_CHUNKS: usize = 2_000;
 const MAX_RECOVERED_FATAL_CHUNKS: usize = 16;
 const INVALID_CURSOR_MSG: &str =
     "invalid cursor format; expected 'seq:<u64>' or 'seq:<u64>:<chunk_id>'";
+const MAX_FINGERPRINT_FILES: usize = 2_000;
+const MAX_FINGERPRINT_DEPTH: usize = 6;
+const RUNTIME_ENV_PROBE_TIMEOUT_SECS: u64 = 5;
+const MAX_RUNTIME_ENV_PROBE_STDOUT_BYTES: usize = 8_192;
+const MAX_RUNTIME_ENV_FIELD_BYTES: usize = 128;
+const PYTHON_RUNTIME_ENV_PROBE_SCRIPT: &str = concat!(
+    "import json,sys,importlib.util\n",
+    "d={\"python_version\":sys.version.split()[0],\"torch_version\":None,\"cuda_available\":None,\"gpu_name\":None,\"gpu_vram_mb\":None,\"bf16_supported\":None,\"triton_available\":None,\"probe_error\":None}\n",
+    "try:\n",
+    " import torch\n",
+    " d[\"torch_version\"]=getattr(torch,\"__version__\",None)\n",
+    " c=bool(torch.cuda.is_available())\n",
+    " d[\"cuda_available\"]=c\n",
+    " if c:\n",
+    "  d[\"gpu_name\"]=torch.cuda.get_device_name(0)\n",
+    "  d[\"gpu_vram_mb\"]=int(torch.cuda.get_device_properties(0).total_memory//(1024*1024))\n",
+    " try:\n",
+    "  d[\"bf16_supported\"]=bool(torch.cuda.is_bf16_supported())\n",
+    " except Exception:\n",
+    "  pass\n",
+    "except Exception as e:\n",
+    " d[\"probe_error\"]=\"torch_unavailable:\"+str(e)[:80]\n",
+    "try:\n",
+    " d[\"triton_available\"]=importlib.util.find_spec(\"triton\") is not None\n",
+    "except Exception:\n",
+    " pass\n",
+    "print(json.dumps(d))\n",
+);
+const FINGERPRINT_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".siftrun",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "exps",
+    ".pytest_cache",
+    ".mypy_cache",
+];
+const FINGERPRINT_EXACT_FILES: &[&str] = &[
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "environment.yml",
+    "environment.yaml",
+    "uv.lock",
+    "Cargo.toml",
+    "package.json",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParsedLogCursor {
@@ -177,10 +229,24 @@ impl Drop for FlushTickerGuard {
     }
 }
 
+#[derive(Clone)]
 struct PreExecAuditOutcome {
     summary: AuditSummary,
     degraded: bool,
     blocked_by_audit_fail: bool,
+}
+
+struct CachedWorkspaceAudit {
+    audit_dir: PathBuf,
+    fingerprint: u64,
+    outcome: PreExecAuditOutcome,
+    emitted_once: bool,
+}
+
+struct AuditEvaluation {
+    outcome: PreExecAuditOutcome,
+    cache_hit: bool,
+    emitted_once: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -449,6 +515,8 @@ pub struct WorkerRuntime {
     config: WorkerConfig,
     active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
     id_counter: AtomicU64,
+    audit_cache: Mutex<Option<CachedWorkspaceAudit>>,
+    runtime_env_cache: Mutex<Option<RuntimeEnvSnapshot>>,
 }
 
 impl WorkerRuntime {
@@ -479,6 +547,8 @@ impl WorkerRuntime {
             config,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             id_counter: AtomicU64::new(1),
+            audit_cache: Mutex::new(None),
+            runtime_env_cache: Mutex::new(None),
         })
     }
 
@@ -516,20 +586,47 @@ impl WorkerRuntime {
         exp_id: &ExperimentId,
         wait_secs: u64,
     ) -> Result<ExperimentRecord, CoreError> {
-        if wait_secs > 0 {
+        self.wait_for_experiment_for_duration(exp_id, Duration::from_secs(wait_secs))
+            .await
+    }
+
+    pub async fn wait_for_experiment_for_duration(
+        &self,
+        exp_id: &ExperimentId,
+        wait_dur: Duration,
+    ) -> Result<ExperimentRecord, CoreError> {
+        if !wait_dur.is_zero() {
             let maybe_entry = {
                 let guard = lock_unpoisoned(&self.active_tasks);
                 guard.get(exp_id).cloned()
             };
             if let Some(entry) = maybe_entry {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(wait_secs), wait_for_entry(&entry))
-                        .await;
+                let _ = tokio::time::timeout(wait_dur, wait_for_entry(&entry)).await;
             }
         }
         self.store
             .get_experiment(exp_id)?
             .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))
+    }
+
+    fn cached_runtime_env_snapshot(&self) -> RuntimeEnvSnapshot {
+        {
+            let guard = lock_unpoisoned(&self.runtime_env_cache);
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let snapshot = if tokio::runtime::Handle::try_current().is_ok() {
+            probe_runtime_env_on_dedicated_thread()
+        } else {
+            probe_runtime_env_on_current_thread()
+        };
+        let mut guard = lock_unpoisoned(&self.runtime_env_cache);
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        *guard = Some(snapshot.clone());
+        snapshot
     }
 
     fn build_inline_summary(
@@ -621,6 +718,11 @@ impl WorkerRuntime {
         };
         let degraded =
             counts.orphaned > 0 || (self.config.workspace.require_audit && !auditor.available);
+        let runtime_env = if input.include_runtime_env == Some(true) {
+            Some(self.cached_runtime_env_snapshot())
+        } else {
+            None
+        };
         let data = WorkspaceStatusData {
             workspace_id: workspace_id.clone(),
             sqlite_schema_version,
@@ -628,7 +730,7 @@ impl WorkerRuntime {
             counts,
             auditor,
             recent_experiments,
-            runtime_env: None,
+            runtime_env,
         };
         Ok((data, degraded))
     }
@@ -664,6 +766,7 @@ impl WorkerRuntime {
         &self,
         input: ExpSubmitInput,
     ) -> Result<(ExpSubmitData, bool), CoreError> {
+        let rpc_started = Instant::now();
         let name = validate_experiment_name(&input.name)?.to_owned();
         if input.command.is_empty() || input.command[0].trim().is_empty() {
             return Err(CoreError::InvalidInput(
@@ -691,20 +794,45 @@ impl WorkerRuntime {
                 .find_by_idempotency_key(&self.config.workspace.workspace_id, key)?
         {
             return self
-                .build_deduplicated_submit_response(existing, wait_secs)
+                .build_deduplicated_submit_response(existing, wait_secs, rpc_started)
                 .await;
         }
 
-        let run_audit = input.run_audit.unwrap_or(true);
-        let (audit_summary, degraded, blocked_by_audit_fail) = if run_audit {
-            let outcome = self.evaluate_pre_exec_audit(&cwd_rel).await?;
+        let auto_skip_inline_probe = input.run_audit.is_none()
+            && !self.config.workspace.require_audit
+            && is_inline_probe_command(&input.command);
+        let run_audit = if auto_skip_inline_probe {
+            false
+        } else {
+            input.run_audit.unwrap_or(true)
+        };
+        let mut audit_unchanged = false;
+        let (audit_summary, audit_record_summary, degraded, blocked_by_audit_fail) = if run_audit {
+            let evaluation = self.evaluate_pre_exec_audit_cached(&cwd_rel).await?;
+            let outcome = evaluation.outcome;
+            let omit_summary = evaluation.cache_hit
+                && evaluation.emitted_once
+                && input.run_audit.is_none()
+                && !outcome.blocked_by_audit_fail
+                && matches!(
+                    outcome.summary.verdict,
+                    AuditVerdict::Pass | AuditVerdict::Warn
+                );
+            audit_unchanged = omit_summary;
+            let full_summary = outcome.summary;
+            let response_summary = if omit_summary {
+                None
+            } else {
+                Some(full_summary.clone())
+            };
             (
-                Some(outcome.summary),
+                response_summary,
+                Some(full_summary),
                 outcome.degraded,
                 outcome.blocked_by_audit_fail,
             )
         } else {
-            (None, false, false)
+            (None, None, false, false)
         };
 
         let exp_id = self.allocate_experiment_id()?;
@@ -733,14 +861,14 @@ impl WorkerRuntime {
                         .find_by_idempotency_key(&self.config.workspace.workspace_id, key)?
                 {
                     return self
-                        .build_deduplicated_submit_response(existing, wait_secs)
+                        .build_deduplicated_submit_response(existing, wait_secs, rpc_started)
                         .await;
                 }
                 return Err(err);
             }
         };
 
-        if let Some(ref summary) = audit_summary {
+        if let Some(ref summary) = audit_record_summary {
             self.store
                 .record_audit(&record.exp_id, summary, self.clock.now_epoch_ms())?;
         }
@@ -780,14 +908,15 @@ impl WorkerRuntime {
                     audit_summary,
                     exit_code: None,
                     summary: None,
-                    next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
+                    next_hint: submit_next_hint(DEFAULT_SUBMIT_NEXT_HINT, audit_unchanged),
                 },
                 degraded,
             ));
         }
 
+        let wait_dur = remaining_safe_wait_duration(wait_secs, rpc_started.elapsed());
         let final_rec = self
-            .wait_for_experiment_bounded(&record.exp_id, wait_secs)
+            .wait_for_experiment_for_duration(&record.exp_id, wait_dur)
             .await?;
         if final_rec.status.is_terminal() {
             let mut outer = ExpSubmitData {
@@ -797,7 +926,7 @@ impl WorkerRuntime {
                 audit_summary: cobudget_audit_summary_for_inline(audit_summary),
                 exit_code: final_rec.exit_code,
                 summary: None,
-                next_hint: TERMINAL_NEXT_HINT.to_owned(),
+                next_hint: submit_next_hint(TERMINAL_NEXT_HINT, audit_unchanged),
             };
             let budget = compute_inline_summary_budget(&outer);
             outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
@@ -812,7 +941,7 @@ impl WorkerRuntime {
                 audit_summary,
                 exit_code: None,
                 summary: None,
-                next_hint: STILL_RUNNING_NEXT_HINT.to_owned(),
+                next_hint: submit_next_hint(STILL_RUNNING_NEXT_HINT, audit_unchanged),
             },
             degraded,
         ))
@@ -822,6 +951,7 @@ impl WorkerRuntime {
         &self,
         existing: ExperimentRecord,
         wait_secs: u64,
+        rpc_started: Instant,
     ) -> Result<(ExpSubmitData, bool), CoreError> {
         if wait_secs == 0 {
             let audit_summary = self.store.get_latest_audit(&existing.exp_id)?;
@@ -839,8 +969,9 @@ impl WorkerRuntime {
             ));
         }
 
+        let wait_dur = remaining_safe_wait_duration(wait_secs, rpc_started.elapsed());
         let final_rec = self
-            .wait_for_experiment_bounded(&existing.exp_id, wait_secs)
+            .wait_for_experiment_for_duration(&existing.exp_id, wait_dur)
             .await?;
         let audit_summary = self.store.get_latest_audit(&final_rec.exp_id)?;
         if final_rec.status.is_terminal() {
@@ -869,6 +1000,52 @@ impl WorkerRuntime {
             },
             false,
         ))
+    }
+
+    fn audit_target_dir(&self, cwd_rel: &str) -> PathBuf {
+        if cwd_rel == "." {
+            self.config.workspace_root.clone()
+        } else {
+            self.config.workspace_root.join(cwd_rel)
+        }
+    }
+
+    async fn evaluate_pre_exec_audit_cached(
+        &self,
+        cwd_rel: &str,
+    ) -> Result<AuditEvaluation, CoreError> {
+        let audit_dir = self.audit_target_dir(cwd_rel);
+        let fingerprint = compute_workspace_source_fingerprint(&audit_dir);
+        if let Some((fp_hash, _)) = fingerprint {
+            let guard = lock_unpoisoned(&self.audit_cache);
+            if let Some(cached) = guard.as_ref()
+                && cached.audit_dir == audit_dir
+                && cached.fingerprint == fp_hash
+            {
+                return Ok(AuditEvaluation {
+                    outcome: cached.outcome.clone(),
+                    cache_hit: true,
+                    emitted_once: cached.emitted_once,
+                });
+            }
+        }
+        let outcome = self.evaluate_pre_exec_audit(cwd_rel).await?;
+        if let Some((fp_hash, _)) = fingerprint
+            && outcome.summary.verdict != AuditVerdict::Unavailable
+        {
+            let mut guard = lock_unpoisoned(&self.audit_cache);
+            *guard = Some(CachedWorkspaceAudit {
+                audit_dir,
+                fingerprint: fp_hash,
+                outcome: outcome.clone(),
+                emitted_once: true,
+            });
+        }
+        Ok(AuditEvaluation {
+            outcome,
+            cache_hit: false,
+            emitted_once: true,
+        })
     }
 
     async fn evaluate_pre_exec_audit(
@@ -905,11 +1082,7 @@ impl WorkerRuntime {
     }
 
     async fn run_pre_submit_audit(&self, cwd_rel: &str) -> AuditSummary {
-        let target_path = if cwd_rel == "." {
-            self.config.workspace_root.clone()
-        } else {
-            self.config.workspace_root.join(cwd_rel)
-        };
+        let target_path = self.audit_target_dir(cwd_rel);
         let request = AuditRequest {
             workspace_root: self.config.workspace_root.clone(),
             target_paths: vec![target_path],
@@ -969,6 +1142,7 @@ impl WorkerRuntime {
         &self,
         input: ExpControlInput,
     ) -> Result<(ExpControlData, bool), CoreError> {
+        let rpc_started = Instant::now();
         let reason = validate_optional_reason(input.reason)?;
         let wait_secs = validate_wait_secs(input.wait_secs)?;
         match input.action {
@@ -978,7 +1152,9 @@ impl WorkerRuntime {
                     CoreError::NotFound(format!("experiment not found: {exp_id}"))
                 })?;
                 let record = if wait_secs > 0 {
-                    self.wait_for_experiment_bounded(&exp_id, wait_secs).await?
+                    let wait_dur = remaining_safe_wait_duration(wait_secs, rpc_started.elapsed());
+                    self.wait_for_experiment_for_duration(&exp_id, wait_dur)
+                        .await?
                 } else {
                     initial.clone()
                 };
@@ -1013,7 +1189,8 @@ impl WorkerRuntime {
             }
             ControlAction::Retry => {
                 let exp_id = require_exp_id(input.exp_id, "retry")?;
-                self.retry_experiment_inner(exp_id, wait_secs).await
+                self.retry_experiment_inner(exp_id, wait_secs, rpc_started)
+                    .await
             }
             ControlAction::RecoverOrphans => {
                 let recover_reason =
@@ -1148,6 +1325,7 @@ impl WorkerRuntime {
         &self,
         exp_id: ExperimentId,
         wait_secs: u64,
+        rpc_started: Instant,
     ) -> Result<(ExpControlData, bool), CoreError> {
         let original = self
             .store
@@ -1171,7 +1349,10 @@ impl WorkerRuntime {
                 )
             });
         let (audit_summary, degraded, blocked_by_audit_fail) = if should_reaudit {
-            let outcome = self.evaluate_pre_exec_audit(&original.cwd_rel).await?;
+            let evaluation = self
+                .evaluate_pre_exec_audit_cached(&original.cwd_rel)
+                .await?;
+            let outcome = evaluation.outcome;
             (
                 Some(outcome.summary),
                 outcome.degraded,
@@ -1247,8 +1428,9 @@ impl WorkerRuntime {
             ));
         }
 
+        let wait_dur = remaining_safe_wait_duration(wait_secs, rpc_started.elapsed());
         let final_rec = self
-            .wait_for_experiment_bounded(&created.exp_id, wait_secs)
+            .wait_for_experiment_for_duration(&created.exp_id, wait_dur)
             .await?;
         let attach_inline = final_rec.status.is_terminal();
         let mut outer = ExpControlData {
@@ -2139,6 +2321,471 @@ pub(crate) fn describe_silent_exit_hint(code: Option<i32>) -> Option<&'static st
         Some(-1073741571) => Some("STATUS_STACK_OVERFLOW"),
         Some(-1073740791) => Some("STATUS_STACK_BUFFER_OVERRUN"),
         _ => None,
+    }
+}
+
+pub(crate) fn remaining_safe_wait_duration(wait_secs: u64, elapsed: Duration) -> Duration {
+    let target_ms = wait_secs.min(SAFE_RPC_WAIT_SECS).saturating_mul(1_000);
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(target_ms.saturating_sub(elapsed_ms))
+}
+
+fn submit_next_hint(base: &str, audit_unchanged: bool) -> String {
+    if audit_unchanged {
+        format!("{base}; audit unchanged")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn command_basename(program: &str) -> String {
+    let trimmed = program.trim().trim_matches('"');
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = basename.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(stripped) => stripped.to_owned(),
+        None => lower,
+    }
+}
+
+fn is_python_program(name: &str) -> bool {
+    if matches!(name, "python" | "python3" | "py") {
+        return true;
+    }
+    name.strip_prefix("python3.").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn python_has_inline_code_flag(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        let arg = arg.as_str();
+        if arg == "--" || arg == "-m" {
+            return false;
+        }
+        if arg == "-c" {
+            return true;
+        }
+        if !arg.starts_with('-') {
+            return false;
+        }
+        if matches!(arg, "-W" | "-X" | "-Q" | "--check-hash-based-pycs") {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+fn node_has_eval_flag(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        let arg = arg.as_str();
+        if arg == "--" {
+            return false;
+        }
+        if matches!(arg, "-e" | "--eval" | "-p" | "--print")
+            || arg.starts_with("--eval=")
+            || arg.starts_with("--print=")
+        {
+            return true;
+        }
+        if !arg.starts_with('-') {
+            return false;
+        }
+        if matches!(
+            arg,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "--conditions"
+                | "-C"
+                | "--input-type"
+        ) {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+fn is_posix_combined_shell_flag(arg: &str) -> bool {
+    if arg.starts_with("--") {
+        return false;
+    }
+    let Some(flags) = arg.strip_prefix('-') else {
+        return false;
+    };
+    const POSIX_SHORT_FLAGS: &[u8] = b"abefhklmnprstuvxBCEHPTc";
+    !flags.is_empty()
+        && flags.bytes().all(|byte| POSIX_SHORT_FLAGS.contains(&byte))
+        && flags.bytes().any(|byte| byte == b'c')
+}
+
+fn posix_shell_has_inline_flag(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        let arg = arg.as_str();
+        if arg == "--" {
+            return false;
+        }
+        if matches!(arg, "-o" | "+o") {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if is_posix_combined_shell_flag(arg) {
+            return true;
+        }
+        if !arg.starts_with('-') && !arg.starts_with('+') {
+            return false;
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+fn powershell_has_inline_flag(args: &[String]) -> bool {
+    const VALUE_OPTIONS: &[&str] = &[
+        "-executionpolicy",
+        "-outputformat",
+        "-inputformat",
+        "-workingdirectory",
+        "-windowstyle",
+        "-configurationname",
+        "-custompipename",
+        "-settingsfile",
+    ];
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        let arg = arg.as_str();
+        if arg == "--" {
+            return false;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-c" | "-command" | "-encodedcommand" | "-enc"
+        ) {
+            return true;
+        }
+        if lower == "-file" {
+            return false;
+        }
+        if VALUE_OPTIONS.contains(&lower.as_str()) {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if !arg.starts_with('-') {
+            return false;
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+fn cmd_has_inline_flag(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        let arg = arg.as_str();
+        if arg.eq_ignore_ascii_case("/c") {
+            return true;
+        }
+        let Some(rest) = arg.strip_prefix('/') else {
+            return false;
+        };
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+pub(crate) fn is_inline_probe_command(command: &[String]) -> bool {
+    let Some((program, args)) = command.split_first() else {
+        return false;
+    };
+    let name = command_basename(program);
+    if is_python_program(&name) {
+        return python_has_inline_code_flag(args);
+    }
+    match name.as_str() {
+        "node" => node_has_eval_flag(args),
+        "bash" | "sh" => posix_shell_has_inline_flag(args),
+        "pwsh" | "powershell" => powershell_has_inline_flag(args),
+        "cmd" => cmd_has_inline_flag(args),
+        _ => false,
+    }
+}
+
+fn is_excluded_fingerprint_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    FINGERPRINT_EXCLUDED_DIRS
+        .iter()
+        .any(|excluded| *excluded == lower)
+        || lower.starts_with("out-")
+}
+
+fn is_fingerprint_source_file(file_name: &str) -> bool {
+    if let Some((_, extension)) = file_name.rsplit_once('.')
+        && (extension.eq_ignore_ascii_case("py") || extension.eq_ignore_ascii_case("ipynb"))
+    {
+        return true;
+    }
+    if FINGERPRINT_EXACT_FILES.contains(&file_name) {
+        return true;
+    }
+    file_name.starts_with("requirements") && file_name.ends_with(".txt")
+}
+
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub(crate) fn compute_workspace_source_fingerprint(root: &Path) -> Option<(u64, usize)> {
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+        let read_dir = match std::fs::read_dir(&dir) {
+            Ok(read_dir) => read_dir,
+            Err(_) => return None,
+        };
+        let mut children: Vec<(String, PathBuf, std::fs::FileType)> = Vec::new();
+        for entry_result in read_dir {
+            let entry = match entry_result {
+                Ok(entry) => entry,
+                Err(_) => return None,
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => return None,
+            };
+            let path = entry.path();
+            let file_name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(_) => return None,
+            };
+            if file_type.is_symlink() {
+                let target_metadata = std::fs::metadata(&path).ok()?;
+                if target_metadata.is_dir() {
+                    if !is_excluded_fingerprint_dir(&file_name) {
+                        return None;
+                    }
+                } else if target_metadata.is_file() {
+                    let link_target = std::fs::read_link(&path).ok()?;
+                    let link_target_name =
+                        link_target.file_name().and_then(|name| name.to_str())?;
+                    let link_target_is_source = is_fingerprint_source_file(link_target_name);
+                    if is_fingerprint_source_file(&file_name) || link_target_is_source {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+                continue;
+            }
+            children.push((file_name, path, file_type));
+        }
+        children.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut child_dirs: Vec<(PathBuf, String, usize)> = Vec::new();
+        for (file_name, path, file_type) in children {
+            let rel = if rel_prefix.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{rel_prefix}/{file_name}")
+            };
+            if file_type.is_dir() {
+                if is_excluded_fingerprint_dir(&file_name) {
+                    continue;
+                }
+                if depth >= MAX_FINGERPRINT_DEPTH {
+                    return None;
+                }
+                child_dirs.push((path, rel, depth + 1));
+            } else if file_type.is_file() && is_fingerprint_source_file(&file_name) {
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(_) => return None,
+                };
+                if !metadata.is_file() {
+                    return None;
+                }
+                let byte_len = metadata.len();
+                let mtime_nanos = match metadata.modified() {
+                    Ok(modified) => match modified.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(duration) => duration.as_nanos(),
+                        Err(_) => return None,
+                    },
+                    Err(_) => return None,
+                };
+                entries.push((rel, byte_len, mtime_nanos));
+                if entries.len() >= MAX_FINGERPRINT_FILES {
+                    return None;
+                }
+            }
+        }
+        for child in child_dirs.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hash = 0xcbf29ce484222325u64;
+    for (path, byte_len, mtime_nanos) in &entries {
+        hash = fnv1a64_update(hash, path.as_bytes());
+        hash = fnv1a64_update(hash, &byte_len.to_le_bytes());
+        hash = fnv1a64_update(hash, &mtime_nanos.to_le_bytes());
+    }
+    Some((hash, entries.len()))
+}
+
+fn runtime_env_probe_error(reason: impl Into<String>) -> RuntimeEnvSnapshot {
+    let reason = reason.into();
+    RuntimeEnvSnapshot {
+        probe_error: Some(truncate_utf8_bytes(&reason, MAX_RUNTIME_ENV_FIELD_BYTES)),
+        ..RuntimeEnvSnapshot::default()
+    }
+}
+
+fn clamp_runtime_env_snapshot(snapshot: &mut RuntimeEnvSnapshot) {
+    if let Some(value) = snapshot.python_version.as_mut() {
+        *value = truncate_utf8_bytes(value, MAX_RUNTIME_ENV_FIELD_BYTES);
+    }
+    if let Some(value) = snapshot.torch_version.as_mut() {
+        *value = truncate_utf8_bytes(value, MAX_RUNTIME_ENV_FIELD_BYTES);
+    }
+    if let Some(value) = snapshot.gpu_name.as_mut() {
+        *value = truncate_utf8_bytes(value, MAX_RUNTIME_ENV_FIELD_BYTES);
+    }
+    if let Some(value) = snapshot.probe_error.as_mut() {
+        *value = truncate_utf8_bytes(value, MAX_RUNTIME_ENV_FIELD_BYTES);
+    }
+}
+
+pub(crate) fn parse_runtime_env_probe_stdout(bytes: &[u8]) -> Result<RuntimeEnvSnapshot, String> {
+    if bytes.len() > MAX_RUNTIME_ENV_PROBE_STDOUT_BYTES {
+        return Err("probe_output_too_large".to_owned());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "probe_invalid_utf8".to_owned())?;
+    let mut snapshot: RuntimeEnvSnapshot =
+        serde_json::from_str(text).map_err(|_| "probe_invalid_json".to_owned())?;
+    if snapshot.python_version.is_none() {
+        return Err("probe_missing_python_version".to_owned());
+    }
+    clamp_runtime_env_snapshot(&mut snapshot);
+    Ok(snapshot)
+}
+
+async fn probe_runtime_env_candidates() -> RuntimeEnvSnapshot {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    let mut last_error = "python_not_found".to_owned();
+    for candidate in candidates {
+        let mut command = tokio::process::Command::new(candidate);
+        command
+            .arg("-c")
+            .arg(PYTHON_RUNTIME_ENV_PROBE_SCRIPT)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                last_error = format!("spawn_{candidate}_failed:{err}");
+                continue;
+            }
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            last_error = format!("{candidate}_missing_stdout");
+            continue;
+        };
+        let mut stdout_bytes = Vec::new();
+        let read_limit = u64::try_from(MAX_RUNTIME_ENV_PROBE_STDOUT_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        if let Err(err) = (&mut stdout)
+            .take(read_limit)
+            .read_to_end(&mut stdout_bytes)
+            .await
+        {
+            let _ = child.kill().await;
+            last_error = format!("{candidate}_stdout_read_failed:{err}");
+            continue;
+        }
+        if stdout_bytes.len() > MAX_RUNTIME_ENV_PROBE_STDOUT_BYTES {
+            let _ = child.kill().await;
+            return runtime_env_probe_error("probe_output_too_large");
+        }
+        let status = match child.wait().await {
+            Ok(status) => status,
+            Err(err) => {
+                last_error = format!("{candidate}_wait_failed:{err}");
+                continue;
+            }
+        };
+        if !status.success() {
+            last_error = format!("{candidate}_exit_failed");
+            continue;
+        }
+        match parse_runtime_env_probe_stdout(&stdout_bytes) {
+            Ok(snapshot) => return snapshot,
+            Err(err) => {
+                last_error = format!("{candidate}_{err}");
+            }
+        }
+    }
+    runtime_env_probe_error(last_error)
+}
+
+async fn probe_runtime_env_async() -> RuntimeEnvSnapshot {
+    match tokio::time::timeout(
+        Duration::from_secs(RUNTIME_ENV_PROBE_TIMEOUT_SECS),
+        probe_runtime_env_candidates(),
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(_) => runtime_env_probe_error("probe_timeout"),
+    }
+}
+
+fn probe_runtime_env_on_current_thread() -> RuntimeEnvSnapshot {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(probe_runtime_env_async()),
+        Err(err) => runtime_env_probe_error(format!("runtime_init_failed:{err}")),
+    }
+}
+
+fn probe_runtime_env_on_dedicated_thread() -> RuntimeEnvSnapshot {
+    match std::thread::Builder::new()
+        .name("siftrun-env-probe".to_owned())
+        .spawn(probe_runtime_env_on_current_thread)
+    {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|_| runtime_env_probe_error("probe_thread_panicked")),
+        Err(err) => runtime_env_probe_error(format!("probe_thread_spawn_failed:{err}")),
     }
 }
 

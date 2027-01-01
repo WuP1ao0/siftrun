@@ -22,8 +22,9 @@ use crate::config::{DEFAULT_MAX_RAW_ARTIFACT_BYTES, WorkerConfig};
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::{StreamCoalescer, find_frame_split};
 use crate::runtime::{
-    ParsedLogCursor, WorkerRuntime, describe_silent_exit_hint, encode_chunk_cursor,
-    executors_from_iter, parse_log_cursor,
+    ParsedLogCursor, WorkerRuntime, compute_workspace_source_fingerprint,
+    describe_silent_exit_hint, encode_chunk_cursor, executors_from_iter, is_inline_probe_command,
+    parse_log_cursor, parse_runtime_env_probe_stdout, remaining_safe_wait_duration,
 };
 use crate::summary::{
     ParsedSearchTerm, SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views,
@@ -13317,4 +13318,608 @@ fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<
 
         Ok::<(), Box<dyn Error>>(())
     })?
+}
+
+#[test]
+fn remaining_safe_wait_duration_caps_at_45s_and_subtracts_elapsed() {
+    assert_eq!(
+        remaining_safe_wait_duration(60, Duration::ZERO),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        remaining_safe_wait_duration(30, Duration::ZERO),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        remaining_safe_wait_duration(60, Duration::from_millis(2_000)),
+        Duration::from_secs(43)
+    );
+    assert_eq!(
+        remaining_safe_wait_duration(45, Duration::from_millis(44_999)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        remaining_safe_wait_duration(60, Duration::from_secs(60)),
+        Duration::ZERO
+    );
+    assert_eq!(
+        remaining_safe_wait_duration(5, Duration::from_secs(10)),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn inline_probe_command_detection_and_submit_auto_skip_audit() -> Result<(), Box<dyn Error>> {
+    let to_argv = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<String>>()
+    };
+    let true_cases: Vec<&[&str]> = vec![
+        &["python", "-c", "print(1)"],
+        &["python3", "-c", "print(1)"],
+        &["C:\\Python312\\python.exe", "-c", "print(1)"],
+        &["/usr/bin/python3.11", "-c", "print(1)"],
+        &["python", "-W", "ignore", "-c", "print(1)"],
+        &["node", "-e", "console.log(1)"],
+        &["node", "--eval", "console.log(1)"],
+        &["node", "-p", "1+1"],
+        &["node", "--print", "1+1"],
+        &["node", "--print=1+1"],
+        &["bash", "-c", "echo hi"],
+        &["bash", "-lc", "echo hi"],
+        &["bash", "+o", "errexit", "-c", "echo 1"],
+        &["sh", "-ec", "echo hi"],
+        &["cmd", "/c", "echo hi"],
+        &["cmd", "/d", "/c", "echo hi"],
+        &["pwsh", "-Command", "Write-Host hi"],
+        &["pwsh", "-enc", "ZQBjAGgAbwA="],
+        &["powershell", "-command", "Write-Host hi"],
+        &["powershell", "-EncodedCommand", "ZQBjAGgAbwA="],
+    ];
+    for parts in true_cases {
+        let argv = to_argv(parts);
+        assert!(
+            is_inline_probe_command(&argv),
+            "expected inline probe: {argv:?}"
+        );
+    }
+    let false_cases: Vec<&[&str]> = vec![
+        &["python", "train.py", "-c", "config.yaml"],
+        &["python", "-m", "pytest", "-c", "pytest.ini"],
+        &["python", "-u", "train.py", "-c", "config.yaml"],
+        &["node", "app.js", "-e", "prod"],
+        &["node", "app.js", "-p", "8080"],
+        &["node", "--", "-e", "console.log(1)"],
+        &["bash", "script.sh", "-c", "echo hi"],
+        &["bash", "--", "-c", "echo hi"],
+        &["bash", "/c"],
+        &["sh", "/c"],
+        &["bash", "-command", "train.sh"],
+        &["pwsh", "/c"],
+        &["cmd", "-c", "train.bat"],
+        &["cmd", "-command", "train.bat"],
+        &["cargo", "run", "-c", "dev"],
+    ];
+    for parts in false_cases {
+        let argv = to_argv(parts);
+        assert!(
+            !is_inline_probe_command(&argv),
+            "expected non-inline command: {argv:?}"
+        );
+    }
+    assert!(!is_inline_probe_command(&[]));
+
+    run_async(async {
+        let temp = TempWorkspace::new("inline_probe_audit_skip")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"probe ok\n".to_vec())],
+            Some(0),
+            Some(8101),
+        ));
+        let auditor = Arc::new(PassingAuditorStub::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_950_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            clock,
+            config,
+        )?;
+
+        let mut default_input = sample_submit_input("inline_probe_default", None);
+        default_input.command = to_argv(&["python", "-c", "print(1)"]);
+        default_input.run_audit = None;
+        default_input.wait_secs = Some(0);
+        let default_env = runtime
+            .submit_experiment(RequestId::new("req_inline_1")?, default_input)
+            .await;
+        assert_eq!(default_env.status, EnvelopeStatus::Ok);
+        let default_data = default_env.data.ok_or("missing inline default data")?;
+        assert!(default_data.audit_summary.is_none());
+        assert_eq!(auditor.call_count(), 0);
+        let _ = runtime.wait_for_experiment(&default_data.exp_id).await?;
+
+        let mut explicit_input = sample_submit_input("inline_probe_explicit", None);
+        explicit_input.command = to_argv(&["python", "-c", "print(2)"]);
+        explicit_input.run_audit = Some(true);
+        explicit_input.wait_secs = Some(0);
+        let explicit_env = runtime
+            .submit_experiment(RequestId::new("req_inline_2")?, explicit_input)
+            .await;
+        assert_eq!(explicit_env.status, EnvelopeStatus::Ok);
+        let explicit_data = explicit_env.data.ok_or("missing inline explicit data")?;
+        assert_eq!(
+            explicit_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&explicit_data.exp_id).await?;
+        Ok::<(), Box<dyn Error>>(())
+    })??;
+
+    run_async(async {
+        let temp = TempWorkspace::new("inline_probe_require_audit")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"probe ok\n".to_vec())],
+            Some(0),
+            Some(8102),
+        ));
+        let auditor = Arc::new(PassingAuditorStub::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_951_000));
+        let config = make_config(temp.path.clone(), true, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            clock,
+            config,
+        )?;
+        let mut input = sample_submit_input("inline_probe_required", None);
+        input.command = to_argv(&["python", "-c", "print(3)"]);
+        input.run_audit = None;
+        input.wait_secs = Some(0);
+        let env = runtime
+            .submit_experiment(RequestId::new("req_inline_required")?, input)
+            .await;
+        assert_eq!(env.status, EnvelopeStatus::Ok);
+        let data = env.data.ok_or("missing inline required data")?;
+        assert_eq!(
+            data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&data.exp_id).await?;
+        Ok::<(), Box<dyn Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn workspace_source_fingerprint_audit_cache_dedups_and_invalidates() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("audit_cache_fingerprint")?;
+        let source_path = temp.path.join("train.py");
+        std::fs::write(&source_path, "print('v1')\n")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"ok\n".to_vec())],
+            Some(0),
+            Some(8201),
+        ));
+        let auditor = Arc::new(PassingAuditorStub::new());
+        let clock = Arc::new(FakeClock::new(1_700_001_000_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            clock,
+            config,
+        )?;
+
+        let mut first_input = sample_submit_input("cache_first", None);
+        first_input.run_audit = None;
+        first_input.wait_secs = Some(0);
+        let first_env = runtime
+            .submit_experiment(RequestId::new("req_cache_1")?, first_input)
+            .await;
+        assert_eq!(first_env.status, EnvelopeStatus::Ok);
+        let first_data = first_env.data.ok_or("missing first cache data")?;
+        assert_eq!(
+            first_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert!(!first_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&first_data.exp_id).await?;
+
+        let mut second_input = sample_submit_input("cache_second", None);
+        second_input.run_audit = None;
+        second_input.wait_secs = Some(0);
+        let second_env = runtime
+            .submit_experiment(RequestId::new("req_cache_2")?, second_input)
+            .await;
+        assert_eq!(second_env.status, EnvelopeStatus::Ok);
+        let second_data = second_env.data.ok_or("missing second cache data")?;
+        assert!(second_data.audit_summary.is_none());
+        assert!(second_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 1);
+        let second_stored_audit = store
+            .get_latest_audit(&second_data.exp_id)?
+            .ok_or("missing cached persisted audit")?;
+        assert_eq!(second_stored_audit.verdict, AuditVerdict::Pass);
+        let _ = runtime.wait_for_experiment(&second_data.exp_id).await?;
+
+        let mut explicit_input = sample_submit_input("cache_explicit", None);
+        explicit_input.run_audit = Some(true);
+        explicit_input.wait_secs = Some(0);
+        let explicit_env = runtime
+            .submit_experiment(RequestId::new("req_cache_3")?, explicit_input)
+            .await;
+        assert_eq!(explicit_env.status, EnvelopeStatus::Ok);
+        let explicit_data = explicit_env.data.ok_or("missing explicit cache data")?;
+        assert_eq!(
+            explicit_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&explicit_data.exp_id).await?;
+
+        std::fs::write(&source_path, "print('v2 changed source fingerprint')\n")?;
+
+        let mut changed_input = sample_submit_input("cache_changed", None);
+        changed_input.run_audit = None;
+        changed_input.wait_secs = Some(0);
+        let changed_env = runtime
+            .submit_experiment(RequestId::new("req_cache_4")?, changed_input)
+            .await;
+        assert_eq!(changed_env.status, EnvelopeStatus::Ok);
+        let changed_data = changed_env.data.ok_or("missing changed cache data")?;
+        assert_eq!(
+            changed_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert!(!changed_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 2);
+        let _ = runtime.wait_for_experiment(&changed_data.exp_id).await?;
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempWorkspace::new("workspace_runtime_env_probe")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8301)));
+    let clock = Arc::new(FakeClock::new(1_700_001_100_000));
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        clock,
+        config,
+    )?;
+
+    let none_env = runtime.workspace_status(
+        RequestId::new("req_env_none")?,
+        WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: None,
+        },
+    );
+    assert_eq!(none_env.status, EnvelopeStatus::Ok);
+    let none_data = none_env.data.ok_or("missing workspace status none data")?;
+    assert!(none_data.runtime_env.is_none());
+
+    let false_env = runtime.workspace_status(
+        RequestId::new("req_env_false")?,
+        WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: Some(false),
+        },
+    );
+    assert_eq!(false_env.status, EnvelopeStatus::Ok);
+    let false_data = false_env
+        .data
+        .ok_or("missing workspace status false data")?;
+    assert!(false_data.runtime_env.is_none());
+
+    let probe_json = runtime.workspace_status_json(
+        RequestId::new("req_env_true")?,
+        WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: Some(true),
+        },
+    );
+    assert!(probe_json.len() <= MAX_ENVELOPE_BYTES);
+    let probe_env: ResponseEnvelope<WorkspaceStatusData> =
+        serde_json::from_str(probe_json.as_str())?;
+    assert_eq!(probe_env.status, EnvelopeStatus::Ok);
+    assert!(!probe_env.truncated);
+    let probe_data = probe_env
+        .data
+        .ok_or("missing workspace status probe data")?;
+    let first_snapshot = probe_data
+        .runtime_env
+        .ok_or("missing runtime_env snapshot")?;
+    assert!(first_snapshot.python_version.is_some() || first_snapshot.probe_error.is_some());
+
+    let second_env = runtime.workspace_status(
+        RequestId::new("req_env_cached")?,
+        WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: Some(true),
+        },
+    );
+    assert_eq!(second_env.status, EnvelopeStatus::Ok);
+    let second_data = second_env
+        .data
+        .ok_or("missing workspace status cached data")?;
+    assert_eq!(second_data.runtime_env, Some(first_snapshot));
+    Ok(())
+}
+
+#[test]
+fn unavailable_audit_is_not_cached_or_omitted_and_retry_reaudits() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("audit_unavailable_no_cache")?;
+        let source_path = temp.path.join("train.py");
+        std::fs::write(&source_path, "print('v1')\n")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(1), Some(8401)));
+        let auditor = Arc::new(SwitchableAuditorStub::new(
+            SwitchableAuditMode::Unavailable("binary_not_found".to_owned()),
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_001_200_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let mut first_input = sample_submit_input("unavail_first", None);
+        first_input.run_audit = None;
+        first_input.wait_secs = Some(0);
+        let first_env = runtime
+            .submit_experiment(RequestId::new("req_unavail_1")?, first_input)
+            .await;
+        assert_eq!(first_env.status, EnvelopeStatus::Degraded);
+        let first_data = first_env.data.ok_or("missing unavail first data")?;
+        assert_eq!(
+            first_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Unavailable)
+        );
+        assert!(!first_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 1);
+        let first_done = runtime.wait_for_experiment(&first_data.exp_id).await?;
+        assert_eq!(first_done.status, ExperimentStatus::Failed);
+
+        let mut second_input = sample_submit_input("unavail_second", None);
+        second_input.run_audit = None;
+        second_input.wait_secs = Some(0);
+        let second_env = runtime
+            .submit_experiment(RequestId::new("req_unavail_2")?, second_input)
+            .await;
+        assert_eq!(second_env.status, EnvelopeStatus::Degraded);
+        let second_data = second_env.data.ok_or("missing unavail second data")?;
+        assert_eq!(
+            second_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Unavailable)
+        );
+        assert!(!second_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 2);
+        let second_done = runtime.wait_for_experiment(&second_data.exp_id).await?;
+        assert_eq!(second_done.status, ExperimentStatus::Failed);
+
+        auditor.set_mode(SwitchableAuditMode::Pass);
+        let retry_env = runtime
+            .control_experiment(
+                RequestId::new("req_unavail_retry")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(second_data.exp_id),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        assert_eq!(retry_env.status, EnvelopeStatus::Ok);
+        let retry_data = retry_env.data.ok_or("missing unavail retry data")?;
+        assert_eq!(
+            retry_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert_eq!(auditor.call_count(), 3);
+        if let Some(new_exp_id) = retry_data.new_exp_id {
+            let _ = runtime.wait_for_experiment(&new_exp_id).await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn non_blocking_fail_audit_is_cached_but_never_omitted() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("audit_fail_not_omitted")?;
+        let source_path = temp.path.join("train.py");
+        std::fs::write(&source_path, "print('v1')\n")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8402)));
+        let auditor = Arc::new(SwitchableAuditorStub::new(SwitchableAuditMode::Fail(
+            "missing_repro_seed".to_owned(),
+        )));
+        let clock = Arc::new(FakeClock::new(1_700_001_300_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            clock,
+            config,
+        )?;
+
+        let mut first_input = sample_submit_input("fail_first", None);
+        first_input.run_audit = None;
+        first_input.wait_secs = Some(0);
+        let first_env = runtime
+            .submit_experiment(RequestId::new("req_fail_1")?, first_input)
+            .await;
+        assert_eq!(first_env.status, EnvelopeStatus::Degraded);
+        let first_data = first_env.data.ok_or("missing fail first data")?;
+        assert_eq!(
+            first_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Fail)
+        );
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&first_data.exp_id).await?;
+
+        let mut second_input = sample_submit_input("fail_second", None);
+        second_input.run_audit = None;
+        second_input.wait_secs = Some(0);
+        let second_env = runtime
+            .submit_experiment(RequestId::new("req_fail_2")?, second_input)
+            .await;
+        assert_eq!(second_env.status, EnvelopeStatus::Degraded);
+        let second_data = second_env.data.ok_or("missing fail second data")?;
+        assert_eq!(
+            second_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Fail)
+        );
+        assert!(!second_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&second_data.exp_id).await?;
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn deep_non_excluded_subdir_returns_none_fingerprint_and_forces_reaudit()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("fingerprint_depth_fail_open")?;
+        let source_path = temp.path.join("train.py");
+        std::fs::write(&source_path, "print('v1')\n")?;
+        assert!(compute_workspace_source_fingerprint(&temp.path).is_some());
+        let deep_dir = temp
+            .path
+            .join("d1")
+            .join("d2")
+            .join("d3")
+            .join("d4")
+            .join("d5")
+            .join("d6")
+            .join("d7");
+        std::fs::create_dir_all(&deep_dir)?;
+        assert!(compute_workspace_source_fingerprint(&temp.path).is_none());
+
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8403)));
+        let auditor = Arc::new(PassingAuditorStub::new());
+        let clock = Arc::new(FakeClock::new(1_700_001_400_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            clock,
+            config,
+        )?;
+
+        let mut first_input = sample_submit_input("deep_first", None);
+        first_input.run_audit = None;
+        first_input.wait_secs = Some(0);
+        let first_env = runtime
+            .submit_experiment(RequestId::new("req_deep_1")?, first_input)
+            .await;
+        assert_eq!(first_env.status, EnvelopeStatus::Ok);
+        let first_data = first_env.data.ok_or("missing deep first data")?;
+        assert_eq!(
+            first_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert_eq!(auditor.call_count(), 1);
+        let _ = runtime.wait_for_experiment(&first_data.exp_id).await?;
+
+        let mut second_input = sample_submit_input("deep_second", None);
+        second_input.run_audit = None;
+        second_input.wait_secs = Some(0);
+        let second_env = runtime
+            .submit_experiment(RequestId::new("req_deep_2")?, second_input)
+            .await;
+        assert_eq!(second_env.status, EnvelopeStatus::Ok);
+        let second_data = second_env.data.ok_or("missing deep second data")?;
+        assert_eq!(
+            second_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        assert!(!second_data.next_hint.contains("audit unchanged"));
+        assert_eq!(auditor.call_count(), 2);
+        let _ = runtime.wait_for_experiment(&second_data.exp_id).await?;
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn parse_runtime_env_probe_stdout_validates_clamps_and_bounds() -> Result<(), Box<dyn Error>> {
+    let valid = serde_json::json!({
+        "python_version": "3.12.10",
+        "torch_version": format!("2.14.1+{}", "x".repeat(300)),
+        "cuda_available": true,
+        "gpu_name": format!("GPU-{}", "界".repeat(100)),
+        "gpu_vram_mb": 22527,
+        "bf16_supported": true,
+        "triton_available": false,
+        "probe_error": "e".repeat(300),
+    });
+    let snapshot = parse_runtime_env_probe_stdout(valid.to_string().as_bytes())
+        .map_err(std::io::Error::other)?;
+    assert_eq!(snapshot.python_version.as_deref(), Some("3.12.10"));
+    let torch_version = snapshot.torch_version.ok_or("missing torch_version")?;
+    assert!(torch_version.len() <= 128);
+    let gpu_name = snapshot.gpu_name.ok_or("missing gpu_name")?;
+    assert!(gpu_name.len() <= 128);
+    assert!(gpu_name.starts_with("GPU-"));
+    assert!(!gpu_name.contains('\u{FFFD}'));
+    let probe_error = snapshot.probe_error.ok_or("missing probe_error")?;
+    assert!(probe_error.len() <= 128);
+    assert_eq!(snapshot.cuda_available, Some(true));
+    assert_eq!(snapshot.gpu_vram_mb, Some(22527));
+    assert_eq!(snapshot.bf16_supported, Some(true));
+    assert_eq!(snapshot.triton_available, Some(false));
+
+    let malformed = parse_runtime_env_probe_stdout(b"{not-json")
+        .err()
+        .ok_or("expected malformed json error")?;
+    assert_eq!(malformed, "probe_invalid_json");
+    let invalid_utf8 = parse_runtime_env_probe_stdout(&[0xff, 0xfe, 0xfd])
+        .err()
+        .ok_or("expected invalid utf8 error")?;
+    assert_eq!(invalid_utf8, "probe_invalid_utf8");
+    let oversized = vec![b' '; 8_193];
+    let too_large = parse_runtime_env_probe_stdout(&oversized)
+        .err()
+        .ok_or("expected oversized error")?;
+    assert_eq!(too_large, "probe_output_too_large");
+    let missing_python = parse_runtime_env_probe_stdout(br#"{"torch_version":"2.0"}"#)
+        .err()
+        .ok_or("expected missing python_version error")?;
+    assert_eq!(missing_python, "probe_missing_python_version");
+    Ok(())
 }
