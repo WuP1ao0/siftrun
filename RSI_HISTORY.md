@@ -57,7 +57,7 @@
 
 - **`evals/` unlisted-file tamper guard**: `scripts/rsi_eval.sh` `verify_manifest()` scans every regular file under `evals/` excluding only `evals/MANIFEST.sha256` and exits `2` on any unlisted file. To preserve strict tamper detection without weakening `verify_manifest()`, `evals/baseline_day1.json` was cryptographically locked into both `evals/MANIFEST.sha256` (preserving all 9 original fixture SHA-256 digests bit-for-bit) and `.siftrun-eval.sha256`. Day 2+ baselines should either follow the same manifest-lock policy or live in an owner-approved directory outside `evals/`.
 - **Stage 0 vs Stage 2 lock sequencing**: Stage 0 followed `TASKS_DAY1.md` sequencing (deferring `evals/` to `T5b-eval`), so `.siftrun-eval.sha256` was generated upon `T5b-eval` landing rather than emitting an empty placeholder lockfile in Stage 0.
-- **Windows environment nuances**: Non-login Windows shells require prepending `C:/Users/22509/.cargo/bin` to `PATH`; `scripts/arch_lint.sh` and `scripts/rsi_eval.sh` require Windows Git Bash (`C:/Program Files/Git/bin/bash.exe`) for native worktree path resolution; the symlink-escape sub-test in `crates/siftrun-exec/tests/exec_tests.rs` gracefully skips on Windows hosts lacking symlink privileges while running unconditionally on Ubuntu CI.
+- **Windows environment nuances**: Non-login Windows shells require prepending `~/.cargo/bin` to `PATH`; `scripts/arch_lint.sh` and `scripts/rsi_eval.sh` require Windows Git Bash (`C:/Program Files/Git/bin/bash.exe`) for native worktree path resolution; the symlink-escape sub-test in `crates/siftrun-exec/tests/exec_tests.rs` gracefully skips on Windows hosts lacking symlink privileges while running unconditionally on Ubuntu CI.
 
 ## 5. Day 2 Candidate Backlog (Pending Human Decision Gate)
 
