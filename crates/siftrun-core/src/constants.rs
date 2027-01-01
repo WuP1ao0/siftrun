@@ -21,3 +21,10 @@ pub const DEFAULT_RECENT_LIMIT: u32 = 5;
 pub const MAX_RECENT_LIMIT: u32 = 20;
 pub const DEFAULT_LOG_LIMIT: u32 = 20;
 pub const MAX_LOG_LIMIT: u32 = 100;
+
+pub const MAX_WORKSPACE_WALK_ENTRIES: usize = 20_000;
+pub const MAX_WORKSPACE_WALK_DEPTH: usize = 8;
+pub const MAX_SNAPSHOT_FILE_BYTES: usize = 512 * 1024;
+pub const MAX_ARTIFACT_DELTA_ENTRIES: usize = 128;
+pub const MAX_ARTIFACT_EXCERPT_BYTES: usize = 64 * 1024;
+pub const MAX_REPRO_BRIEF_BYTES: usize = 800;
