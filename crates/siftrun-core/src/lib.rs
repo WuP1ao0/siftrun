@@ -22,7 +22,7 @@ pub use constants::{
     DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE,
     MAX_ENV_ENTRIES, MAX_ENV_ENTRY_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES,
     MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN, MAX_REASON_LEN, MAX_RECENT_LIMIT, MAX_TIMEOUT_SECS,
-    MAX_WAIT_SECS, SQLITE_SCHEMA_VERSION,
+    MAX_WAIT_SECS, SAFE_RPC_WAIT_SECS, SQLITE_SCHEMA_VERSION,
 };
 pub use envelope::{
     BoundedJson, EnvelopeShrinkable, EnvelopeStatus, ResponseEnvelope, ShrinkOutcome,
@@ -48,8 +48,8 @@ pub use store::{
 };
 pub use tools::{
     ControlAction, ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput,
-    LogAndMetricsData, LogAndMetricsInput, LogQueryMode, WorkspaceStatusData, WorkspaceStatusInput,
-    decode_seq_cursor, encode_seq_cursor, validate_wait_secs,
+    LogAndMetricsData, LogAndMetricsInput, LogQueryMode, RuntimeEnvSnapshot, WorkspaceStatusData,
+    WorkspaceStatusInput, decode_seq_cursor, encode_seq_cursor, validate_wait_secs,
 };
 
 #[cfg(test)]
@@ -325,11 +325,84 @@ mod tests {
     #[test]
     fn validate_wait_secs_enforces_bounds() -> Result<(), Box<dyn Error>> {
         assert_eq!(MAX_WAIT_SECS, 60);
+        assert_eq!(SAFE_RPC_WAIT_SECS, 45);
         assert_eq!(validate_wait_secs(None)?, 0);
         assert_eq!(validate_wait_secs(Some(0))?, 0);
         assert_eq!(validate_wait_secs(Some(60))?, 60);
         let err = validate_wait_secs(Some(61)).err().ok_or("expected error")?;
         assert_eq!(err.code(), ErrorCode::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_env_contract_skips_empty_fields_round_trips_and_shrinks_after_recent()
+    -> Result<(), Box<dyn Error>> {
+        let empty_input = WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: None,
+        };
+        let empty_input_json = serde_json::to_string(&empty_input)?;
+        assert!(!empty_input_json.contains("include_runtime_env"));
+        let populated_input = WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: Some(true),
+        };
+        let populated_input_json = serde_json::to_string(&populated_input)?;
+        assert!(populated_input_json.contains("\"include_runtime_env\":true"));
+        let input_round_trip: WorkspaceStatusInput = serde_json::from_str(&populated_input_json)?;
+        assert_eq!(input_round_trip, populated_input);
+
+        let snapshot = RuntimeEnvSnapshot {
+            python_version: Some("3.11.9".to_owned()),
+            torch_version: Some("2.4.0".to_owned()),
+            cuda_available: Some(true),
+            gpu_name: Some("RTX 2080 Ti".to_owned()),
+            gpu_vram_mb: Some(11264),
+            bf16_supported: Some(true),
+            triton_available: Some(true),
+            probe_error: None,
+        };
+        let empty_data = WorkspaceStatusData {
+            workspace_id: WorkspaceId::new("ws_env")?,
+            sqlite_schema_version: SQLITE_SCHEMA_VERSION,
+            config_version: CONFIG_SCHEMA_VERSION,
+            counts: StatusCounts::default(),
+            auditor: AuditorStatus {
+                auditor_id: "stub".to_owned(),
+                available: true,
+                mode: "deterministic_static".to_owned(),
+            },
+            recent_experiments: Vec::new(),
+            runtime_env: None,
+        };
+        let empty_data_json = serde_json::to_string(&empty_data)?;
+        assert!(!empty_data_json.contains("runtime_env"));
+
+        let brief = ExperimentBrief {
+            exp_id: ExperimentId::new("exp_env_001")?,
+            name: "env_probe".to_owned(),
+            status: ExperimentStatus::Succeeded,
+            exit_code: Some(0),
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let mut populated_data = WorkspaceStatusData {
+            recent_experiments: vec![brief],
+            runtime_env: Some(snapshot.clone()),
+            ..empty_data.clone()
+        };
+        let populated_data_json = serde_json::to_string(&populated_data)?;
+        assert!(populated_data_json.contains("\"runtime_env\""));
+        let data_round_trip: WorkspaceStatusData = serde_json::from_str(&populated_data_json)?;
+        assert_eq!(data_round_trip, populated_data);
+
+        let first = populated_data.shrink_step().ok_or("expected recent pop")?;
+        assert_eq!(first.omitted_delta, 1);
+        assert!(populated_data.recent_experiments.is_empty());
+        assert_eq!(populated_data.runtime_env, Some(snapshot));
+        let second = populated_data.shrink_step().ok_or("expected runtime pop")?;
+        assert_eq!(second.omitted_delta, 1);
+        assert!(populated_data.runtime_env.is_none());
+        assert!(populated_data.shrink_step().is_none());
         Ok(())
     }
 

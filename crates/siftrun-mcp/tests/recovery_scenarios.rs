@@ -517,6 +517,7 @@ fn r06_envelope_overflow_guard() -> Result<(), Box<dyn Error>> {
             RequestId::new("r06_ws")?,
             WorkspaceStatusInput {
                 recent_limit: Some(20),
+                include_runtime_env: None,
             },
         );
         assert!(ws_json.len() <= MAX_ENVELOPE_BYTES);

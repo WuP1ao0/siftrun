@@ -16,6 +16,7 @@ pub const MAX_REASON_LEN: usize = 256;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 pub const MAX_TIMEOUT_SECS: u64 = 86400;
 pub const MAX_WAIT_SECS: u64 = 60;
+pub const SAFE_RPC_WAIT_SECS: u64 = 45;
 pub const DEFAULT_RECENT_LIMIT: u32 = 5;
 pub const MAX_RECENT_LIMIT: u32 = 20;
 pub const DEFAULT_LOG_LIMIT: u32 = 20;

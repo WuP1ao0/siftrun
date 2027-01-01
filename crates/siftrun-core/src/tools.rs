@@ -33,8 +33,30 @@ pub fn validate_wait_secs(wait_secs: Option<u64>) -> Result<u64, CoreError> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeEnvSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torch_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bf16_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triton_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceStatusInput {
     pub recent_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_runtime_env: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -45,11 +67,20 @@ pub struct WorkspaceStatusData {
     pub counts: StatusCounts,
     pub auditor: AuditorStatus,
     pub recent_experiments: Vec<ExperimentBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_env: Option<RuntimeEnvSnapshot>,
 }
 
 impl EnvelopeShrinkable for WorkspaceStatusData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
         if self.recent_experiments.pop().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
+        }
+        if self.runtime_env.take().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
                 next_cursor: None,

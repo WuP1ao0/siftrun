@@ -29,6 +29,7 @@ impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
     fn from(args: WorkspaceStatusArgs) -> Self {
         Self {
             recent_limit: args.recent_limit,
+            include_runtime_env: None,
         }
     }
 }

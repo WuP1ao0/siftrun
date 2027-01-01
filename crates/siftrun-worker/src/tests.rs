@@ -651,6 +651,7 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
             RequestId::new("req_ws_1")?,
             WorkspaceStatusInput {
                 recent_limit: Some(5),
+                include_runtime_env: None,
             },
         );
         assert_eq!(status_before.status, EnvelopeStatus::Ok);
@@ -2381,6 +2382,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
             RequestId::new("req_hp_ws_status")?,
             WorkspaceStatusInput {
                 recent_limit: Some(10),
+                include_runtime_env: None,
             },
         );
         assert!(ws_json.len() <= MAX_ENVELOPE_BYTES);
@@ -13291,6 +13293,7 @@ fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<
             RequestId::new("req_capstone_turn3_ws")?,
             WorkspaceStatusInput {
                 recent_limit: Some(10),
+                include_runtime_env: None,
             },
         );
         assert!(turn3_ws_json.len() <= MAX_ENVELOPE_BYTES);

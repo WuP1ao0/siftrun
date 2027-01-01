@@ -628,6 +628,7 @@ impl WorkerRuntime {
             counts,
             auditor,
             recent_experiments,
+            runtime_env: None,
         };
         Ok((data, degraded))
     }
