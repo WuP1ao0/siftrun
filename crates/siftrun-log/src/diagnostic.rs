@@ -1983,18 +1983,28 @@ mod unit_tests {
         }
         let capped_diag = analyze_diagnostics(&rustc_capped, 0, 0);
         assert!(capped_diag.has_fatal_trace);
+        assert_eq!(capped_diag.protected_lines.len(), rustc_capped.len());
         assert!(capped_diag.protected_lines[0]);
-        for idx in 1..=MAX_FATAL_CONTINUATION_LINES {
+        for (idx, &protected) in capped_diag
+            .protected_lines
+            .iter()
+            .enumerate()
+            .take(MAX_FATAL_CONTINUATION_LINES + 1)
+            .skip(1)
+        {
             assert!(
-                capped_diag.protected_lines[idx],
+                protected,
                 "expected continuation line {idx} to be protected"
             );
         }
-        for idx in (MAX_FATAL_CONTINUATION_LINES + 1)..rustc_capped.len() {
-            assert!(
-                !capped_diag.protected_lines[idx],
-                "expected line {idx} past cap to be unprotected"
-            );
+        for (idx, &protected) in capped_diag
+            .protected_lines
+            .iter()
+            .enumerate()
+            .take(rustc_capped.len())
+            .skip(MAX_FATAL_CONTINUATION_LINES + 1)
+        {
+            assert!(!protected, "expected line {idx} past cap to be unprotected");
         }
     }
 

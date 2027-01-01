@@ -3017,7 +3017,7 @@ fn matches_fatal_signal_number_at(bytes: &[u8], idx: usize) -> bool {
         return false;
     }
     let sig_len = match bytes[after_prefix] {
-        b'6' | b'7' | b'8' | b'9' => 1,
+        b'6'..=b'9' => 1,
         b'1' if after_prefix + 1 < bytes.len() && bytes[after_prefix + 1] == b'1' => 2,
         _ => return false,
     };
