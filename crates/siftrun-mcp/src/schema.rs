@@ -6,8 +6,9 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use siftrun_core::{
-    ControlAction, CoreError, ExecTargetSpec, ExpControlInput, ExpSubmitInput, ExperimentId,
-    LogAndMetricsInput, LogQueryMode, LogStream, WorkspaceStatusInput,
+    CaptureArtifactsSpec, ControlAction, CoreError, ExecTargetSpec, ExpControlInput,
+    ExpSubmitInput, ExperimentId, LogAndMetricsInput, LogQueryMode, LogStream,
+    WorkspaceStatusInput,
 };
 
 use crate::McpAppError;
@@ -16,7 +17,7 @@ pub const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 pub const TOOL_EXP_SUBMIT: &str = "exp_submit";
 pub const TOOL_EXP_CONTROL: &str = "exp_control";
 pub const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
-pub const MAX_TOOLS_LIST_BYTES: usize = 3800;
+pub const MAX_TOOLS_LIST_BYTES: usize = 4400;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
@@ -28,6 +29,9 @@ pub struct WorkspaceStatusArgs {
         description = "Include cached Python/PyTorch/CUDA env snapshot once (default false)."
     )]
     pub include_runtime_env: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Include bounded artifact tree (default false).")]
+    pub include_artifacts_tree: Option<bool>,
 }
 
 impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
@@ -35,6 +39,27 @@ impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
         Self {
             recent_limit: args.recent_limit,
             include_runtime_env: args.include_runtime_env,
+            include_artifacts_tree: args.include_artifacts_tree,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct CaptureArtifactsArgs {
+    #[serde(default)]
+    #[schemars(description = "Glob filters (default all files).")]
+    pub globs: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "Max inline entries (1..=20000).")]
+    pub max_entries: Option<u32>,
+}
+
+impl From<CaptureArtifactsArgs> for CaptureArtifactsSpec {
+    fn from(args: CaptureArtifactsArgs) -> Self {
+        Self {
+            globs: args.globs,
+            max_entries: args.max_entries,
         }
     }
 }
@@ -87,6 +112,9 @@ pub struct ExpSubmitArgs {
     #[serde(default)]
     #[schemars(description = "Bounded wait sec (0..=60; wait_secs<=45 safe) for inline summary.")]
     pub wait_secs: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Artifact capture spec (globs/max_entries).")]
+    pub capture_artifacts: Option<CaptureArtifactsArgs>,
 }
 
 impl From<ExpSubmitArgs> for ExpSubmitInput {
@@ -101,6 +129,7 @@ impl From<ExpSubmitArgs> for ExpSubmitInput {
             run_audit: args.run_audit,
             idempotency_key: args.idempotency_key,
             wait_secs: args.wait_secs,
+            capture_artifacts: args.capture_artifacts.map(Into::into),
         }
     }
 }
@@ -168,6 +197,7 @@ pub enum LogQueryModeArgs {
     Search,
     Tail,
     Metrics,
+    Artifacts,
 }
 
 impl From<LogQueryModeArgs> for LogQueryMode {
@@ -177,6 +207,7 @@ impl From<LogQueryModeArgs> for LogQueryMode {
             LogQueryModeArgs::Search => Self::Search,
             LogQueryModeArgs::Tail => Self::Tail,
             LogQueryModeArgs::Metrics => Self::Metrics,
+            LogQueryModeArgs::Artifacts => Self::Artifacts,
         }
     }
 }
@@ -297,7 +328,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let workspace_status_tool = Tool::new(
         TOOL_WORKSPACE_STATUS,
-        "Workspace health, schema versions, run counts, auditor status, recent runs; include_runtime_env=true checks env once.",
+        "Workspace health, schema versions, run counts, auditor status, recent runs; include_runtime_env/include_artifacts_tree optional.",
         workspace_status_schema,
     )
     .with_annotations(
@@ -336,7 +367,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let log_and_metrics_tool = Tool::new(
         TOOL_LOG_AND_METRICS,
-        "Query logs/metrics (<=4KB). Use mode=\"summary\" first for distilled tracebacks + latest metrics.",
+        "Query logs/metrics/artifacts (<=4KB). Use mode=\"summary\" first for distilled tracebacks + latest metrics.",
         log_and_metrics_schema,
     )
     .with_annotations(
@@ -462,7 +493,13 @@ mod tests {
         let mode_prop = &log_and_metrics.input_schema["properties"]["mode"];
         assert_eq!(
             mode_prop.get("enum"),
-            Some(&json!(["summary", "search", "tail", "metrics"]))
+            Some(&json!([
+                "summary",
+                "search",
+                "tail",
+                "metrics",
+                "artifacts"
+            ]))
         );
         assert!(mode_prop.get("oneOf").is_none());
 
@@ -510,17 +547,51 @@ mod tests {
             workspace_status_desc.contains("include_runtime_env"),
             "workspace_status description missing include_runtime_env: {workspace_status_desc}"
         );
-        let status_runtime_prop = &tools
+        let workspace_status_tool = tools
             .iter()
             .find(|t| t.name.as_ref() == TOOL_WORKSPACE_STATUS)
-            .ok_or("missing workspace_status tool")?
-            .input_schema["properties"]["include_runtime_env"];
+            .ok_or("missing workspace_status tool")?;
+        let status_runtime_prop =
+            &workspace_status_tool.input_schema["properties"]["include_runtime_env"];
         assert!(
             status_runtime_prop
                 .get("description")
                 .and_then(Value::as_str)
                 .is_some_and(|d| d.contains("Include cached Python/PyTorch/CUDA env snapshot once"))
         );
+        let tree_prop = &workspace_status_tool.input_schema["properties"]["include_artifacts_tree"];
+        let tree_desc = tree_prop
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("include_artifacts_tree missing description")?;
+        assert!(tree_desc.len() <= 60);
+        assert!(
+            tree_prop
+                .get("type")
+                .and_then(Value::as_array)
+                .is_some_and(|types| types.contains(&json!("boolean")))
+        );
+        let capture_prop = &exp_submit.input_schema["properties"]["capture_artifacts"];
+        let capture_desc = capture_prop
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("capture_artifacts missing description")?;
+        assert!(capture_desc.len() <= 60);
+        assert!(exp_submit.input_schema.get("$defs").is_none());
+        let capture_props = capture_prop
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or("capture_artifacts missing inline properties")?;
+        for (name, prop) in [
+            ("globs", &capture_props["globs"]),
+            ("max_entries", &capture_props["max_entries"]),
+        ] {
+            let desc = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing description for {name}"))?;
+            assert!(desc.len() <= 60);
+        }
         let target_prop = &exp_submit.input_schema["properties"]["target"];
         assert_eq!(
             target_prop.get("description"),
@@ -564,6 +635,7 @@ mod tests {
         assert_eq!(submit_required.len(), 2);
 
         let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
+        assert_eq!(serialized.len(), 4236);
         assert!(
             serialized.len() <= MAX_TOOLS_LIST_BYTES,
             "tools/list serialized bytes {} exceeded limit {}",
@@ -663,6 +735,74 @@ mod tests {
             Some(true)
         );
 
+        let ws_tree: WorkspaceStatusArgs =
+            serde_json::from_value(json!({ "include_artifacts_tree": true }))?;
+        assert_eq!(ws_tree.include_artifacts_tree, Some(true));
+        let ws_tree_input = WorkspaceStatusInput::from(ws_tree);
+        assert_eq!(ws_tree_input.include_artifacts_tree, Some(true));
+        assert_eq!(ws_tree_input.include_runtime_env, None);
+
+        let submit_capture: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "capture",
+            "command": ["python", "train.py"],
+            "capture_artifacts": { "globs": ["*.pt", "**/*.json"], "max_entries": 32 }
+        }))?;
+        assert!(submit_capture.capture_artifacts.is_some());
+        let capture_input = ExpSubmitInput::from(submit_capture);
+        capture_input.validate()?;
+        let spec = capture_input
+            .capture_artifacts
+            .as_ref()
+            .ok_or("capture_artifacts missing after conversion")?;
+        assert_eq!(spec.globs, vec!["*.pt".to_owned(), "**/*.json".to_owned()]);
+        assert_eq!(spec.max_entries, Some(32));
+
+        let submit_capture_default: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "capture_default",
+            "command": ["python", "train.py"],
+            "capture_artifacts": {}
+        }))?;
+        let default_capture_input = ExpSubmitInput::from(submit_capture_default);
+        let default_spec = default_capture_input
+            .capture_artifacts
+            .as_ref()
+            .ok_or("default capture_artifacts missing")?;
+        assert!(default_spec.globs.is_empty());
+        assert_eq!(default_spec.max_entries, None);
+
+        let invalid_capture_input = ExpSubmitInput::from(ExpSubmitArgs {
+            name: "bad_capture".to_owned(),
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: None,
+            env: BTreeMap::new(),
+            target: ExecTargetSpecArgs::Local,
+            timeout_secs: None,
+            run_audit: None,
+            idempotency_key: None,
+            wait_secs: None,
+            capture_artifacts: Some(CaptureArtifactsArgs {
+                globs: vec![String::new()],
+                max_entries: None,
+            }),
+        });
+        assert!(invalid_capture_input.validate().is_err());
+        let invalid_capture_zero = ExpSubmitInput::from(ExpSubmitArgs {
+            name: "bad_capture_zero".to_owned(),
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: None,
+            env: BTreeMap::new(),
+            target: ExecTargetSpecArgs::Local,
+            timeout_secs: None,
+            run_audit: None,
+            idempotency_key: None,
+            wait_secs: None,
+            capture_artifacts: Some(CaptureArtifactsArgs {
+                globs: Vec::new(),
+                max_entries: Some(0),
+            }),
+        });
+        assert!(invalid_capture_zero.validate().is_err());
+
         let submit_default_target: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "t",
             "command": ["python", "train.py"]
@@ -675,6 +815,7 @@ mod tests {
         let default_input = ExpSubmitInput::from(submit_default_target);
         assert!(matches!(default_input.target, ExecTargetSpec::Local));
         assert_eq!(default_input.wait_secs, None);
+        assert!(default_input.capture_artifacts.is_none());
 
         let submit: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "train",
@@ -737,6 +878,21 @@ mod tests {
             "stream": "stderr"
         }))?;
         assert!(matches!(log_stderr.stream, Some(LogStreamArgs::Stderr)));
+
+        let log_artifacts: LogAndMetricsArgs = serde_json::from_value(json!({
+            "exp_id": "exp_01",
+            "mode": "artifacts",
+            "query": "converged"
+        }))?;
+        assert!(matches!(log_artifacts.mode, LogQueryModeArgs::Artifacts));
+        assert_eq!(
+            LogQueryMode::from(log_artifacts.mode),
+            LogQueryMode::Artifacts
+        );
+        assert_eq!(
+            serde_json::to_string(&LogQueryMode::Artifacts)?,
+            "\"artifacts\""
+        );
         Ok(())
     }
 

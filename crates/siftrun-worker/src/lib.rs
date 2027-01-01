@@ -3,6 +3,7 @@ pub mod config;
 mod dedup;
 mod framing;
 pub mod runtime;
+pub mod snapshot;
 mod summary;
 
 #[cfg(test)]

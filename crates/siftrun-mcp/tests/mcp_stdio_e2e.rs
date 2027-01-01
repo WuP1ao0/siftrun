@@ -423,6 +423,12 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(
+        list_result_json.len(),
+        4212,
+        "live tools/list result drifted from 4212 bytes: {}",
+        list_result_json.len()
+    );
     assert!(
         list_result_json.len() <= MAX_TOOLS_LIST_BYTES,
         "tools/list serialized bytes {} exceeded {}B",
@@ -515,7 +521,7 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let mode_prop = &log_tool["inputSchema"]["properties"]["mode"];
     assert_eq!(
         mode_prop["enum"],
-        json!(["summary", "search", "tail", "metrics"])
+        json!(["summary", "search", "tail", "metrics", "artifacts"])
     );
     assert!(mode_prop.get("oneOf").is_none());
 
@@ -1267,6 +1273,12 @@ fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(
+        list_result_json.len(),
+        4212,
+        "live tools/list result drifted from 4212 bytes: {}",
+        list_result_json.len()
+    );
     assert!(
         list_result_json.len() <= MAX_TOOLS_LIST_BYTES,
         "tools/list serialized bytes {} exceeded {}B",
@@ -1375,9 +1387,15 @@ fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), B
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(
+        list_result_json.len(),
+        4212,
+        "live tools/list result drifted from 4212 bytes: {}",
+        list_result_json.len()
+    );
     assert!(
-        list_result_json.len() <= 3800,
-        "tools/list serialized bytes {} exceeded 3800B",
+        list_result_json.len() <= 4400,
+        "tools/list serialized bytes {} exceeded 4400B",
         list_result_json.len()
     );
     assert!(
@@ -1572,6 +1590,193 @@ fn mcp_stdio_exp_submit_inline_probe_auto_skip_and_audit_dedup() -> Result<(), B
     let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
     assert!(exit_status.success());
     assert!(line_count >= 4);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_artifact_delta_and_artifacts_query_mode_end_to_end() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("artifact_delta_e2e")?;
+    let python = find_python_binary().ok_or("python interpreter not found")?;
+    let script = concat!(
+        "import json, pathlib\n",
+        "pathlib.Path('model.pt').write_bytes(b'\\x00\\x01\\x02checkpoint-binary\\xff\\xfe')\n",
+        "pathlib.Path('metrics.json').write_text(json.dumps({'step': 10, 'loss': 0.125, 'status': 'converged'}), encoding='utf-8')\n",
+    );
+    std::fs::write(ws.path().join("train.py"), script)?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(
+        list_result_json.len(),
+        4212,
+        "live tools/list result drifted from 4212 bytes: {}",
+        list_result_json.len()
+    );
+    assert!(
+        list_result_json.len() <= MAX_TOOLS_LIST_BYTES,
+        "tools/list serialized bytes {} exceeded {}B",
+        list_result_json.len(),
+        MAX_TOOLS_LIST_BYTES
+    );
+    let listed_tools = list_result["tools"]
+        .as_array()
+        .ok_or("tools/list result.tools is not an array")?;
+    assert_eq!(listed_tools.len(), 4);
+
+    let (default_ws, default_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!default_err);
+    assert!(
+        default_ws["data"]
+            .get("artifacts_tree")
+            .is_none_or(Value::is_null)
+    );
+
+    let (submit_env, submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "artifact_capture_e2e",
+            "command": [python.as_str(), "train.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "capture_artifacts": { "max_entries": 16 },
+            "wait_secs": 30
+        }),
+    )?;
+    assert!(!submit_err, "artifact capture submit failed: {submit_env}");
+    assert_eq!(submit_env["status"], json!("ok"));
+    assert_eq!(submit_env["data"]["status"], json!("succeeded"));
+    let exp_id = submit_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp_id")?
+        .to_owned();
+    let delta = submit_env["data"]["artifact_delta"]
+        .as_object()
+        .ok_or_else(|| format!("missing artifact_delta in {submit_env}"))?;
+    assert_eq!(delta["exp_id"], json!(exp_id));
+    assert!(
+        delta["total_bytes_delta"]
+            .as_i64()
+            .is_some_and(|value| value > 0)
+    );
+    let entries = delta["entries"]
+        .as_array()
+        .ok_or("artifact_delta entries missing")?;
+    assert!(entries.len() >= 2);
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path_rel = entry["path_rel"]
+            .as_str()
+            .ok_or("artifact entry missing path_rel")?;
+        paths.push(path_rel.to_owned());
+        assert!(entry.get("text_excerpt").is_none());
+        let sha256 = entry["sha256"]
+            .as_str()
+            .ok_or("artifact entry missing sha256")?;
+        assert_eq!(sha256.len(), 64);
+        assert!(sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(entry["change_kind"], json!("created"));
+    }
+    assert!(paths.iter().any(|path| path == "model.pt"));
+    assert!(paths.iter().any(|path| path == "metrics.json"));
+    let model_entry = entries
+        .iter()
+        .find(|entry| entry["path_rel"] == json!("model.pt"))
+        .ok_or("model.pt missing from artifact_delta")?;
+    assert_eq!(model_entry["is_text"], json!(false));
+    let metrics_entry = entries
+        .iter()
+        .find(|entry| entry["path_rel"] == json!("metrics.json"))
+        .ok_or("metrics.json missing from artifact_delta")?;
+    assert_eq!(metrics_entry["is_text"], json!(true));
+
+    let (status_env, status_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": exp_id
+        }),
+    )?;
+    assert!(!status_err);
+    assert_eq!(status_env["data"]["current_status"], json!("succeeded"));
+    assert!(status_env["data"]["artifact_delta"].is_object());
+
+    let expected_artifact_ref = format!(".siftrun/snapshots/{exp_id}.post.tsv");
+    let (artifacts_env, artifacts_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "artifacts",
+            "limit": 20
+        }),
+    )?;
+    assert!(!artifacts_err, "artifacts list failed: {artifacts_env}");
+    assert_eq!(artifacts_env["status"], json!("ok"));
+    assert_eq!(
+        artifacts_env["data"]["artifact_ref"],
+        json!(expected_artifact_ref)
+    );
+    let returned_artifacts = artifacts_env["data"]["artifacts"]
+        .as_array()
+        .ok_or("artifacts list missing artifacts array")?;
+    assert!(returned_artifacts.len() >= 2);
+    let returned_metrics = returned_artifacts
+        .iter()
+        .find(|entry| entry["path_rel"] == json!("metrics.json"))
+        .ok_or("metrics.json missing from artifacts list")?;
+    assert!(
+        returned_metrics["text_excerpt"]
+            .as_str()
+            .is_some_and(|excerpt| excerpt.contains("converged"))
+    );
+
+    let (search_env, search_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "artifacts",
+            "query": "converged",
+            "limit": 20
+        }),
+    )?;
+    assert!(!search_err, "artifacts search failed: {search_env}");
+    assert_eq!(search_env["status"], json!("ok"));
+    let hits = search_env["data"]["artifacts"]
+        .as_array()
+        .ok_or("artifacts search missing artifacts array")?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path_rel"], json!("metrics.json"));
+    assert_eq!(
+        search_env["data"]["artifact_ref"],
+        json!(expected_artifact_ref)
+    );
+
+    let (tree_env, tree_err) = client.call_tool(
+        "workspace_status",
+        json!({ "include_artifacts_tree": true }),
+    )?;
+    assert!(!tree_err, "workspace tree failed: {tree_env}");
+    let tree = tree_env["data"]["artifacts_tree"]
+        .as_array()
+        .ok_or("workspace_status missing artifacts_tree")?;
+    assert!(!tree.is_empty() && tree.len() <= 40);
+    let tree_paths: Vec<&str> = tree
+        .iter()
+        .filter_map(|entry| entry["path_rel"].as_str())
+        .collect();
+    assert!(tree_paths.contains(&"model.pt"));
+    assert!(tree_paths.contains(&"metrics.json"));
+    for entry in tree {
+        assert!(entry.get("text_excerpt").is_none());
+    }
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 8);
     assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }

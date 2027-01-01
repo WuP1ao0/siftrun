@@ -73,20 +73,8 @@ impl SiftrunMcpServer {
                     }
                 };
                 let input: WorkspaceStatusInput = args.into();
-                let runtime = Arc::clone(&self.runtime);
-                let req_id_for_task = request_id.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    runtime.workspace_status(req_id_for_task, input)
-                })
-                .await;
-                match outcome {
-                    Ok(envelope) => Ok(envelope_to_call_response(envelope)),
-                    Err(join_err) => Ok(bounded_error_response(
-                        TOOL_WORKSPACE_STATUS,
-                        request_id,
-                        CoreError::InternalError(format!("blocking task failed: {join_err}")),
-                    )),
-                }
+                let envelope = self.runtime.workspace_status(request_id, input).await;
+                Ok(envelope_to_call_response(envelope))
             }
             TOOL_EXP_SUBMIT => {
                 let args: ExpSubmitArgs = match decode_tool_args(arguments) {

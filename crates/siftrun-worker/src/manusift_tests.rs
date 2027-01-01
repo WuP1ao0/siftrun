@@ -220,6 +220,7 @@ fn sample_submit_input(name: &str) -> ExpSubmitInput {
         run_audit: Some(true),
         idempotency_key: None,
         wait_secs: None,
+        capture_artifacts: None,
     }
 }
 
@@ -619,10 +620,12 @@ fn worker_runtime_with_missing_manusift_degrades_or_blocks_by_policy() -> Result
             make_worker_config(temp.path.clone(), false, 2_000)?,
         )?;
 
-        let status_degrade = runtime_degrade.workspace_status(
-            RequestId::new("req_ms_status_1")?,
-            WorkspaceStatusInput::default(),
-        );
+        let status_degrade = runtime_degrade
+            .workspace_status(
+                RequestId::new("req_ms_status_1")?,
+                WorkspaceStatusInput::default(),
+            )
+            .await;
         assert_eq!(status_degrade.status, EnvelopeStatus::Ok);
         let ws_data = status_degrade.data.ok_or("missing workspace status data")?;
         assert_eq!(ws_data.auditor.auditor_id, MANUSIFT_AUDITOR_ID);
@@ -663,10 +666,12 @@ fn worker_runtime_with_missing_manusift_degrades_or_blocks_by_policy() -> Result
             make_worker_config(temp.path.clone(), true, 2_000)?,
         )?;
 
-        let status_block = runtime_block.workspace_status(
-            RequestId::new("req_ms_status_2")?,
-            WorkspaceStatusInput::default(),
-        );
+        let status_block = runtime_block
+            .workspace_status(
+                RequestId::new("req_ms_status_2")?,
+                WorkspaceStatusInput::default(),
+            )
+            .await;
         assert_eq!(status_block.status, EnvelopeStatus::Degraded);
 
         let submit_block = runtime_block
@@ -730,10 +735,12 @@ fn worker_runtime_with_fake_worker_entry_handles_pass_and_fail_verdicts()
             make_worker_config(temp.path.clone(), true, 30_000)?,
         )?;
 
-        let status_pass = runtime_pass.workspace_status(
-            RequestId::new("req_ms_pass_status")?,
-            WorkspaceStatusInput::default(),
-        );
+        let status_pass = runtime_pass
+            .workspace_status(
+                RequestId::new("req_ms_pass_status")?,
+                WorkspaceStatusInput::default(),
+            )
+            .await;
         assert_eq!(status_pass.status, EnvelopeStatus::Ok);
         let ws_pass = status_pass.data.ok_or("missing workspace status")?;
         assert!(ws_pass.auditor.available);

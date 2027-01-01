@@ -111,6 +111,7 @@ mod tests {
             metrics: Vec::new(),
             anomalies_detected: 0,
             artifact_ref: Some(artifact.clone()),
+            artifacts: Vec::new(),
         };
 
         let bounded = ResponseEnvelope::ok("log_and_metrics", req_id, data).into_bounded_json();
@@ -353,12 +354,14 @@ mod tests {
         let empty_input = WorkspaceStatusInput {
             recent_limit: Some(5),
             include_runtime_env: None,
+            include_artifacts_tree: None,
         };
         let empty_input_json = serde_json::to_string(&empty_input)?;
         assert!(!empty_input_json.contains("include_runtime_env"));
         let populated_input = WorkspaceStatusInput {
             recent_limit: Some(5),
             include_runtime_env: Some(true),
+            include_artifacts_tree: None,
         };
         let populated_input_json = serde_json::to_string(&populated_input)?;
         assert!(populated_input_json.contains("\"include_runtime_env\":true"));
@@ -387,6 +390,7 @@ mod tests {
             },
             recent_experiments: Vec::new(),
             runtime_env: None,
+            artifacts_tree: None,
         };
         let empty_data_json = serde_json::to_string(&empty_data)?;
         assert!(!empty_data_json.contains("runtime_env"));
@@ -537,6 +541,7 @@ mod tests {
             audit_summary: None,
             exit_code: None,
             summary: None,
+            artifact_delta: None,
             next_hint: "poll".to_owned(),
         };
         let submit_json = serde_json::to_string(&submit)?;
@@ -556,6 +561,7 @@ mod tests {
             recovered_exp_ids: Vec::new(),
             audit_summary: None,
             summary: None,
+            artifact_delta: None,
         };
         let control_json = serde_json::to_string(&control)?;
         assert!(!control_json.contains("\"previous_status\""));
@@ -577,6 +583,7 @@ mod tests {
             metrics: Vec::new(),
             anomalies_detected: 0,
             artifact_ref: None,
+            artifacts: Vec::new(),
         };
         let log_json = serde_json::to_string(&log_data)?;
         assert!(log_json.contains("\"log_lines\":[]"));
@@ -632,6 +639,7 @@ mod tests {
             metrics,
             anomalies_detected: 0,
             artifact_ref: Some(artifact.clone()),
+            artifacts: Vec::new(),
         };
 
         let submit_data = ExpSubmitData {
@@ -641,6 +649,7 @@ mod tests {
             audit_summary: None,
             exit_code: Some(1),
             summary: Some(huge_summary.clone()),
+            artifact_delta: None,
             next_hint: "completed; inline summary included".to_owned(),
         };
         let submit_bounded =
@@ -666,6 +675,7 @@ mod tests {
             recovered_exp_ids: Vec::new(),
             audit_summary: None,
             summary: Some(huge_summary.clone()),
+            artifact_delta: None,
         };
         let control_bounded = ResponseEnvelope::ok(
             "exp_control",
@@ -710,6 +720,7 @@ mod tests {
             audit_summary: Some(heavy_audit.clone()),
             exit_code: Some(1),
             summary: Some(huge_summary.clone()),
+            artifact_delta: None,
             next_hint: "H".repeat(240),
         };
         let extreme_submit_bounded = ResponseEnvelope::ok(
@@ -740,6 +751,7 @@ mod tests {
             recovered_exp_ids: Vec::new(),
             audit_summary: Some(heavy_audit),
             summary: Some(huge_summary),
+            artifact_delta: None,
         };
         let extreme_control_bounded = ResponseEnvelope::ok(
             "exp_control",

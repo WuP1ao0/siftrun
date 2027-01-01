@@ -92,6 +92,7 @@ fn sample_submit_input(name: &str, idempotency_key: Option<&str>) -> ExpSubmitIn
         run_audit: Some(true),
         idempotency_key: idempotency_key.map(str::to_owned),
         wait_secs: None,
+        capture_artifacts: None,
     }
 }
 
@@ -784,13 +785,16 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
             config,
         )?;
 
-        let status_before = runtime.workspace_status(
-            RequestId::new("req_ws_1")?,
-            WorkspaceStatusInput {
-                recent_limit: Some(5),
-                include_runtime_env: None,
-            },
-        );
+        let status_before = runtime
+            .workspace_status(
+                RequestId::new("req_ws_1")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
         assert_eq!(status_before.status, EnvelopeStatus::Ok);
         let ws_data = status_before.data.ok_or("missing workspace status data")?;
         assert!(!ws_data.auditor.available);
@@ -847,8 +851,9 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
         assert_eq!(metrics_data.metrics[0].name, "loss");
         assert_eq!(metrics_data.metrics[0].value_f64, Some(1.5));
 
-        let status_after =
-            runtime.workspace_status(RequestId::new("req_ws_2")?, WorkspaceStatusInput::default());
+        let status_after = runtime
+            .workspace_status(RequestId::new("req_ws_2")?, WorkspaceStatusInput::default())
+            .await;
         let ws_after = status_after.data.ok_or("missing workspace status after")?;
         assert_eq!(ws_after.counts.failed, 1);
         assert_eq!(ws_after.recent_experiments.len(), 1);
@@ -1005,10 +1010,12 @@ fn control_recover_orphans_action_and_retry_guards_work() -> Result<(), Box<dyn 
         let recover_data = recover_env.data.ok_or("missing recover data")?;
         assert_eq!(recover_data.recovered_exp_ids, vec![stale_id]);
 
-        let ws_degraded = runtime.workspace_status(
-            RequestId::new("req_ws_degraded")?,
-            WorkspaceStatusInput::default(),
-        );
+        let ws_degraded = runtime
+            .workspace_status(
+                RequestId::new("req_ws_degraded")?,
+                WorkspaceStatusInput::default(),
+            )
+            .await;
         assert_eq!(ws_degraded.status, EnvelopeStatus::Degraded);
         assert_eq!(ws_degraded.data.map(|d| d.counts.orphaned), Some(1));
 
@@ -2500,6 +2507,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                         run_audit: Some(false),
                         idempotency_key: None,
                         wait_secs: None,
+                        capture_artifacts: None,
                     },
                 )
                 .await;
@@ -2515,13 +2523,16 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
             exp_ids.push(exp_id);
         }
 
-        let ws_json = runtime.workspace_status_json(
-            RequestId::new("req_hp_ws_status")?,
-            WorkspaceStatusInput {
-                recent_limit: Some(10),
-                include_runtime_env: None,
-            },
-        );
+        let ws_json = runtime
+            .workspace_status_json(
+                RequestId::new("req_hp_ws_status")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(10),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
         assert!(ws_json.len() <= MAX_ENVELOPE_BYTES);
         let ws_env: ResponseEnvelope<WorkspaceStatusData> = serde_json::from_str(ws_json.as_str())?;
         assert_eq!(ws_env.status, EnvelopeStatus::Ok);
@@ -6981,6 +6992,7 @@ fn assemble_summary_bounded_envelope(
         metrics: output.metrics,
         anomalies_detected: output.anomalies_detected,
         artifact_ref: None,
+        artifacts: Vec::new(),
     };
     let env = ResponseEnvelope::ok("log_and_metrics", RequestId::new("req_c13_summary")?, data);
     let bounded = env.into_bounded_json();
@@ -8107,6 +8119,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         metrics: tight.metrics,
         anomalies_detected: tight.anomalies_detected,
         artifact_ref: None,
+        artifacts: Vec::new(),
     };
     let tight_len = serde_json::to_string(&tight_data)?.len();
     assert!(tight_len <= cap);
@@ -8153,6 +8166,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         metrics: nonfatal.metrics,
         anomalies_detected: nonfatal.anomalies_detected,
         artifact_ref: None,
+        artifacts: Vec::new(),
     };
     let nonfatal_len = serde_json::to_string(&nonfatal_data)?.len();
     assert!(nonfatal_len <= nonfatal_cap);
@@ -13433,13 +13447,16 @@ fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<
         assert_eq!(loss.epoch, Some(3));
         assert_eq!(loss.step, Some(500));
 
-        let turn3_ws_json = runtime.workspace_status_json(
-            RequestId::new("req_capstone_turn3_ws")?,
-            WorkspaceStatusInput {
-                recent_limit: Some(10),
-                include_runtime_env: None,
-            },
-        );
+        let turn3_ws_json = runtime
+            .workspace_status_json(
+                RequestId::new("req_capstone_turn3_ws")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(10),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
         assert!(turn3_ws_json.len() <= MAX_ENVELOPE_BYTES);
         let turn3_ws_raw: serde_json::Value = serde_json::from_str(turn3_ws_json.as_str())?;
         assert!(turn3_ws_raw.get("truncation_meta").is_none());
@@ -14606,77 +14623,91 @@ fn status_omits_delivered_audit_on_immediate_and_terminal_polls_while_keeping_su
 #[test]
 fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result<(), Box<dyn Error>>
 {
-    let temp = TempWorkspace::new("workspace_runtime_env_probe")?;
-    let store = Arc::new(InMemoryStore::new());
-    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8301)));
-    let clock = Arc::new(FakeClock::new(1_700_001_100_000));
-    let config = make_config(temp.path.clone(), false, 1_000)?;
-    let runtime = WorkerRuntime::new(
-        Arc::clone(&store) as Arc<dyn ExperimentStore>,
-        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
-        Arc::new(FakeLogProcessor),
-        Arc::new(PassingAuditorStub::new()),
-        clock,
-        config,
-    )?;
+    run_async(async {
+        let temp = TempWorkspace::new("workspace_runtime_env_probe")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8301)));
+        let clock = Arc::new(FakeClock::new(1_700_001_100_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
 
-    let none_env = runtime.workspace_status(
-        RequestId::new("req_env_none")?,
-        WorkspaceStatusInput {
-            recent_limit: Some(5),
-            include_runtime_env: None,
-        },
-    );
-    assert_eq!(none_env.status, EnvelopeStatus::Ok);
-    let none_data = none_env.data.ok_or("missing workspace status none data")?;
-    assert!(none_data.runtime_env.is_none());
+        let none_env = runtime
+            .workspace_status(
+                RequestId::new("req_env_none")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
+        assert_eq!(none_env.status, EnvelopeStatus::Ok);
+        let none_data = none_env.data.ok_or("missing workspace status none data")?;
+        assert!(none_data.runtime_env.is_none());
 
-    let false_env = runtime.workspace_status(
-        RequestId::new("req_env_false")?,
-        WorkspaceStatusInput {
-            recent_limit: Some(5),
-            include_runtime_env: Some(false),
-        },
-    );
-    assert_eq!(false_env.status, EnvelopeStatus::Ok);
-    let false_data = false_env
-        .data
-        .ok_or("missing workspace status false data")?;
-    assert!(false_data.runtime_env.is_none());
+        let false_env = runtime
+            .workspace_status(
+                RequestId::new("req_env_false")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: Some(false),
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
+        assert_eq!(false_env.status, EnvelopeStatus::Ok);
+        let false_data = false_env
+            .data
+            .ok_or("missing workspace status false data")?;
+        assert!(false_data.runtime_env.is_none());
 
-    let probe_json = runtime.workspace_status_json(
-        RequestId::new("req_env_true")?,
-        WorkspaceStatusInput {
-            recent_limit: Some(5),
-            include_runtime_env: Some(true),
-        },
-    );
-    assert!(probe_json.len() <= MAX_ENVELOPE_BYTES);
-    let probe_env: ResponseEnvelope<WorkspaceStatusData> =
-        serde_json::from_str(probe_json.as_str())?;
-    assert_eq!(probe_env.status, EnvelopeStatus::Ok);
-    assert!(!probe_env.truncated);
-    let probe_data = probe_env
-        .data
-        .ok_or("missing workspace status probe data")?;
-    let first_snapshot = probe_data
-        .runtime_env
-        .ok_or("missing runtime_env snapshot")?;
-    assert!(first_snapshot.python_version.is_some() || first_snapshot.probe_error.is_some());
+        let probe_json = runtime
+            .workspace_status_json(
+                RequestId::new("req_env_true")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: Some(true),
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
+        assert!(probe_json.len() <= MAX_ENVELOPE_BYTES);
+        let probe_env: ResponseEnvelope<WorkspaceStatusData> =
+            serde_json::from_str(probe_json.as_str())?;
+        assert_eq!(probe_env.status, EnvelopeStatus::Ok);
+        assert!(!probe_env.truncated);
+        let probe_data = probe_env
+            .data
+            .ok_or("missing workspace status probe data")?;
+        let first_snapshot = probe_data
+            .runtime_env
+            .ok_or("missing runtime_env snapshot")?;
+        assert!(first_snapshot.python_version.is_some() || first_snapshot.probe_error.is_some());
 
-    let second_env = runtime.workspace_status(
-        RequestId::new("req_env_cached")?,
-        WorkspaceStatusInput {
-            recent_limit: Some(5),
-            include_runtime_env: Some(true),
-        },
-    );
-    assert_eq!(second_env.status, EnvelopeStatus::Ok);
-    let second_data = second_env
-        .data
-        .ok_or("missing workspace status cached data")?;
-    assert_eq!(second_data.runtime_env, Some(first_snapshot));
-    Ok(())
+        let second_env = runtime
+            .workspace_status(
+                RequestId::new("req_env_cached")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: Some(true),
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
+        assert_eq!(second_env.status, EnvelopeStatus::Ok);
+        let second_data = second_env
+            .data
+            .ok_or("missing workspace status cached data")?;
+        assert_eq!(second_data.runtime_env, Some(first_snapshot));
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }
 
 #[test]
@@ -15672,5 +15703,1518 @@ fn in_memory_store_search_run_artifacts_matches_structured_term_parity()
     let unicode = store.search_run_artifacts_fts(&ws, "\u{8fdb}\u{5ea6}", 10)?;
     assert_eq!(unicode.len(), 1);
     assert_eq!(unicode[0].path_rel, "runs/unicode.txt");
+    Ok(())
+}
+
+struct SnapshotSideEffectExecutor {
+    create: Vec<(String, Vec<u8>)>,
+    delete: Vec<String>,
+}
+
+impl siftrun_core::CommandExecutor for SnapshotSideEffectExecutor {
+    fn target_kind(&self) -> siftrun_core::ExecTargetKind {
+        siftrun_core::ExecTargetKind::Local
+    }
+
+    fn execute<'a>(
+        &'a self,
+        request: &'a siftrun_core::ExecRequest,
+        _cancel: siftrun_core::CancelToken,
+        sink: Arc<dyn siftrun_core::LogStreamSink>,
+    ) -> Pin<Box<dyn Future<Output = Result<siftrun_core::ExecOutcome, CoreError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            sink.on_pid(4242);
+            for (rel, bytes) in &self.create {
+                let path = request.workspace_root.join(rel);
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, bytes);
+            }
+            for rel in &self.delete {
+                let _ = std::fs::remove_file(request.workspace_root.join(rel));
+            }
+            Ok(siftrun_core::ExecOutcome {
+                exit_code: Some(0),
+                os_pid: Some(4242),
+                termination: siftrun_core::ExecTermination::Completed,
+                duration_ms: 5,
+            })
+        })
+    }
+}
+
+#[test]
+fn snapshot_walk_truncates_at_20000_entry_cap() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("snapshot_cap_20k")?;
+    let bulk = temp.path.join("bulk");
+    std::fs::create_dir_all(&bulk)?;
+    let cap = siftrun_core::MAX_WORKSPACE_WALK_ENTRIES;
+    for idx in 0..cap {
+        let path = bulk.join(format!("f{idx:05}.txt"));
+        std::fs::File::create(&path)?;
+    }
+    let spec = siftrun_core::CaptureArtifactsSpec::default();
+    let exact = crate::snapshot::walk_workspace_with_limit(&temp.path, &spec, cap);
+    assert!(!exact.walk_truncated);
+    assert_eq!(exact.entries.len(), cap);
+    let extra = bulk.join(format!("f{cap:05}.txt"));
+    std::fs::File::create(&extra)?;
+    let snapshot = crate::snapshot::walk_workspace(&temp.path, &spec);
+    assert!(snapshot.walk_truncated);
+    assert_eq!(snapshot.entries.len(), cap);
+    assert!(
+        snapshot
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].path_rel < pair[1].path_rel)
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_walk_exact_limit_is_not_truncated_for_tree_walk() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("snapshot_exact_limit_tree")?;
+    let limit = crate::snapshot::MAX_WORKSPACE_TREE_ENTRIES;
+    for idx in 0..limit {
+        std::fs::write(temp.path.join(format!("t{idx:03}.txt")), b"x")?;
+    }
+    let spec = siftrun_core::CaptureArtifactsSpec::default();
+    let exact = crate::snapshot::walk_workspace_with_limit(&temp.path, &spec, limit);
+    assert!(!exact.walk_truncated);
+    assert_eq!(exact.entries.len(), limit);
+    let tree = crate::snapshot::walk_workspace_tree(&temp.path);
+    assert_eq!(tree.len(), limit);
+    std::fs::write(temp.path.join("t_extra.txt"), b"x")?;
+    let over = crate::snapshot::walk_workspace_with_limit(&temp.path, &spec, limit);
+    assert!(over.walk_truncated);
+    assert_eq!(over.entries.len(), limit);
+    Ok(())
+}
+
+#[test]
+fn snapshot_walk_truncates_beyond_depth_limit() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("snapshot_depth")?;
+    let mut current = temp.path.clone();
+    for depth in 1..=8usize {
+        current = current.join(format!("d{depth}"));
+        std::fs::create_dir_all(&current)?;
+        std::fs::write(current.join(format!("keep_{depth}.txt")), b"ok")?;
+    }
+    let deep = current.join("d9");
+    std::fs::create_dir_all(&deep)?;
+    std::fs::write(deep.join("drop.txt"), b"too deep")?;
+    let snapshot =
+        crate::snapshot::walk_workspace(&temp.path, &siftrun_core::CaptureArtifactsSpec::default());
+    assert!(snapshot.walk_truncated);
+    let paths: Vec<&str> = snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.path_rel.as_str())
+        .collect();
+    assert!(paths.contains(&"d1/keep_1.txt"));
+    assert!(paths.iter().any(|path| path.ends_with("keep_8.txt")));
+    assert!(!paths.iter().any(|path| path.contains("drop.txt")));
+    Ok(())
+}
+
+#[test]
+fn snapshot_walk_skips_symlinks_and_excluded_dirs() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("snapshot_symlink")?;
+    let outside = TempWorkspace::new("snapshot_symlink_outside")?;
+    std::fs::write(temp.path.join("target.txt"), b"target")?;
+    std::fs::write(outside.path.join("secret.txt"), b"secret")?;
+    for excluded in [
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".siftrun",
+        "node_modules",
+        "target",
+        ".idea",
+        ".vscode",
+        "wandb",
+    ] {
+        let dir = temp.path.join(excluded);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("ignored.txt"), b"ignored")?;
+    }
+    let file_link = temp.path.join("link.txt");
+    let dir_link = temp.path.join("linkdir");
+    let file_link_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path.join("secret.txt"), &file_link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(outside.path.join("secret.txt"), &file_link).is_ok()
+        }
+    };
+    let dir_link_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside.path, &dir_link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&outside.path, &dir_link).is_ok()
+        }
+    };
+    let snapshot =
+        crate::snapshot::walk_workspace(&temp.path, &siftrun_core::CaptureArtifactsSpec::default());
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries[0].path_rel, "target.txt");
+    if file_link_created {
+        assert!(
+            !snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.path_rel == "link.txt")
+        );
+    }
+    if dir_link_created {
+        assert!(
+            !snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.path_rel.contains("linkdir"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_paths_and_globs_are_normalized_bounded_and_deterministic() -> Result<(), Box<dyn Error>>
+{
+    assert_eq!(
+        crate::snapshot::normalize_walk_path("runs\\exp_01\\model.pt").as_deref(),
+        Some("runs/exp_01/model.pt")
+    );
+    for bad in [
+        "../secret.txt",
+        "runs/../../secret.txt",
+        "/abs/path.txt",
+        "C:/Windows/x.txt",
+        "\\\\server\\share\\x.txt",
+        "runs//double.txt",
+        "runs/./dot.txt",
+        "bad\nname.txt",
+        "",
+        ".",
+    ] {
+        assert_eq!(
+            crate::snapshot::normalize_walk_path(bad),
+            None,
+            "unexpected accepted path: {bad:?}"
+        );
+    }
+    assert!(crate::snapshot::glob_matches("*.pt", "model.pt"));
+    assert!(!crate::snapshot::glob_matches("*.pt", "runs/model.pt"));
+    assert!(crate::snapshot::glob_matches("**/*.json", "metrics.json"));
+    assert!(crate::snapshot::glob_matches(
+        "**/*.json",
+        "runs/a/metrics.json"
+    ));
+    assert!(!crate::snapshot::glob_matches(
+        "**/*.json",
+        "runs/a/metrics.txt"
+    ));
+    assert!(crate::snapshot::glob_matches(
+        "run_?/log*.txt",
+        "run_a/log_1.txt"
+    ));
+    assert!(!crate::snapshot::glob_matches(
+        "run_?/log*.txt",
+        "run_ab/log_1.txt"
+    ));
+    let adversarial = "**/**/**/**/**/**/**/**/**/never";
+    let long_path = "a/".repeat(80) + "file.txt";
+    assert!(!crate::snapshot::glob_matches(adversarial, &long_path));
+    assert!(crate::snapshot::glob_matches("**/**/**/**", &long_path));
+
+    let temp = TempWorkspace::new("snapshot_globs")?;
+    std::fs::create_dir_all(temp.path.join("logs"))?;
+    std::fs::create_dir_all(temp.path.join("run_a"))?;
+    std::fs::write(temp.path.join("root.json"), b"{}")?;
+    std::fs::write(temp.path.join("root.txt"), b"text")?;
+    std::fs::write(temp.path.join("logs/train.json"), b"{}")?;
+    std::fs::write(temp.path.join("logs/train.log"), b"log")?;
+    std::fs::write(temp.path.join("run_a/log_1.txt"), b"log")?;
+    let spec = siftrun_core::CaptureArtifactsSpec {
+        globs: vec!["**/*.json".to_owned(), "run_?/log*.txt".to_owned()],
+        max_entries: None,
+    };
+    let snapshot = crate::snapshot::walk_workspace(&temp.path, &spec);
+    let paths: Vec<&str> = snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.path_rel.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["logs/train.json", "root.json", "run_a/log_1.txt"]
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_delta_classifies_binary_text_hashes_and_limits() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("snapshot_content")?;
+    std::fs::write(temp.path.join("model.pt"), [0u8, 1, 2, 3, 255, 254])?;
+    let text = b"step=10 loss=0.125 converged\n";
+    std::fs::write(temp.path.join("metrics.txt"), text)?;
+    let big_path = temp.path.join("big.bin");
+    let big_file = std::fs::File::create(&big_path)?;
+    big_file.set_len(16 * 1024 * 1024 + 1)?;
+    drop(big_file);
+    let pre = crate::snapshot::WorkspaceSnapshot::default();
+    let post =
+        crate::snapshot::walk_workspace(&temp.path, &siftrun_core::CaptureArtifactsSpec::default());
+    let exp_id = ExperimentId::new("exp_snapshot_content")?;
+    let computed = crate::snapshot::compute_artifact_delta(&temp.path, &exp_id, &pre, &post, 128);
+    assert_eq!(computed.persisted_entries.len(), 3);
+    let model = computed
+        .persisted_entries
+        .iter()
+        .find(|entry| entry.path_rel == "model.pt")
+        .ok_or("missing model.pt")?;
+    assert_eq!(model.change_kind, ArtifactChangeKind::Created);
+    assert!(!model.is_text);
+    assert_eq!(model.text_excerpt, None);
+    assert_eq!(
+        model.sha256.as_deref(),
+        Some(siftrun_core::sha256_hex(&[0u8, 1, 2, 3, 255, 254]).as_str())
+    );
+    let metrics = computed
+        .persisted_entries
+        .iter()
+        .find(|entry| entry.path_rel == "metrics.txt")
+        .ok_or("missing metrics.txt")?;
+    assert!(metrics.is_text);
+    assert_eq!(
+        metrics.sha256.as_deref(),
+        Some(siftrun_core::sha256_hex(text).as_str())
+    );
+    assert!(
+        metrics
+            .text_excerpt
+            .as_deref()
+            .is_some_and(|excerpt| excerpt.contains("converged"))
+    );
+    let big = computed
+        .persisted_entries
+        .iter()
+        .find(|entry| entry.path_rel == "big.bin")
+        .ok_or("missing big.bin")?;
+    assert_eq!(big.sha256, None);
+    assert!(!big.is_text);
+    let expected_total =
+        i64::try_from(6usize + text.len() + 16 * 1024 * 1024 + 1).unwrap_or(i64::MAX);
+    assert_eq!(computed.delta.total_bytes_delta, expected_total);
+    assert!(
+        computed
+            .delta
+            .entries
+            .iter()
+            .all(|entry| entry.text_excerpt.is_none())
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_delta_detects_created_modified_deleted_checkpoint_and_persists()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("snapshot_changes")?;
+    std::fs::write(temp.path.join("keep.txt"), b"unchanged")?;
+    std::fs::write(temp.path.join("modify.txt"), b"v1")?;
+    std::fs::write(temp.path.join("old.pt"), [7u8, 8, 9])?;
+    let spec = siftrun_core::CaptureArtifactsSpec::default();
+    let exp_id = ExperimentId::new("exp_snapshot_changes")?;
+    let pre = crate::snapshot::walk_workspace(&temp.path, &spec);
+    std::fs::write(temp.path.join("modify.txt"), b"version two longer")?;
+    std::fs::remove_file(temp.path.join("old.pt"))?;
+    std::fs::write(temp.path.join("model.pt"), [0u8, 5, 6, 7, 8])?;
+    let metrics_payload = b"{\"step\": 3, \"loss\": 0.25, \"marker\": \"CHECKPOINT_NEEDLE\"}";
+    std::fs::write(temp.path.join("metrics.json"), metrics_payload)?;
+    let post = crate::snapshot::walk_workspace(&temp.path, &spec);
+    let computed = crate::snapshot::compute_artifact_delta(&temp.path, &exp_id, &pre, &post, 128);
+    let paths_kinds: Vec<(String, ArtifactChangeKind)> = computed
+        .delta
+        .entries
+        .iter()
+        .map(|entry| (entry.path_rel.clone(), entry.change_kind))
+        .collect();
+    assert_eq!(
+        paths_kinds,
+        vec![
+            ("metrics.json".to_owned(), ArtifactChangeKind::Created),
+            ("model.pt".to_owned(), ArtifactChangeKind::Created),
+            ("modify.txt".to_owned(), ArtifactChangeKind::Modified),
+            ("old.pt".to_owned(), ArtifactChangeKind::Deleted),
+        ]
+    );
+    let deleted = computed
+        .delta
+        .entries
+        .iter()
+        .find(|entry| entry.path_rel == "old.pt")
+        .ok_or("deleted checkpoint missing")?;
+    assert_eq!(deleted.change_kind, ArtifactChangeKind::Deleted);
+    assert_eq!(deleted.size_bytes, 3);
+    assert!(!deleted.is_text);
+    assert_eq!(deleted.text_excerpt, None);
+    let expected_total =
+        i64::try_from(metrics_payload.len() + 5 + (b"version two longer".len() - b"v1".len()))
+            .unwrap_or(i64::MAX)
+            - 3;
+    assert_eq!(computed.delta.total_bytes_delta, expected_total);
+    assert!(
+        computed
+            .delta
+            .entries
+            .iter()
+            .all(|entry| entry.text_excerpt.is_none())
+    );
+    assert!(!computed.delta.walk_truncated);
+    assert_eq!(computed.delta.omitted_entries, 0);
+
+    let _ = crate::snapshot::persist_snapshot(
+        &temp.path,
+        &exp_id,
+        crate::snapshot::SnapshotPhase::Pre,
+        &pre,
+    )?;
+    let post_ref = crate::snapshot::persist_snapshot(
+        &temp.path,
+        &exp_id,
+        crate::snapshot::SnapshotPhase::Post,
+        &post,
+    )?;
+    assert_eq!(
+        post_ref.as_str(),
+        format!(".siftrun/snapshots/{}.post.tsv", exp_id.as_str())
+    );
+    let snapshots_dir = temp.path.join(".siftrun").join("snapshots");
+    let names: Vec<String> = std::fs::read_dir(&snapshots_dir)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    assert!(names.contains(&format!("{}.pre.tsv", exp_id.as_str())));
+    assert!(names.contains(&format!("{}.post.tsv", exp_id.as_str())));
+    assert!(!names.iter().any(|name| name.ends_with(".tmp")));
+    let post_tsv =
+        std::fs::read_to_string(snapshots_dir.join(format!("{}.post.tsv", exp_id.as_str())))?;
+    assert!(post_tsv.lines().all(|line| line.split('\t').count() == 3));
+    assert!(post_tsv.contains("metrics.json\t"));
+    assert!(!post_tsv.contains(".siftrun"));
+
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_snapshot_changes")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_id, 1_000)?;
+    store.record_run_artifacts(&exp_id, &computed.persisted_entries, 2_000)?;
+    let listed = store.list_run_artifacts(&exp_id, 10)?;
+    assert_eq!(listed.len(), 4);
+    assert!(listed.iter().any(
+        |entry| entry.path_rel == "old.pt" && entry.change_kind == ArtifactChangeKind::Deleted
+    ));
+    let stored_metrics = listed
+        .iter()
+        .find(|entry| entry.path_rel == "metrics.json")
+        .ok_or("missing stored metrics")?;
+    assert!(
+        stored_metrics
+            .text_excerpt
+            .as_deref()
+            .is_some_and(|excerpt| excerpt.contains("CHECKPOINT_NEEDLE"))
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_runtime_zero_change_run_omits_artifact_delta() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("snapshot_zero_change")?;
+        std::fs::write(temp.path.join("train.py"), b"print('noop')\n")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9001)));
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_003_500_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut input = sample_submit_input("zero_change_run", None);
+        input.run_audit = Some(false);
+        input.wait_secs = Some(30);
+        let env = runtime
+            .submit_experiment(RequestId::new("req_zero_change")?, input)
+            .await;
+        let data = env.data.ok_or("missing submit data")?;
+        assert_eq!(data.status, ExperimentStatus::Succeeded);
+        assert_eq!(data.artifact_delta, None);
+        let exp_id = data.exp_id.clone();
+        let seed = RequestId::new("req_zero_change_serialize")?;
+        let envelope = ResponseEnvelope::ok("exp_submit", seed, data);
+        let bounded = envelope.into_bounded_json();
+        assert!(!bounded.as_str().contains("artifact_delta"));
+        assert!(store.list_run_artifacts(&exp_id, 10)?.is_empty());
+        let snapshots = temp.path.join(".siftrun").join("snapshots");
+        assert!(
+            snapshots
+                .join(format!("{}.pre.tsv", exp_id.as_str()))
+                .is_file()
+        );
+        assert!(
+            snapshots
+                .join(format!("{}.post.tsv", exp_id.as_str()))
+                .is_file()
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn snapshot_runtime_captures_delta_persists_once_and_serves_artifacts_queries()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("snapshot_runtime_capture")?;
+        std::fs::write(temp.path.join("train.py"), b"print('train')\n")?;
+        std::fs::write(temp.path.join("existing.pt"), [1u8, 2, 3, 4])?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(SnapshotSideEffectExecutor {
+            create: vec![
+                ("model.pt".to_owned(), vec![0u8, 1, 2, 3, 255]),
+                (
+                    "metrics.json".to_owned(),
+                    b"{\"step\": 4, \"loss\": 0.125, \"marker\": \"CONVERGED_NEEDLE\"}".to_vec(),
+                ),
+            ],
+            delete: vec!["existing.pt".to_owned()],
+        });
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_003_600_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut input = sample_submit_input("capture_run", None);
+        input.run_audit = Some(false);
+        input.wait_secs = Some(30);
+        input.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
+            globs: Vec::new(),
+            max_entries: Some(16),
+        });
+        let submit_env = runtime
+            .submit_experiment(RequestId::new("req_capture_submit")?, input)
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_json = serde_json::to_string(&submit_env)?;
+        assert!(submit_json.len() <= MAX_ENVELOPE_BYTES);
+        let data = submit_env.data.ok_or("missing submit data")?;
+        assert_eq!(data.status, ExperimentStatus::Succeeded);
+        let exp_id = data.exp_id.clone();
+        let delta = data
+            .artifact_delta
+            .clone()
+            .ok_or("missing artifact_delta")?;
+        assert_eq!(delta.exp_id, exp_id);
+        assert!(!delta.walk_truncated);
+        assert_eq!(delta.omitted_entries, 0);
+        assert!(delta.total_bytes_delta > 0);
+        let kinds: Vec<(String, ArtifactChangeKind)> = delta
+            .entries
+            .iter()
+            .map(|entry| (entry.path_rel.clone(), entry.change_kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("existing.pt".to_owned(), ArtifactChangeKind::Deleted),
+                ("metrics.json".to_owned(), ArtifactChangeKind::Created),
+                ("model.pt".to_owned(), ArtifactChangeKind::Created),
+            ]
+        );
+        assert!(
+            delta
+                .entries
+                .iter()
+                .all(|entry| entry.text_excerpt.is_none())
+        );
+        let metrics_entry = delta
+            .entries
+            .iter()
+            .find(|entry| entry.path_rel == "metrics.json")
+            .ok_or("missing metrics delta entry")?;
+        assert!(metrics_entry.is_text);
+        assert_eq!(
+            metrics_entry.sha256.as_deref(),
+            Some(
+                siftrun_core::sha256_hex(
+                    b"{\"step\": 4, \"loss\": 0.125, \"marker\": \"CONVERGED_NEEDLE\"}"
+                )
+                .as_str()
+            )
+        );
+        let persisted = store.list_run_artifacts(&exp_id, 10)?;
+        assert_eq!(persisted.len(), 3);
+        let persisted_metrics = persisted
+            .iter()
+            .find(|entry| entry.path_rel == "metrics.json")
+            .ok_or("missing persisted metrics")?;
+        assert!(
+            persisted_metrics
+                .text_excerpt
+                .as_deref()
+                .is_some_and(|excerpt| excerpt.contains("CONVERGED_NEEDLE"))
+        );
+        let persisted_model = persisted
+            .iter()
+            .find(|entry| entry.path_rel == "model.pt")
+            .ok_or("missing persisted model")?;
+        assert!(!persisted_model.is_text);
+        assert_eq!(persisted_model.text_excerpt, None);
+        assert!(
+            delta
+                .entries
+                .iter()
+                .any(|entry| entry.path_rel == "existing.pt"
+                    && entry.change_kind == ArtifactChangeKind::Deleted)
+        );
+        let post_rel = format!(".siftrun/snapshots/{}.post.tsv", exp_id.as_str());
+        assert!(temp.path.join(&post_rel).is_file());
+
+        for req in ["req_capture_status_1", "req_capture_status_2"] {
+            let status_env = runtime
+                .control_experiment(
+                    RequestId::new(req)?,
+                    ExpControlInput {
+                        action: ControlAction::Status,
+                        exp_id: Some(exp_id.clone()),
+                        reason: None,
+                        wait_secs: Some(0),
+                    },
+                )
+                .await;
+            let status_data = status_env.data.as_ref().ok_or("missing status data")?;
+            assert_eq!(status_data.artifact_delta.as_ref(), Some(&delta));
+            let bounded = status_env.into_bounded_json();
+            assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+        }
+        assert_eq!(store.list_run_artifacts(&exp_id, 10)?.len(), 3);
+
+        let artifacts_env = runtime.query_log_and_metrics(
+            RequestId::new("req_artifacts_list")?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Artifacts,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(20),
+            },
+        );
+        let artifacts_data = artifacts_env.data.ok_or("missing artifacts data")?;
+        assert_eq!(artifacts_data.mode, LogQueryMode::Artifacts);
+        assert_eq!(artifacts_data.artifacts.len(), 3);
+        assert_eq!(
+            artifacts_data
+                .artifact_ref
+                .as_ref()
+                .map(ArtifactRef::as_str),
+            Some(post_rel.as_str())
+        );
+        assert!(
+            artifacts_data
+                .artifacts
+                .iter()
+                .any(|entry| entry.path_rel == "existing.pt"
+                    && entry.change_kind == ArtifactChangeKind::Deleted)
+        );
+
+        let search_env = runtime.query_log_and_metrics(
+            RequestId::new("req_artifacts_search")?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Artifacts,
+                query: Some("CONVERGED_NEEDLE".to_owned()),
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(20),
+            },
+        );
+        let search_data = search_env.data.ok_or("missing artifact search data")?;
+        assert_eq!(search_data.artifacts.len(), 1);
+        assert_eq!(search_data.artifacts[0].path_rel, "metrics.json");
+        assert_eq!(
+            search_data.artifact_ref.as_ref().map(ArtifactRef::as_str),
+            Some(post_rel.as_str())
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("workspace_tree_readonly")?;
+        std::fs::create_dir_all(temp.path.join("nested"))?;
+        std::fs::write(temp.path.join("alpha.txt"), b"alpha content")?;
+        std::fs::write(temp.path.join("nested/beta.json"), b"{\"beta\":true}")?;
+        let before: Vec<(String, Vec<u8>)> = vec![
+            (
+                "alpha.txt".to_owned(),
+                std::fs::read(temp.path.join("alpha.txt"))?,
+            ),
+            (
+                "nested/beta.json".to_owned(),
+                std::fs::read(temp.path.join("nested/beta.json"))?,
+            ),
+        ];
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9100)));
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(NoopPaperAuditor),
+            Arc::new(FakeClock::new(1_700_003_700_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+
+        let default_env = runtime
+            .workspace_status(
+                RequestId::new("req_tree_default")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                },
+            )
+            .await;
+        assert!(
+            default_env
+                .data
+                .ok_or("missing default data")?
+                .artifacts_tree
+                .is_none()
+        );
+        let false_env = runtime
+            .workspace_status(
+                RequestId::new("req_tree_false")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: Some(false),
+                },
+            )
+            .await;
+        assert!(
+            false_env
+                .data
+                .ok_or("missing false data")?
+                .artifacts_tree
+                .is_none()
+        );
+
+        let tree_env = runtime
+            .workspace_status(
+                RequestId::new("req_tree_true")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: Some(true),
+                },
+            )
+            .await;
+        assert_eq!(tree_env.status, EnvelopeStatus::Ok);
+        let tree_data = tree_env.data.ok_or("missing tree data")?;
+        let tree = tree_data.artifacts_tree.ok_or("missing artifacts_tree")?;
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].path_rel, "alpha.txt");
+        assert_eq!(tree[0].change_kind, ArtifactChangeKind::Present);
+        assert_eq!(tree[0].text_excerpt, None);
+        assert_eq!(tree[1].path_rel, "nested/beta.json");
+        assert!(tree[1].is_text);
+        assert_eq!(tree[1].text_excerpt, None);
+        assert!(!temp.path.join(".siftrun").exists());
+        assert_eq!(std::fs::read(temp.path.join("alpha.txt"))?, before[0].1);
+        assert_eq!(
+            std::fs::read(temp.path.join("nested/beta.json"))?,
+            before[1].1
+        );
+
+        let ws = WorkspaceId::new("lab_ws")?;
+        let exp_id = ExperimentId::new("exp_tree_persisted")?;
+        seed_store_workspace_experiment(&store, &ws, &exp_id, 2_000)?;
+        let mut entries = Vec::new();
+        for idx in 0..60usize {
+            entries.push(phase_a_artifact(
+                &format!("runs/tree/f{idx:03}.txt"),
+                ArtifactChangeKind::Created,
+                true,
+                Some("excerpt"),
+            ));
+        }
+        store.record_run_artifacts(&exp_id, &entries, 2_000)?;
+        let persisted_env = runtime
+            .workspace_status(
+                RequestId::new("req_tree_persisted")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: Some(true),
+                },
+            )
+            .await;
+        let persisted_tree = persisted_env
+            .data
+            .ok_or("missing persisted tree data")?
+            .artifacts_tree
+            .ok_or("missing persisted tree")?;
+        assert_eq!(persisted_tree.len(), 40);
+        assert!(
+            persisted_tree
+                .iter()
+                .all(|entry| entry.text_excerpt.is_none())
+        );
+        assert!(!temp.path.join(".siftrun").exists());
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn log_and_metrics_artifacts_mode_scopes_queries_and_fits_envelope() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("artifacts_query_mode")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9200)));
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(NoopPaperAuditor),
+        Arc::new(FakeClock::new(1_700_003_800_000)),
+        make_config(temp.path.clone(), false, 1_000)?,
+    )?;
+    let ws = WorkspaceId::new("lab_ws")?;
+    let exp_a = ExperimentId::new("exp_artifacts_scope_a")?;
+    let exp_b = ExperimentId::new("exp_artifacts_scope_b")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_a, 1_000)?;
+    seed_store_workspace_experiment(&store, &ws, &exp_b, 2_000)?;
+    store.record_run_artifacts(
+        &exp_a,
+        &[phase_a_artifact(
+            "runs/a/metrics.json",
+            ArtifactChangeKind::Created,
+            true,
+            Some("SHARED_NEEDLE alpha converged"),
+        )],
+        1_500,
+    )?;
+    store.record_run_artifacts(
+        &exp_b,
+        &[
+            phase_a_artifact(
+                "runs/b/metrics.json",
+                ArtifactChangeKind::Created,
+                true,
+                Some("SHARED_NEEDLE beta"),
+            ),
+            phase_a_artifact(
+                "runs/b/only_b.txt",
+                ArtifactChangeKind::Created,
+                true,
+                Some("ONLY_B_TOKEN"),
+            ),
+        ],
+        2_500,
+    )?;
+    let huge_excerpt = "Q".repeat(siftrun_core::MAX_ARTIFACT_EXCERPT_BYTES);
+    let exp_c = ExperimentId::new("exp_artifacts_scope_c")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_c, 3_000)?;
+    store.record_run_artifacts(
+        &exp_c,
+        &[phase_a_artifact(
+            "runs/c/huge.log",
+            ArtifactChangeKind::Modified,
+            true,
+            Some(huge_excerpt.as_str()),
+        )],
+        3_500,
+    )?;
+    let snapshot_dir = temp.path.join(".siftrun").join("snapshots");
+    std::fs::create_dir_all(&snapshot_dir)?;
+    let post_a = format!("{}.post.tsv", exp_a.as_str());
+    std::fs::write(snapshot_dir.join(&post_a), b"")?;
+
+    let list_env = runtime.query_log_and_metrics(
+        RequestId::new("req_artifacts_a_list")?,
+        LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Artifacts,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    let list_data = list_env.data.ok_or("missing list data")?;
+    assert_eq!(list_data.artifacts.len(), 1);
+    let expected_post_ref = format!(".siftrun/snapshots/{post_a}");
+    assert_eq!(
+        list_data.artifact_ref.as_ref().map(ArtifactRef::as_str),
+        Some(expected_post_ref.as_str())
+    );
+
+    let scoped_env = runtime.query_log_and_metrics(
+        RequestId::new("req_artifacts_a_shared")?,
+        LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Artifacts,
+            query: Some("SHARED_NEEDLE".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    let scoped_data = scoped_env.data.ok_or("missing scoped data")?;
+    assert_eq!(scoped_data.artifacts.len(), 1);
+    assert_eq!(scoped_data.artifacts[0].path_rel, "runs/a/metrics.json");
+
+    let other_env = runtime.query_log_and_metrics(
+        RequestId::new("req_artifacts_a_only_b")?,
+        LogAndMetricsInput {
+            exp_id: exp_a,
+            mode: LogQueryMode::Artifacts,
+            query: Some("ONLY_B_TOKEN".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(
+        other_env
+            .data
+            .ok_or("missing other data")?
+            .artifacts
+            .is_empty()
+    );
+
+    let huge_json = runtime.query_log_and_metrics_json(
+        RequestId::new("req_artifacts_c_huge")?,
+        LogAndMetricsInput {
+            exp_id: exp_c,
+            mode: LogQueryMode::Artifacts,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    assert!(huge_json.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(huge_json.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    assert!(parsed.truncated);
+    let parsed_data = parsed.data.ok_or("missing huge parsed data")?;
+    assert!(
+        parsed_data
+            .artifacts
+            .iter()
+            .all(|entry| entry.text_excerpt.is_none())
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_runtime_respects_capture_globs_and_validates_spec() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("snapshot_capture_globs")?;
+        std::fs::write(temp.path.join("train.py"), b"print('train')\n")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(SnapshotSideEffectExecutor {
+            create: vec![
+                ("model.pt".to_owned(), vec![0u8, 1, 2]),
+                (
+                    "metrics.json".to_owned(),
+                    b"{\"loss\": 0.5, \"marker\": \"GLOB_NEEDLE\"}".to_vec(),
+                ),
+            ],
+            delete: Vec::new(),
+        });
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_003_900_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut input = sample_submit_input("glob_capture_run", None);
+        input.run_audit = Some(false);
+        input.wait_secs = Some(30);
+        input.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
+            globs: vec!["**/*.json".to_owned()],
+            max_entries: None,
+        });
+        let env = runtime
+            .submit_experiment(RequestId::new("req_glob_capture")?, input)
+            .await;
+        let data = env.data.ok_or("missing glob submit data")?;
+        let delta = data.artifact_delta.ok_or("missing glob delta")?;
+        assert_eq!(delta.entries.len(), 1);
+        assert_eq!(delta.entries[0].path_rel, "metrics.json");
+        assert!(delta.entries[0].text_excerpt.is_none());
+
+        let mut invalid = sample_submit_input("invalid_capture_spec", None);
+        invalid.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
+            globs: vec![String::new()],
+            max_entries: None,
+        });
+        assert!(invalid.validate().is_err());
+        invalid.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
+            globs: Vec::new(),
+            max_entries: Some(0),
+        });
+        assert!(invalid.validate().is_err());
+        let invalid_env = runtime
+            .submit_experiment(RequestId::new("req_invalid_capture")?, invalid)
+            .await;
+        assert_eq!(invalid_env.status, EnvelopeStatus::Error);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Result<(), Box<dyn Error>>
+{
+    let ws = WorkspaceId::new("ws_envelope_artifacts")?;
+    let exp_id = ExperimentId::new("exp_envelope_artifacts")?;
+    let busy_tree: Vec<ArtifactEntry> = (0..40usize)
+        .map(|idx| {
+            let mut entry = phase_a_artifact(
+                &format!("runs/tree/really/long/nested/path/segment/number_{idx:03}.pt"),
+                ArtifactChangeKind::Created,
+                true,
+                Some("tree-excerpt"),
+            );
+            entry.sha256 = Some(siftrun_core::sha256_hex(format!("tree-{idx}").as_bytes()));
+            entry
+        })
+        .collect();
+    let runtime_env = siftrun_core::RuntimeEnvSnapshot {
+        python_version: Some("3.11.9".to_owned()),
+        torch_version: Some("2.4.0".to_owned()),
+        cuda_available: Some(true),
+        gpu_name: Some("Test GPU".to_owned()),
+        gpu_vram_mb: Some(8192),
+        bf16_supported: Some(true),
+        triton_available: Some(true),
+        probe_error: None,
+    };
+    let mut status_with_tree = WorkspaceStatusData {
+        workspace_id: ws.clone(),
+        sqlite_schema_version: siftrun_core::SQLITE_SCHEMA_VERSION,
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        counts: siftrun_core::StatusCounts::default(),
+        auditor: siftrun_core::AuditorStatus {
+            auditor_id: "stub".to_owned(),
+            available: true,
+            mode: "deterministic_static".to_owned(),
+        },
+        recent_experiments: Vec::new(),
+        runtime_env: Some(runtime_env.clone()),
+        artifacts_tree: Some(vec![
+            phase_a_artifact("a.txt", ArtifactChangeKind::Created, true, Some("a")),
+            phase_a_artifact("b.txt", ArtifactChangeKind::Created, true, Some("b")),
+        ]),
+    };
+    let first = siftrun_core::EnvelopeShrinkable::shrink_step(&mut status_with_tree)
+        .ok_or("expected tree pop")?;
+    assert_eq!(first.omitted_delta, 1);
+    assert_eq!(
+        status_with_tree.artifacts_tree.as_ref().map(Vec::len),
+        Some(1)
+    );
+    assert!(status_with_tree.runtime_env.is_some());
+    let second = siftrun_core::EnvelopeShrinkable::shrink_step(&mut status_with_tree)
+        .ok_or("expected tree drop")?;
+    assert_eq!(second.omitted_delta, 1);
+    assert!(status_with_tree.artifacts_tree.is_none());
+    assert!(status_with_tree.runtime_env.is_some());
+    let third = siftrun_core::EnvelopeShrinkable::shrink_step(&mut status_with_tree)
+        .ok_or("expected env drop")?;
+    assert_eq!(third.omitted_delta, 1);
+    assert!(status_with_tree.runtime_env.is_none());
+
+    let heavy_status = WorkspaceStatusData {
+        workspace_id: ws.clone(),
+        sqlite_schema_version: siftrun_core::SQLITE_SCHEMA_VERSION,
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        counts: siftrun_core::StatusCounts::default(),
+        auditor: siftrun_core::AuditorStatus {
+            auditor_id: "stub".to_owned(),
+            available: true,
+            mode: "deterministic_static".to_owned(),
+        },
+        recent_experiments: vec![siftrun_core::ExperimentBrief {
+            exp_id: exp_id.clone(),
+            name: "tree_run".to_owned(),
+            status: ExperimentStatus::Succeeded,
+            exit_code: Some(0),
+            updated_at_ms: 1_700_000_000_000,
+        }],
+        runtime_env: Some(runtime_env),
+        artifacts_tree: Some(busy_tree),
+    };
+    let status_bounded = ResponseEnvelope::ok(
+        "workspace_status",
+        RequestId::new("req_ws_tree_stress")?,
+        heavy_status,
+    )
+    .into_bounded_json();
+    assert!(status_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_status: ResponseEnvelope<WorkspaceStatusData> =
+        serde_json::from_str(status_bounded.as_str())?;
+    assert!(parsed_status.truncated);
+
+    let big_entries: Vec<ArtifactEntry> = (0..128usize)
+        .map(|idx| {
+            let mut entry = phase_a_artifact(
+                &format!("runs/stress/very/long/nested/path/segment/artifact_{idx:03}.pt"),
+                ArtifactChangeKind::Created,
+                false,
+                None,
+            );
+            entry.sha256 = Some(siftrun_core::sha256_hex(format!("stress-{idx}").as_bytes()));
+            entry
+        })
+        .collect();
+    let big_delta = siftrun_core::ArtifactDelta {
+        exp_id: exp_id.clone(),
+        entries: big_entries,
+        total_bytes_delta: 65_536,
+        walk_truncated: false,
+        omitted_entries: 0,
+    };
+    let expected_ref =
+        ArtifactRef::new(format!(".siftrun/snapshots/{}.post.tsv", exp_id.as_str()))?;
+    let submit_bounded = ResponseEnvelope::ok(
+        "exp_submit",
+        RequestId::new("req_submit_delta_stress")?,
+        ExpSubmitData {
+            exp_id: exp_id.clone(),
+            status: ExperimentStatus::Succeeded,
+            deduplicated: false,
+            audit_summary: None,
+            exit_code: Some(0),
+            summary: None,
+            artifact_delta: Some(big_delta.clone()),
+            next_hint: "completed".to_owned(),
+        },
+    )
+    .into_bounded_json();
+    assert!(submit_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_submit: ResponseEnvelope<ExpSubmitData> =
+        serde_json::from_str(submit_bounded.as_str())?;
+    assert!(parsed_submit.truncated);
+    assert_eq!(
+        parsed_submit
+            .truncation_meta
+            .as_ref()
+            .and_then(|meta| meta.artifact_ref.clone()),
+        Some(expected_ref.clone())
+    );
+    if let Some(delta) = parsed_submit
+        .data
+        .as_ref()
+        .and_then(|data| data.artifact_delta.as_ref())
+    {
+        assert!(delta.omitted_entries > 0);
+    }
+
+    let control_bounded = ResponseEnvelope::ok(
+        "exp_control",
+        RequestId::new("req_control_delta_stress")?,
+        ExpControlData {
+            action: ControlAction::Status,
+            exp_id: Some(exp_id.clone()),
+            previous_status: Some(ExperimentStatus::Running),
+            current_status: Some(ExperimentStatus::Succeeded),
+            new_exp_id: None,
+            exit_code: Some(0),
+            recovered_exp_ids: Vec::new(),
+            audit_summary: None,
+            summary: None,
+            artifact_delta: Some(big_delta),
+        },
+    )
+    .into_bounded_json();
+    assert!(control_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_control: ResponseEnvelope<ExpControlData> =
+        serde_json::from_str(control_bounded.as_str())?;
+    assert!(parsed_control.truncated);
+    assert_eq!(
+        parsed_control
+            .truncation_meta
+            .as_ref()
+            .and_then(|meta| meta.artifact_ref.clone()),
+        Some(expected_ref)
+    );
+
+    let excerpt = "X".repeat(1_024);
+    let artifacts: Vec<ArtifactEntry> = (0..60usize)
+        .map(|idx| {
+            let mut entry = phase_a_artifact(
+                &format!("runs/logs/artifact_{idx:03}.txt"),
+                ArtifactChangeKind::Created,
+                true,
+                Some(excerpt.as_str()),
+            );
+            entry.sha256 = Some(siftrun_core::sha256_hex(format!("log-{idx}").as_bytes()));
+            entry
+        })
+        .collect();
+    let log_bounded = ResponseEnvelope::ok(
+        "log_and_metrics",
+        RequestId::new("req_log_artifacts_stress")?,
+        LogAndMetricsData {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Artifacts,
+            compression: CompressionStats::from_totals(4_096, 2_048, false),
+            log_lines: Vec::new(),
+            metrics: Vec::new(),
+            anomalies_detected: 0,
+            artifact_ref: Some(ArtifactRef::new(format!(
+                ".siftrun/snapshots/{}.post.tsv",
+                exp_id.as_str()
+            ))?),
+            artifacts,
+        },
+    )
+    .into_bounded_json();
+    assert!(log_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_log: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(log_bounded.as_str())?;
+    assert!(parsed_log.truncated);
+    let log_data = parsed_log.data.ok_or("missing log stress data")?;
+    assert!(log_data.artifacts.len() < 60);
+    assert!(
+        log_data
+            .artifacts
+            .iter()
+            .all(|entry| entry.text_excerpt.is_none())
+    );
+    Ok(())
+}
+
+#[test]
+fn log_and_metrics_artifacts_fts_scopes_limit_and_scans_beyond_100() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("artifacts_fts_regression")?;
+    let store = Arc::new(InMemoryStore::new());
+    let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9300)));
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(NoopPaperAuditor),
+        Arc::new(FakeClock::new(1_700_003_950_000)),
+        make_config(temp.path.clone(), false, 1_000)?,
+    )?;
+    let ws = WorkspaceId::new("lab_ws")?;
+
+    let exp_old = ExperimentId::new("exp_fts_old")?;
+    let exp_newer = ExperimentId::new("exp_fts_newer")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_old, 1_000)?;
+    seed_store_workspace_experiment(&store, &ws, &exp_newer, 2_000)?;
+    store.record_run_artifacts(
+        &exp_old,
+        &[phase_a_artifact(
+            "runs/old/metrics.json",
+            ArtifactChangeKind::Created,
+            true,
+            Some("STARVE_NEEDLE old value"),
+        )],
+        1_100,
+    )?;
+    store.record_run_artifacts(
+        &exp_newer,
+        &[phase_a_artifact(
+            "runs/newer/metrics.json",
+            ArtifactChangeKind::Created,
+            true,
+            Some("STARVE_NEEDLE newer value"),
+        )],
+        2_100,
+    )?;
+
+    let exp_a = ExperimentId::new("exp_fts_leak_a")?;
+    let exp_b = ExperimentId::new("exp_fts_leak_b")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_a, 3_000)?;
+    seed_store_workspace_experiment(&store, &ws, &exp_b, 4_000)?;
+    let mut entry_a = phase_a_artifact(
+        "metrics.json",
+        ArtifactChangeKind::Created,
+        true,
+        Some("alpha only content"),
+    );
+    entry_a.sha256 = Some(siftrun_core::sha256_hex(b"alpha-only-sha"));
+    let mut entry_b = phase_a_artifact(
+        "metrics.json",
+        ArtifactChangeKind::Created,
+        true,
+        Some("converged beta content"),
+    );
+    entry_b.sha256 = Some(siftrun_core::sha256_hex(b"beta-converged-sha"));
+    store.record_run_artifacts(&exp_a, &[entry_a], 3_100)?;
+    store.record_run_artifacts(&exp_b, &[entry_b.clone()], 4_100)?;
+
+    let exp_c = ExperimentId::new("exp_fts_dup_c")?;
+    let exp_d = ExperimentId::new("exp_fts_dup_d")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_c, 5_000)?;
+    seed_store_workspace_experiment(&store, &ws, &exp_d, 5_100)?;
+    let duplicate_entry = phase_a_artifact(
+        "shared_metrics.json",
+        ArtifactChangeKind::Created,
+        true,
+        Some("DUPLICATE_NEEDLE shared"),
+    );
+    store.record_run_artifacts(&exp_c, std::slice::from_ref(&duplicate_entry), 5_200)?;
+    store.record_run_artifacts(&exp_d, &[duplicate_entry], 5_300)?;
+
+    let exp_many = ExperimentId::new("exp_fts_many")?;
+    seed_store_workspace_experiment(&store, &ws, &exp_many, 6_000)?;
+    let mut many_entries = Vec::new();
+    for idx in 0..105usize {
+        let excerpt = if idx == 104 {
+            "BEYOND100_NEEDLE deep artifact".to_owned()
+        } else {
+            format!("filler artifact {idx}")
+        };
+        many_entries.push(phase_a_artifact(
+            &format!("runs/many/f{idx:03}.txt"),
+            ArtifactChangeKind::Created,
+            true,
+            Some(excerpt.as_str()),
+        ));
+    }
+    store.record_run_artifacts(&exp_many, &many_entries, 6_100)?;
+
+    let starve_env = runtime.query_log_and_metrics(
+        RequestId::new("req_fts_starve")?,
+        LogAndMetricsInput {
+            exp_id: exp_old,
+            mode: LogQueryMode::Artifacts,
+            query: Some("STARVE_NEEDLE".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(1),
+        },
+    );
+    let starve_data = starve_env.data.ok_or("missing starve data")?;
+    assert_eq!(starve_data.artifacts.len(), 1);
+    assert_eq!(starve_data.artifacts[0].path_rel, "runs/old/metrics.json");
+
+    let leak_env = runtime.query_log_and_metrics(
+        RequestId::new("req_fts_leak")?,
+        LogAndMetricsInput {
+            exp_id: exp_a,
+            mode: LogQueryMode::Artifacts,
+            query: Some("converged".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(20),
+        },
+    );
+    let leak_data = leak_env.data.ok_or("missing leak data")?;
+    assert!(leak_data.artifacts.is_empty());
+    assert!(
+        !leak_data
+            .artifacts
+            .iter()
+            .any(|entry| entry.text_excerpt.is_some() || entry.sha256 == entry_b.sha256)
+    );
+
+    let dup_env = runtime.query_log_and_metrics(
+        RequestId::new("req_fts_dup")?,
+        LogAndMetricsInput {
+            exp_id: exp_c,
+            mode: LogQueryMode::Artifacts,
+            query: Some("DUPLICATE_NEEDLE".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(10),
+        },
+    );
+    let dup_data = dup_env.data.ok_or("missing dup data")?;
+    assert_eq!(dup_data.artifacts.len(), 1);
+    assert_eq!(dup_data.artifacts[0].path_rel, "shared_metrics.json");
+
+    let beyond_env = runtime.query_log_and_metrics(
+        RequestId::new("req_fts_beyond_100")?,
+        LogAndMetricsInput {
+            exp_id: exp_many,
+            mode: LogQueryMode::Artifacts,
+            query: Some("BEYOND100_NEEDLE".to_owned()),
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: Some(10),
+        },
+    );
+    let beyond_data = beyond_env.data.ok_or("missing beyond data")?;
+    assert_eq!(beyond_data.artifacts.len(), 1);
+    assert_eq!(beyond_data.artifacts[0].path_rel, "runs/many/f104.txt");
+    Ok(())
+}
+
+#[test]
+fn cancel_fallback_finalizes_pending_capture_at_most_once() -> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("cancel_fallback_capture")?;
+        std::fs::write(temp.path.join("train.py"), b"print('train')\n")?;
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::emit_then_wait_for_release(
+            vec![(LogStream::Stdout, b"started\n".to_vec())],
+            Arc::clone(&emitted),
+            Arc::clone(&release),
+            Some(0),
+            9401,
+        ));
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_004_000_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut input = sample_submit_input("cancel_fallback_run", None);
+        input.run_audit = Some(false);
+        input.wait_secs = Some(0);
+        let submit_env = runtime
+            .submit_experiment(RequestId::new("req_cancel_fallback_submit")?, input)
+            .await;
+        let exp_id = submit_env.data.ok_or("missing submit data")?.exp_id;
+        tokio::time::timeout(Duration::from_secs(2), emitted.notified()).await?;
+        std::fs::write(temp.path.join("after_start.pt"), [9u8, 8, 7])?;
+        let cancel_env = runtime
+            .control_experiment(
+                RequestId::new("req_cancel_fallback_cancel")?,
+                ExpControlInput {
+                    action: ControlAction::Cancel,
+                    exp_id: Some(exp_id.clone()),
+                    reason: Some("fallback_test".to_owned()),
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        let cancel_data = cancel_env.data.ok_or("missing cancel data")?;
+        assert_eq!(
+            cancel_data.current_status,
+            Some(ExperimentStatus::Cancelled)
+        );
+        let delta = cancel_data
+            .artifact_delta
+            .ok_or("fallback cancel missing artifact_delta")?;
+        assert!(
+            delta
+                .entries
+                .iter()
+                .any(|entry| entry.path_rel == "after_start.pt"
+                    && entry.change_kind == ArtifactChangeKind::Created)
+        );
+        release.notify_waiters();
+        let final_record = runtime.wait_for_experiment(&exp_id).await?;
+        assert_eq!(final_record.status, ExperimentStatus::Cancelled);
+        let persisted = store.list_run_artifacts(&exp_id, 10)?;
+        assert_eq!(persisted.len(), 1);
+        let status_env = runtime
+            .control_experiment(
+                RequestId::new("req_cancel_fallback_status")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        assert_eq!(
+            status_env
+                .data
+                .and_then(|data| data.artifact_delta)
+                .as_ref(),
+            Some(&delta)
+        );
+        assert_eq!(store.list_run_artifacts(&exp_id, 10)?.len(), 1);
+        runtime.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn artifact_delta_cache_evicts_oldest_entries_at_cap() -> Result<(), Box<dyn Error>> {
+    let mut cache = crate::runtime::ArtifactDeltaCache::new();
+    let cap = crate::runtime::MAX_CACHED_ARTIFACT_DELTAS;
+    let mut exp_ids = Vec::new();
+    for idx in 0..cap {
+        let exp_id = ExperimentId::new(format!("exp_delta_cache_{idx:03}"))?;
+        let delta = siftrun_core::ArtifactDelta {
+            exp_id: exp_id.clone(),
+            entries: Vec::new(),
+            total_bytes_delta: 0,
+            walk_truncated: true,
+            omitted_entries: 0,
+        };
+        cache.insert(exp_id.clone(), delta);
+        exp_ids.push(exp_id);
+    }
+    assert_eq!(cache.len(), cap);
+    let newest = ExperimentId::new("exp_delta_cache_newest")?;
+    let newest_delta = siftrun_core::ArtifactDelta {
+        exp_id: newest.clone(),
+        entries: Vec::new(),
+        total_bytes_delta: 1,
+        walk_truncated: true,
+        omitted_entries: 0,
+    };
+    cache.insert(newest.clone(), newest_delta);
+    assert_eq!(cache.len(), cap);
+    assert!(cache.get(&exp_ids[0]).is_none());
+    assert!(cache.get(&exp_ids[1]).is_some());
+    assert!(cache.get(&newest).is_some());
+    let updated = siftrun_core::ArtifactDelta {
+        exp_id: exp_ids[1].clone(),
+        entries: Vec::new(),
+        total_bytes_delta: 2,
+        walk_truncated: true,
+        omitted_entries: 0,
+    };
+    cache.insert(exp_ids[1].clone(), updated);
+    assert_eq!(cache.len(), cap);
+    assert_eq!(
+        cache.get(&exp_ids[1]).map(|delta| delta.total_bytes_delta),
+        Some(2)
+    );
     Ok(())
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -8,17 +8,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use siftrun_core::{
-    ArtifactRef, AuditMode, AuditRequest, AuditSeverity, AuditSummary, AuditVerdict, AuditorStatus,
-    BoundedJson, CancelToken, Clock, CommandExecutor, ControlAction, CoreError, DEFAULT_LOG_LIMIT,
-    DEFAULT_RECENT_LIMIT, ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination,
-    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord,
-    ExperimentStatus, ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
-    LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES,
-    MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery,
-    NewExperiment, NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, RuntimeEnvSnapshot,
-    SAFE_RPC_WAIT_SECS, StatusTransition, TruncationMeta, WorkspaceRecord, WorkspaceStatusData,
-    WorkspaceStatusInput, encode_seq_cursor, truncate_utf8_bytes, validate_env_map,
-    validate_experiment_name, validate_relative_path, validate_timeout_secs, validate_wait_secs,
+    ArtifactDelta, ArtifactEntry, ArtifactRef, AuditMode, AuditRequest, AuditSeverity,
+    AuditSummary, AuditVerdict, AuditorStatus, BoundedJson, CancelToken, CaptureArtifactsSpec,
+    Clock, CommandExecutor, ControlAction, CoreError, DEFAULT_LOG_LIMIT, DEFAULT_RECENT_LIMIT,
+    ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination, ExpControlData, ExpControlInput,
+    ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord, ExperimentStatus,
+    ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogLineView,
+    LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES, MAX_ID_LEN,
+    MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment,
+    NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS,
+    StatusTransition, TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput,
+    encode_seq_cursor, truncate_utf8_bytes, validate_env_map, validate_experiment_name,
+    validate_relative_path, validate_timeout_secs, validate_wait_secs,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
@@ -26,6 +27,7 @@ use tokio::sync::Notify;
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
+use crate::snapshot::{self, MAX_WORKSPACE_TREE_ENTRIES, SnapshotPhase, WorkspaceSnapshot};
 use crate::summary::{
     SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES, SUMMARY_METRIC_SCAN_LIMIT,
     SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views, merge_summary_chunks,
@@ -57,6 +59,7 @@ const INVALID_CURSOR_MSG: &str =
     "invalid cursor format; expected 'seq:<u64>' or 'seq:<u64>:<chunk_id>'";
 const MAX_FINGERPRINT_FILES: usize = 2_000;
 const MAX_FINGERPRINT_DEPTH: usize = 6;
+pub(crate) const MAX_CACHED_ARTIFACT_DELTAS: usize = 64;
 const RUNTIME_ENV_PROBE_TIMEOUT_SECS: u64 = 5;
 const MAX_RUNTIME_ENV_PROBE_STDOUT_BYTES: usize = 8_192;
 const MAX_RUNTIME_ENV_FIELD_BYTES: usize = 128;
@@ -226,6 +229,48 @@ impl Drop for FlushTickerGuard {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+}
+
+struct PendingArtifactCapture {
+    spec: CaptureArtifactsSpec,
+    pre: WorkspaceSnapshot,
+}
+
+pub(crate) struct ArtifactDeltaCache {
+    map: HashMap<ExperimentId, ArtifactDelta>,
+    order: VecDeque<ExperimentId>,
+}
+
+impl ArtifactDeltaCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, exp_id: ExperimentId, delta: ArtifactDelta) {
+        if let Some(existing) = self.map.get_mut(&exp_id) {
+            *existing = delta;
+            return;
+        }
+        while self.len() >= MAX_CACHED_ARTIFACT_DELTAS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(exp_id.clone());
+        self.map.insert(exp_id, delta);
+    }
+
+    pub(crate) fn get(&self, exp_id: &ExperimentId) -> Option<&ArtifactDelta> {
+        self.map.get(exp_id)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -517,6 +562,8 @@ pub struct WorkerRuntime {
     audit_inflight: tokio::sync::Mutex<()>,
     last_emitted_audit_sig: Mutex<HashMap<PathBuf, u64>>,
     runtime_env_cache: Mutex<Option<RuntimeEnvSnapshot>>,
+    artifact_captures: Arc<Mutex<HashMap<ExperimentId, PendingArtifactCapture>>>,
+    artifact_deltas: Arc<Mutex<ArtifactDeltaCache>>,
 }
 
 impl WorkerRuntime {
@@ -551,6 +598,8 @@ impl WorkerRuntime {
             audit_inflight: tokio::sync::Mutex::new(()),
             last_emitted_audit_sig: Mutex::new(HashMap::new()),
             runtime_env_cache: Mutex::new(None),
+            artifact_captures: Arc::new(Mutex::new(HashMap::new())),
+            artifact_deltas: Arc::new(Mutex::new(ArtifactDeltaCache::new())),
         })
     }
 
@@ -631,6 +680,81 @@ impl WorkerRuntime {
         snapshot
     }
 
+    fn resolve_capture_spec(
+        target: &ExecTargetSpec,
+        command: &[String],
+        requested: Option<&CaptureArtifactsSpec>,
+    ) -> Option<CaptureArtifactsSpec> {
+        if !matches!(target, ExecTargetSpec::Local) {
+            return None;
+        }
+        match requested {
+            Some(spec) => {
+                if spec.max_entries == Some(0) {
+                    None
+                } else {
+                    Some(spec.clone())
+                }
+            }
+            None => {
+                if is_inline_probe_command(command) {
+                    None
+                } else {
+                    Some(CaptureArtifactsSpec::default())
+                }
+            }
+        }
+    }
+
+    async fn prepare_artifact_capture(
+        &self,
+        exp_id: &ExperimentId,
+        command: &[String],
+        target: &ExecTargetSpec,
+        requested: Option<&CaptureArtifactsSpec>,
+    ) {
+        let Some(spec) = Self::resolve_capture_spec(target, command, requested) else {
+            return;
+        };
+        let root = self.config.workspace_root.clone();
+        let exp_for_task = exp_id.clone();
+        let spec_for_task = spec.clone();
+        let pre = match tokio::task::spawn_blocking(move || {
+            let pre = snapshot::walk_workspace(&root, &spec_for_task);
+            let _ = snapshot::persist_snapshot(&root, &exp_for_task, SnapshotPhase::Pre, &pre);
+            pre
+        })
+        .await
+        {
+            Ok(pre) => pre,
+            Err(_) => return,
+        };
+        let mut guard = lock_unpoisoned(&self.artifact_captures);
+        guard.insert(exp_id.clone(), PendingArtifactCapture { spec, pre });
+    }
+
+    fn artifact_delta_for(&self, exp_id: &ExperimentId) -> Option<ArtifactDelta> {
+        let guard = lock_unpoisoned(&self.artifact_deltas);
+        guard.get(exp_id).cloned()
+    }
+
+    async fn load_artifacts_tree(&self, latest_exp_id: Option<ExperimentId>) -> Vec<ArtifactEntry> {
+        let store = Arc::clone(&self.store);
+        let root = self.config.workspace_root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let limit = u32::try_from(MAX_WORKSPACE_TREE_ENTRIES).unwrap_or(u32::MAX);
+            if let Some(exp_id) = latest_exp_id
+                && let Ok(entries) = store.list_run_artifacts(&exp_id, limit)
+                && !entries.is_empty()
+            {
+                return snapshot::workspace_tree_from_persisted(entries);
+            }
+            snapshot::walk_workspace_tree(&root)
+        })
+        .await;
+        result.unwrap_or_default()
+    }
+
     fn build_inline_summary(
         &self,
         exp_id: &ExperimentId,
@@ -672,12 +796,12 @@ impl WorkerRuntime {
         }
     }
 
-    pub fn workspace_status(
+    pub async fn workspace_status(
         &self,
         request_id: RequestId,
         input: WorkspaceStatusInput,
     ) -> ResponseEnvelope<WorkspaceStatusData> {
-        match self.workspace_status_inner(input) {
+        match self.workspace_status_inner(input).await {
             Ok((data, degraded)) => {
                 if degraded {
                     ResponseEnvelope::degraded(TOOL_WORKSPACE_STATUS, request_id, data)
@@ -691,15 +815,17 @@ impl WorkerRuntime {
         }
     }
 
-    pub fn workspace_status_json(
+    pub async fn workspace_status_json(
         &self,
         request_id: RequestId,
         input: WorkspaceStatusInput,
     ) -> BoundedJson {
-        self.workspace_status(request_id, input).into_bounded_json()
+        self.workspace_status(request_id, input)
+            .await
+            .into_bounded_json()
     }
 
-    fn workspace_status_inner(
+    async fn workspace_status_inner(
         &self,
         input: WorkspaceStatusInput,
     ) -> Result<(WorkspaceStatusData, bool), CoreError> {
@@ -725,6 +851,16 @@ impl WorkerRuntime {
         } else {
             None
         };
+        let artifacts_tree = if input.include_artifacts_tree == Some(true) {
+            Some(
+                self.load_artifacts_tree(
+                    recent_experiments.first().map(|brief| brief.exp_id.clone()),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let data = WorkspaceStatusData {
             workspace_id: workspace_id.clone(),
             sqlite_schema_version,
@@ -733,6 +869,7 @@ impl WorkerRuntime {
             auditor,
             recent_experiments,
             runtime_env,
+            artifacts_tree,
         };
         Ok((data, degraded))
     }
@@ -769,6 +906,8 @@ impl WorkerRuntime {
         input: ExpSubmitInput,
     ) -> Result<(ExpSubmitData, bool), CoreError> {
         let rpc_started = Instant::now();
+        input.validate()?;
+        let capture_spec = input.capture_artifacts.clone();
         let name = validate_experiment_name(&input.name)?.to_owned();
         if input.command.is_empty() || input.command[0].trim().is_empty() {
             return Err(CoreError::InvalidInput(
@@ -905,12 +1044,20 @@ impl WorkerRuntime {
                     audit_summary,
                     exit_code: None,
                     summary: None,
+                    artifact_delta: None,
                     next_hint: "inspect audit_summary findings before retrying".to_owned(),
                 },
                 true,
             ));
         }
 
+        self.prepare_artifact_capture(
+            &record.exp_id,
+            &record.command,
+            &record.target,
+            capture_spec.as_ref(),
+        )
+        .await;
         self.spawn_experiment_task(record.clone(), executor);
 
         if wait_secs == 0 {
@@ -922,6 +1069,7 @@ impl WorkerRuntime {
                     audit_summary,
                     exit_code: None,
                     summary: None,
+                    artifact_delta: None,
                     next_hint: submit_next_hint(DEFAULT_SUBMIT_NEXT_HINT, audit_unchanged),
                 },
                 degraded,
@@ -933,6 +1081,7 @@ impl WorkerRuntime {
             .wait_for_experiment_for_duration(&record.exp_id, wait_dur)
             .await?;
         if final_rec.status.is_terminal() {
+            let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
             let mut outer = ExpSubmitData {
                 exp_id: final_rec.exp_id.clone(),
                 status: final_rec.status,
@@ -940,6 +1089,7 @@ impl WorkerRuntime {
                 audit_summary: cobudget_audit_summary_for_inline(audit_summary),
                 exit_code: final_rec.exit_code,
                 summary: None,
+                artifact_delta,
                 next_hint: submit_next_hint(TERMINAL_NEXT_HINT, audit_unchanged),
             };
             let budget = compute_inline_summary_budget(&outer);
@@ -955,6 +1105,7 @@ impl WorkerRuntime {
                 audit_summary,
                 exit_code: None,
                 summary: None,
+                artifact_delta: None,
                 next_hint: submit_next_hint(STILL_RUNNING_NEXT_HINT, audit_unchanged),
             },
             degraded,
@@ -977,6 +1128,7 @@ impl WorkerRuntime {
                     audit_summary,
                     exit_code: None,
                     summary: None,
+                    artifact_delta: None,
                     next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
                 },
                 false,
@@ -989,6 +1141,7 @@ impl WorkerRuntime {
             .await?;
         let audit_summary = self.store.get_latest_audit(&final_rec.exp_id)?;
         if final_rec.status.is_terminal() {
+            let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
             let mut outer = ExpSubmitData {
                 exp_id: final_rec.exp_id.clone(),
                 status: final_rec.status,
@@ -996,6 +1149,7 @@ impl WorkerRuntime {
                 audit_summary: cobudget_audit_summary_for_inline(audit_summary),
                 exit_code: final_rec.exit_code,
                 summary: None,
+                artifact_delta,
                 next_hint: TERMINAL_NEXT_HINT.to_owned(),
             };
             let budget = compute_inline_summary_budget(&outer);
@@ -1010,6 +1164,7 @@ impl WorkerRuntime {
                 audit_summary,
                 exit_code: None,
                 summary: None,
+                artifact_delta: None,
                 next_hint: STILL_RUNNING_NEXT_HINT.to_owned(),
             },
             false,
@@ -1255,6 +1410,11 @@ impl WorkerRuntime {
                     }
                 };
                 let attach_inline = wait_secs > 0 && record.status.is_terminal();
+                let artifact_delta = if record.status.is_terminal() {
+                    self.artifact_delta_for(&exp_id)
+                } else {
+                    None
+                };
                 let mut outer = ExpControlData {
                     action: ControlAction::Status,
                     exp_id: Some(record.exp_id),
@@ -1269,6 +1429,7 @@ impl WorkerRuntime {
                         audit_summary
                     },
                     summary: None,
+                    artifact_delta,
                 };
                 if attach_inline {
                     let budget = compute_inline_summary_budget(&outer);
@@ -1328,6 +1489,7 @@ impl WorkerRuntime {
                         recovered_exp_ids: recovered,
                         audit_summary: None,
                         summary: None,
+                        artifact_delta: None,
                     },
                     false,
                 ))
@@ -1392,8 +1554,24 @@ impl WorkerRuntime {
             }
         }
 
+        if current.status.is_terminal() {
+            finalize_artifact_capture(
+                &self.store,
+                &self.config.workspace_root,
+                &self.artifact_captures,
+                &self.artifact_deltas,
+                &exp_id,
+                self.clock.now_epoch_ms(),
+            )
+            .await;
+        }
         let audit_summary = self.store.get_latest_audit(&exp_id)?;
         let attach_inline = current.status.is_terminal();
+        let artifact_delta = if current.status.is_terminal() {
+            self.artifact_delta_for(&exp_id)
+        } else {
+            None
+        };
         let mut outer = ExpControlData {
             action: ControlAction::Cancel,
             exp_id: Some(exp_id.clone()),
@@ -1408,6 +1586,7 @@ impl WorkerRuntime {
                 audit_summary
             },
             summary: None,
+            artifact_delta,
         };
         if attach_inline {
             let budget = compute_inline_summary_budget(&outer);
@@ -1524,11 +1703,14 @@ impl WorkerRuntime {
                     recovered_exp_ids: Vec::new(),
                     audit_summary,
                     summary: None,
+                    artifact_delta: None,
                 },
                 true,
             ));
         }
 
+        self.prepare_artifact_capture(&created.exp_id, &created.command, &created.target, None)
+            .await;
         self.spawn_experiment_task(created.clone(), executor);
 
         if wait_secs == 0 {
@@ -1543,6 +1725,7 @@ impl WorkerRuntime {
                     recovered_exp_ids: Vec::new(),
                     audit_summary,
                     summary: None,
+                    artifact_delta: None,
                 },
                 degraded,
             ));
@@ -1553,6 +1736,11 @@ impl WorkerRuntime {
             .wait_for_experiment_for_duration(&created.exp_id, wait_dur)
             .await?;
         let attach_inline = final_rec.status.is_terminal();
+        let artifact_delta = if final_rec.status.is_terminal() {
+            self.artifact_delta_for(&final_rec.exp_id)
+        } else {
+            None
+        };
         let mut outer = ExpControlData {
             action: ControlAction::Retry,
             exp_id: Some(original.exp_id),
@@ -1567,6 +1755,7 @@ impl WorkerRuntime {
                 audit_summary
             },
             summary: None,
+            artifact_delta,
         };
         if attach_inline {
             let budget = compute_inline_summary_budget(&outer);
@@ -1642,6 +1831,64 @@ impl WorkerRuntime {
             Some(ParsedLogCursor::AfterSeqChunk { seq, .. }) => (seq.checked_sub(1), 3u32),
         };
         let compression = self.store.log_compression_stats(&input.exp_id)?;
+
+        if input.mode == LogQueryMode::Artifacts {
+            let trimmed_query = input
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|query| !query.is_empty());
+            let artifacts = match trimmed_query {
+                Some(query) => {
+                    let workspace_id = &self.config.workspace.workspace_id;
+                    let max_scan =
+                        u32::try_from(snapshot::MAX_PERSISTED_ARTIFACTS).unwrap_or(MAX_LOG_LIMIT);
+                    let hits =
+                        self.store
+                            .search_run_artifacts_fts(workspace_id, query, max_scan)?;
+                    let owned = self.store.list_run_artifacts(&input.exp_id, max_scan)?;
+                    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+                    let mut seen = HashSet::new();
+                    let mut filtered = Vec::new();
+                    for hit in hits {
+                        if !owned.iter().any(|candidate| candidate == &hit) {
+                            continue;
+                        }
+                        if !seen.insert((hit.path_rel.clone(), hit.change_kind)) {
+                            continue;
+                        }
+                        filtered.push(hit);
+                        if filtered.len() >= limit_usize {
+                            break;
+                        }
+                    }
+                    filtered
+                }
+                None => self.store.list_run_artifacts(&input.exp_id, limit)?,
+            };
+            let rel = snapshot::snapshot_rel_path(&input.exp_id, SnapshotPhase::Post);
+            let artifact_ref = if self.config.workspace_root.join(&rel).is_file() {
+                ArtifactRef::new(&rel).ok()
+            } else {
+                None
+            };
+            let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+            return Ok(LogQueryOutcome {
+                data: LogAndMetricsData {
+                    exp_id: input.exp_id,
+                    mode: input.mode,
+                    compression,
+                    log_lines: Vec::new(),
+                    metrics: Vec::new(),
+                    anomalies_detected: 0,
+                    artifact_ref,
+                    artifacts,
+                },
+                page_meta: None,
+                fetched_chunks: Vec::new(),
+                max_items,
+            });
+        }
 
         if input.mode == LogQueryMode::Summary {
             let chunk_scan_limit = limit.max(SUMMARY_CHUNK_SCAN_MIN_LIMIT);
@@ -1722,6 +1969,7 @@ impl WorkerRuntime {
                     metrics: assembled.metrics,
                     anomalies_detected: assembled.anomalies_detected,
                     artifact_ref,
+                    artifacts: Vec::new(),
                 },
                 page_meta: None,
                 fetched_chunks: Vec::new(),
@@ -1730,7 +1978,7 @@ impl WorkerRuntime {
         }
 
         let (fetched_chunks, metric_records) = match input.mode {
-            LogQueryMode::Summary => (Vec::new(), Vec::new()),
+            LogQueryMode::Summary | LogQueryMode::Artifacts => (Vec::new(), Vec::new()),
             LogQueryMode::Search => {
                 let query = input
                     .query
@@ -1820,7 +2068,7 @@ impl WorkerRuntime {
                     })
                 })
             }
-            LogQueryMode::Summary | LogQueryMode::Metrics => None,
+            LogQueryMode::Summary | LogQueryMode::Metrics | LogQueryMode::Artifacts => None,
         };
         let metrics: Vec<MetricPointView> = metric_records
             .into_iter()
@@ -1836,7 +2084,7 @@ impl WorkerRuntime {
             .collect();
 
         let anomalies_detected = match input.mode {
-            LogQueryMode::Summary | LogQueryMode::Metrics => {
+            LogQueryMode::Summary | LogQueryMode::Metrics | LogQueryMode::Artifacts => {
                 metrics.iter().filter(|m| m.is_anomaly).count()
             }
             LogQueryMode::Search | LogQueryMode::Tail => self
@@ -1860,6 +2108,7 @@ impl WorkerRuntime {
                 metrics,
                 anomalies_detected,
                 artifact_ref,
+                artifacts: Vec::new(),
             },
             page_meta,
             fetched_chunks,
@@ -2017,6 +2266,8 @@ impl WorkerRuntime {
         let clock = Arc::clone(&self.clock);
         let config = self.config.clone();
         let active_tasks = Arc::clone(&self.active_tasks);
+        let artifact_captures = Arc::clone(&self.artifact_captures);
+        let artifact_deltas = Arc::clone(&self.artifact_deltas);
 
         tokio::spawn(async move {
             let _cleanup = ActiveTaskCleanup {
@@ -2027,6 +2278,16 @@ impl WorkerRuntime {
             };
 
             if cancel_token.is_cancelled() {
+                let now_ms = clock.now_epoch_ms();
+                finalize_artifact_capture(
+                    &store,
+                    &config.workspace_root,
+                    &artifact_captures,
+                    &artifact_deltas,
+                    &record.exp_id,
+                    now_ms,
+                )
+                .await;
                 let _ = store.transition_status(&StatusTransition {
                     exp_id: record.exp_id.clone(),
                     expected_from: ExperimentStatus::Queued,
@@ -2034,7 +2295,7 @@ impl WorkerRuntime {
                     reason: "cancelled_before_start".to_owned(),
                     exit_code: None,
                     os_pid: None,
-                    now_ms: clock.now_epoch_ms(),
+                    now_ms,
                 });
                 return;
             }
@@ -2049,6 +2310,8 @@ impl WorkerRuntime {
                 now_ms: clock.now_epoch_ms(),
             };
             if store.transition_status(&start_transition).is_err() {
+                let mut guard = lock_unpoisoned(&artifact_captures);
+                guard.remove(&record.exp_id);
                 return;
             }
 
@@ -2205,6 +2468,16 @@ impl WorkerRuntime {
                 }
             };
 
+            let now_ms = clock.now_epoch_ms();
+            finalize_artifact_capture(
+                &store,
+                &config.workspace_root,
+                &artifact_captures,
+                &artifact_deltas,
+                &record.exp_id,
+                now_ms,
+            )
+            .await;
             let _ = store.transition_status(&StatusTransition {
                 exp_id: record.exp_id.clone(),
                 expected_from: ExperimentStatus::Running,
@@ -2212,7 +2485,7 @@ impl WorkerRuntime {
                 reason,
                 exit_code,
                 os_pid,
-                now_ms: clock.now_epoch_ms(),
+                now_ms,
             });
         });
     }
@@ -2249,6 +2522,56 @@ impl WorkerRuntime {
             fallback_ms
         }
     }
+}
+
+async fn finalize_artifact_capture(
+    store: &Arc<dyn ExperimentStore>,
+    workspace_root: &Path,
+    artifact_captures: &Arc<Mutex<HashMap<ExperimentId, PendingArtifactCapture>>>,
+    artifact_deltas: &Arc<Mutex<ArtifactDeltaCache>>,
+    exp_id: &ExperimentId,
+    now_ms: i64,
+) {
+    let pending = {
+        let mut guard = lock_unpoisoned(artifact_captures);
+        guard.remove(exp_id)
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    let store_for_task = Arc::clone(store);
+    let root = workspace_root.to_path_buf();
+    let exp_for_task = exp_id.clone();
+    let delta = match tokio::task::spawn_blocking(move || {
+        let post = snapshot::walk_workspace(&root, &pending.spec);
+        let _ = snapshot::persist_snapshot(&root, &exp_for_task, SnapshotPhase::Post, &post);
+        let inline_limit = snapshot::inline_delta_limit(&pending.spec);
+        let computed = snapshot::compute_artifact_delta(
+            &root,
+            &exp_for_task,
+            &pending.pre,
+            &post,
+            inline_limit,
+        );
+        if !computed.persisted_entries.is_empty() {
+            let _ = store_for_task.record_run_artifacts(
+                &exp_for_task,
+                &computed.persisted_entries,
+                now_ms,
+            );
+        }
+        computed.delta
+    })
+    .await
+    {
+        Ok(delta) => delta,
+        Err(_) => return,
+    };
+    if delta.entries.is_empty() && !delta.walk_truncated {
+        return;
+    }
+    let mut guard = lock_unpoisoned(artifact_deltas);
+    guard.insert(exp_id.clone(), delta);
 }
 
 struct LogQueryOutcome {

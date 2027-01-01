@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::artifacts::{ArtifactDelta, ArtifactEntry, CaptureArtifactsSpec};
 use crate::audit::{AuditSummary, AuditorStatus};
 use crate::constants::MAX_WAIT_SECS;
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome, truncate_utf8_bytes};
@@ -57,6 +58,8 @@ pub struct WorkspaceStatusInput {
     pub recent_limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_runtime_env: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_artifacts_tree: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,11 +72,31 @@ pub struct WorkspaceStatusData {
     pub recent_experiments: Vec<ExperimentBrief>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_env: Option<RuntimeEnvSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_tree: Option<Vec<ArtifactEntry>>,
 }
 
 impl EnvelopeShrinkable for WorkspaceStatusData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
         if self.recent_experiments.pop().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
+        }
+        if let Some(tree) = self.artifacts_tree.as_mut() {
+            if tree.pop().is_some() {
+                if tree.is_empty() {
+                    self.artifacts_tree = None;
+                }
+                return Some(ShrinkOutcome {
+                    omitted_delta: 1,
+                    next_cursor: None,
+                    artifact_ref: None,
+                });
+            }
+            self.artifacts_tree = None;
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
                 next_cursor: None,
@@ -104,6 +127,17 @@ pub struct ExpSubmitInput {
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_artifacts: Option<CaptureArtifactsSpec>,
+}
+
+impl ExpSubmitInput {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(spec) = &self.capture_artifacts {
+            spec.validate()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -117,6 +151,8 @@ pub struct ExpSubmitData {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<LogAndMetricsData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_delta: Option<ArtifactDelta>,
     pub next_hint: String,
 }
 
@@ -128,6 +164,9 @@ impl EnvelopeShrinkable for ExpSubmitData {
         if let Some(summary) = self.audit_summary.as_mut()
             && let Some(outcome) = shrink_audit_summary(summary)
         {
+            return Some(outcome);
+        }
+        if let Some(outcome) = shrink_artifact_delta(&mut self.artifact_delta) {
             return Some(outcome);
         }
         if self.next_hint.len() > 80 {
@@ -145,6 +184,15 @@ impl EnvelopeShrinkable for ExpSubmitData {
         self.summary
             .as_ref()
             .and_then(|summary| summary.artifact_ref.clone())
+            .or_else(|| {
+                self.artifact_delta.as_ref().and_then(|delta| {
+                    ArtifactRef::new(format!(
+                        ".siftrun/snapshots/{}.post.tsv",
+                        delta.exp_id.as_str()
+                    ))
+                    .ok()
+                })
+            })
     }
 }
 
@@ -185,11 +233,16 @@ pub struct ExpControlData {
     pub audit_summary: Option<AuditSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<LogAndMetricsData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_delta: Option<ArtifactDelta>,
 }
 
 impl EnvelopeShrinkable for ExpControlData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
         if let Some(outcome) = shrink_inline_summary(&mut self.summary) {
+            return Some(outcome);
+        }
+        if let Some(outcome) = shrink_artifact_delta(&mut self.artifact_delta) {
             return Some(outcome);
         }
         if self.recovered_exp_ids.pop().is_some() {
@@ -209,6 +262,15 @@ impl EnvelopeShrinkable for ExpControlData {
         self.summary
             .as_ref()
             .and_then(|summary| summary.artifact_ref.clone())
+            .or_else(|| {
+                self.artifact_delta.as_ref().and_then(|delta| {
+                    ArtifactRef::new(format!(
+                        ".siftrun/snapshots/{}.post.tsv",
+                        delta.exp_id.as_str()
+                    ))
+                    .ok()
+                })
+            })
     }
 }
 
@@ -219,6 +281,7 @@ pub enum LogQueryMode {
     Search,
     Tail,
     Metrics,
+    Artifacts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -242,6 +305,8 @@ pub struct LogAndMetricsData {
     pub anomalies_detected: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_ref: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactEntry>,
 }
 
 impl EnvelopeShrinkable for LogAndMetricsData {
@@ -265,6 +330,25 @@ impl EnvelopeShrinkable for LogAndMetricsData {
                 artifact_ref: self.artifact_ref.clone(),
             });
         }
+        if let Some(entry) = self
+            .artifacts
+            .iter_mut()
+            .find(|entry| entry.text_excerpt.is_some())
+        {
+            entry.text_excerpt = None;
+            return Some(ShrinkOutcome {
+                omitted_delta: 0,
+                next_cursor: None,
+                artifact_ref: self.artifact_ref.clone(),
+            });
+        }
+        if self.artifacts.pop().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: self.artifact_ref.clone(),
+            });
+        }
         None
     }
 
@@ -280,6 +364,31 @@ fn shrink_inline_summary(summary: &mut Option<LogAndMetricsData>) -> Option<Shri
         }
         let artifact_ref = inner.artifact_ref.clone();
         *summary = None;
+        return Some(ShrinkOutcome {
+            omitted_delta: 1,
+            next_cursor: None,
+            artifact_ref,
+        });
+    }
+    None
+}
+
+fn shrink_artifact_delta(delta: &mut Option<ArtifactDelta>) -> Option<ShrinkOutcome> {
+    if let Some(inner) = delta.as_mut() {
+        let artifact_ref = ArtifactRef::new(format!(
+            ".siftrun/snapshots/{}.post.tsv",
+            inner.exp_id.as_str()
+        ))
+        .ok();
+        if inner.entries.pop().is_some() {
+            inner.omitted_entries = inner.omitted_entries.saturating_add(1);
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref,
+            });
+        }
+        *delta = None;
         return Some(ShrinkOutcome {
             omitted_delta: 1,
             next_cursor: None,
