@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::artifacts::{ArtifactEntry, ReproBookmark};
 use crate::audit::AuditSummary;
 use crate::constants::SQLITE_SCHEMA_VERSION;
 use crate::error::CoreError;
@@ -230,4 +231,42 @@ pub trait ExperimentStore: Send + Sync {
     ) -> Result<Vec<ExperimentId>, CoreError>;
 
     fn workspace_counts(&self, workspace_id: &WorkspaceId) -> Result<StatusCounts, CoreError>;
+
+    fn record_run_artifacts(
+        &self,
+        _exp_id: &ExperimentId,
+        _entries: &[ArtifactEntry],
+        _now_ms: i64,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn list_run_artifacts(
+        &self,
+        _exp_id: &ExperimentId,
+        _limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn search_run_artifacts_fts(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn upsert_repro_bookmark(&self, _bookmark: &ReproBookmark) -> Result<i64, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn list_repro_bookmarks(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _limit: u32,
+    ) -> Result<Vec<ReproBookmark>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
 }

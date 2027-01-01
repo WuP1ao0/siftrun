@@ -1,28 +1,40 @@
+pub mod artifacts;
 pub mod audit;
+pub mod brief;
 pub mod clock;
 pub mod config;
 pub mod constants;
 pub mod envelope;
 pub mod error;
 pub mod exec;
+pub mod hash;
 pub mod ids;
 pub mod log;
 pub mod status;
 pub mod store;
 pub mod tools;
 
+pub use artifacts::{
+    ArtifactChangeKind, ArtifactDelta, ArtifactEntry, CaptureArtifactsSpec, ReproBookmark,
+    ReproBookmarkKind,
+};
 pub use audit::{
     AuditFinding, AuditMode, AuditRequest, AuditSeverity, AuditSummary, AuditVerdict,
     AuditorStatus, PaperAuditor,
+};
+pub use brief::{
+    BriefArtifact, BriefClaim, BriefFailure, BriefRun, ReproBrief, shrink_repro_brief_to_budget,
 };
 pub use clock::{Clock, SystemClock};
 pub use config::{SshProfileConfig, WorkspaceConfig};
 pub use constants::{
     AUDIT_SUMMARY_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION, DEFAULT_LOG_LIMIT, DEFAULT_RECENT_LIMIT,
-    DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE,
-    MAX_ENV_ENTRIES, MAX_ENV_ENTRY_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES,
-    MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN, MAX_REASON_LEN, MAX_RECENT_LIMIT, MAX_TIMEOUT_SECS,
-    MAX_WAIT_SECS, SAFE_RPC_WAIT_SECS, SQLITE_SCHEMA_VERSION,
+    DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, MAX_ARTIFACT_DELTA_ENTRIES, MAX_ARTIFACT_EXCERPT_BYTES,
+    MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE, MAX_ENV_ENTRIES, MAX_ENV_ENTRY_BYTES,
+    MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES, MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN,
+    MAX_REASON_LEN, MAX_RECENT_LIMIT, MAX_REPRO_BRIEF_BYTES, MAX_SNAPSHOT_FILE_BYTES,
+    MAX_TIMEOUT_SECS, MAX_WAIT_SECS, MAX_WORKSPACE_WALK_DEPTH, MAX_WORKSPACE_WALK_ENTRIES,
+    SAFE_RPC_WAIT_SECS, SQLITE_SCHEMA_VERSION,
 };
 pub use envelope::{
     BoundedJson, EnvelopeShrinkable, EnvelopeStatus, ResponseEnvelope, ShrinkOutcome,
@@ -33,6 +45,7 @@ pub use exec::{
     CancelFuture, CancelToken, CommandExecutor, ExecOutcome, ExecRequest, ExecTargetKind,
     ExecTargetSpec, ExecTermination, LogStream, LogStreamSink,
 };
+pub use hash::{Sha256, sha256_hex};
 pub use ids::{
     ArtifactRef, ExperimentId, RequestId, WorkspaceId, validate_env_map, validate_experiment_name,
     validate_relative_path, validate_timeout_secs,
