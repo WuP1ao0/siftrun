@@ -1,0 +1,191 @@
+name: siftrun-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: siftrun-mcp-linux-x86_64
+            ext: ""
+          - id: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            asset: siftrun-mcp-macos-arm64
+            ext: ""
+          - id: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: siftrun-mcp-windows-x86_64.exe
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.id }}
+      - name: Run tests
+        run: cargo test --locked
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --locked -p siftrun-mcp --target ${{ matrix.target }}
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ matrix.asset }}"
+          ID="${{ matrix.id }}"
+          EXT="${{ matrix.ext }}"
+          TARGET="${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${TARGET}/release/siftrun-mcp${EXT}" "dist/${ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            HASH="$(sha256sum "dist/${ASSET}" | awk '{print $1}')"
+          else
+            HASH="$(shasum -a 256 "dist/${ASSET}" | awk '{print $1}')"
+          fi
+          printf '%s  %s\n' "$HASH" "$ASSET" > "dist/SHA256SUMS-${ID}.txt"
+          PYTHON_BIN=""
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON_BIN="python3"
+          elif command -v python >/dev/null 2>&1; then
+            PYTHON_BIN="python"
+          else
+            echo "python3 or python is required to generate third-party license inventory" >&2
+            exit 1
+          fi
+          "$PYTHON_BIN" - > "dist/THIRD_PARTY_LICENSES-${ID}.txt" <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--locked"],
+              text=True,
+          )
+          meta = json.loads(raw)
+          workspace_ids = set(meta.get("workspace_members", []))
+          packages = [pkg for pkg in meta.get("packages", []) if pkg.get("id") not in workspace_ids]
+          packages.sort(key=lambda pkg: ((pkg.get("name") or "").lower(), pkg.get("version") or ""))
+          if not packages:
+              sys.stderr.write("no third-party crates found in cargo metadata\n")
+              sys.exit(1)
+          print("# name\tversion\tlicense\trepository")
+          for pkg in packages:
+              name = pkg.get("name") or "unknown"
+              version = pkg.get("version") or "unknown"
+              license_id = pkg.get("license") or "UNKNOWN"
+              repository = pkg.get("repository") or pkg.get("homepage") or "UNKNOWN"
+              print(f"{name}\t{version}\t{license_id}\t{repository}")
+          PY
+          cat "dist/SHA256SUMS-${ID}.txt"
+          cat "dist/THIRD_PARTY_LICENSES-${ID}.txt"
+      - name: Self-check release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="dist/${{ matrix.asset }}"
+          "$BIN" --version > version.out
+          if [ -s version.out ]; then
+            echo "version wrote unexpected stdout bytes" >&2
+            exit 1
+          fi
+          "$BIN" doctor > doctor.out
+          if [ -s doctor.out ]; then
+            echo "doctor wrote unexpected stdout bytes" >&2
+            exit 1
+          fi
+          rm -f version.out doctor.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: siftrun-${{ matrix.id }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Merge release metadata and verify checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          cat SHA256SUMS-*.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          if [ ! -s SHA256SUMS.txt ]; then
+            echo "SHA256SUMS.txt is empty" >&2
+            exit 1
+          fi
+          rm -f SHA256SUMS-*.txt
+          cat THIRD_PARTY_LICENSES-*.txt | LC_ALL=C sort -u > THIRD_PARTY_LICENSES.txt
+          if [ ! -s THIRD_PARTY_LICENSES.txt ]; then
+            echo "THIRD_PARTY_LICENSES.txt is empty" >&2
+            exit 1
+          fi
+          rm -f THIRD_PARTY_LICENSES-*.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/siftrun-mcp-linux-x86_64
+            dist/siftrun-mcp-macos-arm64
+            dist/siftrun-mcp-windows-x86_64.exe
+            dist/SHA256SUMS.txt
+            dist/THIRD_PARTY_LICENSES.txt
+          body: |
+            ## Install
+
+            Windows (PowerShell):
+            ```powershell
+            irm https://raw.githubusercontent.com/WuP1ao0/siftrun/main/scripts/install.ps1 | iex
+            ```
+
+            macOS:
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/WuP1ao0/siftrun/main/scripts/install.sh | sh
+            ```
+
+            Linux:
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/WuP1ao0/siftrun/main/scripts/install.sh | sh
+            ```
+
+            ## Verify SHA-256
+
+            ```sh
+            curl -fsSLO https://github.com/WuP1ao0/siftrun/releases/download/${{ github.ref_name }}/SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            ```
+
+            On macOS use `shasum -a 256 -c SHA256SUMS.txt`.
+            On Windows use `(Get-FileHash .\siftrun-mcp-windows-x86_64.exe -Algorithm SHA256).Hash`.
