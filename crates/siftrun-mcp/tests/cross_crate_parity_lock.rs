@@ -3316,6 +3316,7 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                     run_audit: Some(false),
                     idempotency_key: None,
                     wait_secs: None,
+                    capture_artifacts: None,
                 },
             )
             .await;
@@ -3382,6 +3383,7 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                     run_audit: Some(false),
                     idempotency_key: None,
                     wait_secs: None,
+                    capture_artifacts: None,
                 },
             )
             .await;
@@ -5887,4 +5889,56 @@ fn c31_gpu_hf_429_kb_fatals_differential_parity_lock() -> Result<(), Box<dyn Err
         },
     ];
     assert_c31_fatal_parity_batch("c31_gpu_hf_429_kb", 104_000, &positives, &negatives)
+}
+
+#[test]
+fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<dyn Error>> {
+    let tools = siftrun_mcp::schema::build_tool_catalog()?;
+    assert_eq!(tools.len(), 4);
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "workspace_status",
+            "exp_submit",
+            "exp_control",
+            "log_and_metrics",
+        ]
+    );
+    let serialized = serde_json::to_string(&rmcp::model::ListToolsResult::with_all_items(tools))?;
+    assert!(
+        serialized.len() <= siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES,
+        "tools/list serialized bytes {} exceeded {}B",
+        serialized.len(),
+        siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES
+    );
+    assert_eq!(siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES, 4_400);
+    assert!(serialized.contains("include_artifacts_tree"));
+    assert!(serialized.contains("capture_artifacts"));
+    assert!(serialized.contains("artifacts"));
+    assert!(!serialized.contains("$defs"));
+    let mode: LogQueryMode = serde_json::from_str("\"artifacts\"")?;
+    assert_eq!(mode, LogQueryMode::Artifacts);
+    let mut submit = ExpSubmitInput {
+        name: "phase_a_parity".to_owned(),
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: None,
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: None,
+        run_audit: Some(false),
+        idempotency_key: None,
+        wait_secs: None,
+        capture_artifacts: Some(siftrun_core::CaptureArtifactsSpec {
+            globs: vec!["**/*.json".to_owned()],
+            max_entries: Some(8),
+        }),
+    };
+    submit.validate()?;
+    submit.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
+        globs: vec![String::new()],
+        max_entries: None,
+    });
+    assert!(submit.validate().is_err());
+    Ok(())
 }
