@@ -543,9 +543,9 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
         }
 
         if !feats.has_eq_or_colon {
-            if !is_system_error_kv_skip_line(trimmed)
-                && !(feats.has_percent && is_incomplete_progress_bar_line(trimmed))
-            {
+            let skip_banner = is_system_error_kv_skip_line(trimmed)
+                || (feats.has_percent && is_incomplete_progress_bar_line(trimmed));
+            if !skip_banner {
                 let ep = if feats.has_lbracket {
                     parse_bracketed_coords(trimmed)
                         .epoch
@@ -2133,7 +2133,7 @@ fn try_extract_fairseq_pipe_line(
     }
 
     let has_coord = line_epoch.is_some() || line_step.is_some();
-    if raw_pairs.len() < 2 && !(has_coord && !raw_pairs.is_empty()) {
+    if raw_pairs.is_empty() || (raw_pairs.len() < 2 && !has_coord) {
         return None;
     }
 
@@ -4443,7 +4443,7 @@ fn is_valid_wrapper_metadata_kwarg(kwarg: &str) -> bool {
     if key_bytes.is_empty() || key_bytes.len() > 32 || val.is_empty() {
         return false;
     }
-    if !(key_bytes[0].is_ascii_alphabetic() || key_bytes[0] == b'_') {
+    if !key_bytes[0].is_ascii_alphabetic() && key_bytes[0] != b'_' {
         return false;
     }
     if !key_bytes
@@ -4562,7 +4562,7 @@ fn match_bare_nonfinite_at(input: &str, idx: usize) -> Option<(&'static str, usi
         if rest.starts_with(pat) {
             let after_idx = idx + pat.len();
             let boundary_ok = after_idx == bytes.len()
-                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
             if boundary_ok {
                 return Some((repl, pat.len()));
             }
