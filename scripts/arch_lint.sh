@@ -2869,6 +2869,1730 @@ def run_sr014_self_test() -> int:
     return 0
 
 
+def strip_rust_comments_literals(source: str) -> str:
+    out: list[str] = []
+    n = len(source)
+    i = 0
+
+    def append_stripped(start: int, end: int) -> None:
+        for idx in range(start, end):
+            out.append("\n" if source[idx] == "\n" else " ")
+
+    def find_quoted_end(quote_pos: int) -> int:
+        k = quote_pos + 1
+        while k < n:
+            c = source[k]
+            if c == "\\":
+                k += 2
+                continue
+            if c == '"':
+                return k + 1
+            k += 1
+        return n
+
+    def find_char_end(quote_pos: int) -> int | None:
+        k = quote_pos + 1
+        if k >= n:
+            return None
+        if source[k] == "\\":
+            k += 1
+            if k >= n:
+                return None
+            esc = source[k]
+            k += 1
+            if esc == "u" and k < n and source[k] == "{":
+                close = source.find("}", k)
+                if close < 0:
+                    return None
+                k = close + 1
+            elif esc == "x":
+                k += 2
+        else:
+            if source[k] in ("'", "\n", "\r"):
+                return None
+            k += 1
+        if k < n and source[k] == "'":
+            return k + 1
+        return None
+
+    def strip_raw_string(start: int, prefix_len: int) -> int | None:
+        j = start + prefix_len
+        hashes = 0
+        while j < n and source[j] == "#":
+            hashes += 1
+            j += 1
+        if j >= n or source[j] != '"':
+            return None
+        end_delim = '"' + ("#" * hashes)
+        k = j + 1
+        end = n
+        while k < n:
+            if source.startswith(end_delim, k):
+                end = k + len(end_delim)
+                break
+            k += 1
+        append_stripped(start, end)
+        return end
+
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            start = i
+            while i < n and source[i] != "\n":
+                i += 1
+            append_stripped(start, i)
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            start = i
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            append_stripped(start, i)
+            continue
+
+        prev_is_ident = i > 0 and is_ident_char(source[i - 1])
+        if not prev_is_ident and ch in ("r", "b", "c"):
+            if ch in ("b", "c"):
+                prefix = "b" if ch == "b" else "c"
+                raw_prefix = prefix + "r"
+                if source.startswith(raw_prefix, i):
+                    end = strip_raw_string(i, len(raw_prefix))
+                    if end is not None:
+                        i = end
+                        continue
+            if ch == "r":
+                end = strip_raw_string(i, 1)
+                if end is not None:
+                    i = end
+                    continue
+            if source.startswith(('b"', 'c"'), i):
+                start = i
+                end = find_quoted_end(i + 1)
+                append_stripped(start, end)
+                i = end
+                continue
+            if source.startswith("b'", i):
+                end = find_char_end(i + 1)
+                if end is not None:
+                    append_stripped(i, end)
+                    i = end
+                    continue
+        if ch == '"':
+            start = i
+            end = find_quoted_end(i)
+            append_stripped(start, end)
+            i = end
+            continue
+        if ch == "'":
+            end = find_char_end(i)
+            if end is not None:
+                append_stripped(i, end)
+                i = end
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def rust_production_source(raw: str) -> str:
+    return strip_cfg_test_blocks(strip_rust_comments_literals(raw))
+
+
+def match_brace_pairs(code: str) -> dict[int, int]:
+    stack: list[int] = []
+    pairs: dict[int, int] = {}
+    for idx, ch in enumerate(code):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            open_idx = stack.pop()
+            pairs[open_idx] = idx
+    return pairs
+
+
+def brace_header_before(code: str, open_pos: int) -> str:
+    idx = open_pos - 1
+    while idx >= 0 and code[idx] not in ";{}":
+        idx -= 1
+    return code[idx + 1 : open_pos]
+
+
+def enclosing_block_headers(
+    code: str, pos: int, pairs: dict[int, int] | None = None
+) -> list[str]:
+    if pairs is None:
+        pairs = match_brace_pairs(code)
+    opens = sorted(o for o, c in pairs.items() if o < pos < c)
+    return [brace_header_before(code, o) for o in opens]
+
+
+def condition_binds_some_fingerprint(cond: str) -> bool:
+    for match in re.finditer(r"\bSome\s*\(", cond):
+        paren_pos = cond.find("(", match.start())
+        block = extract_balanced_block(cond, paren_pos, "(", ")")
+        if block is None:
+            continue
+        idx = block[1]
+        while idx < len(cond) and cond[idx].isspace():
+            idx += 1
+        if idx >= len(cond) or cond[idx] != "=":
+            continue
+        if idx + 1 < len(cond) and cond[idx + 1] == "=":
+            continue
+        rest = cond[idx + 1 :].lstrip()
+        if rest.startswith("&"):
+            rest = rest[1:].lstrip()
+        if re.match(r"fingerprint\b", rest):
+            return True
+    return False
+
+
+def condition_excludes_unavailable(cond: str) -> bool:
+    if re.search(r"!=\s*AuditVerdict\s*::\s*Unavailable\b", cond):
+        return True
+    if re.search(r"AuditVerdict\s*::\s*Unavailable\s*!=", cond):
+        return True
+    for match in re.finditer(r"!\s*matches!\s*\(", cond):
+        paren_pos = cond.find("(", match.start())
+        block = extract_balanced_block(cond, paren_pos, "(", ")")
+        if block is not None and re.search(r"AuditVerdict\s*::\s*Unavailable", block[0]):
+            return True
+    return False
+
+
+def strip_outer_parens(text: str) -> str:
+    stripped = text.strip()
+    while stripped.startswith("(") and stripped.endswith(")"):
+        block = extract_balanced_block(stripped, 0, "(", ")")
+        if block is None or block[1] != len(stripped):
+            break
+        stripped = block[0][1:-1].strip()
+    return stripped
+
+
+def split_top_level_bool(expr: str, op: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    paren = 0
+    bracket = 0
+    brace = 0
+    idx = 0
+    n = len(expr)
+    while idx < n:
+        ch = expr[idx]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif (
+            paren == 0
+            and bracket == 0
+            and brace == 0
+            and expr.startswith(op, idx)
+        ):
+            parts.append(expr[start:idx])
+            idx += len(op)
+            start = idx
+            continue
+        idx += 1
+    parts.append(expr[start:])
+    return parts
+
+
+def flatten_conjunction(expr: str) -> list[str] | None:
+    stripped = strip_outer_parens(expr)
+    if not stripped:
+        return []
+    if "||" in stripped:
+        return None
+    parts = split_top_level_bool(stripped, "&&")
+    if len(parts) > 1:
+        leaves: list[str] = []
+        for part in parts:
+            sub = flatten_conjunction(part)
+            if sub is None:
+                return None
+            leaves.extend(sub)
+        return leaves
+    return [stripped]
+
+
+def condition_text_from_header(header: str) -> str:
+    matches = list(re.finditer(r"\bif\b", header))
+    if matches:
+        return header[matches[-1].end() :].strip()
+    return header.strip()
+
+
+def cache_hit_condition_is_conjunctive(cond: str) -> tuple[bool, bool, bool]:
+    leaves = flatten_conjunction(cond)
+    if leaves is None:
+        return False, False, False
+    dir_re = re.compile(
+        r"\bcached\s*\.\s*audit_dir\s*==\s*audit_dir\b|\baudit_dir\s*==\s*cached\s*\.\s*audit_dir\b"
+    )
+    fp_re = re.compile(
+        r"\bcached\s*\.\s*fingerprint\s*==\s*fp_hash\b|\bfp_hash\s*==\s*cached\s*\.\s*fingerprint\b"
+    )
+    has_dir = False
+    has_fp = False
+    for leaf in leaves:
+        plain = strip_outer_parens(leaf)
+        if re.match(r"^!\s*", plain):
+            continue
+        if dir_re.search(plain):
+            has_dir = True
+        if fp_re.search(plain):
+            has_fp = True
+    return leaves is not None, has_dir, has_fp
+
+
+def audit_cache_write_positions(body: str) -> list[int]:
+    guard_vars: set[str] = set()
+    for match in re.finditer(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*lock_unpoisoned\s*\(\s*&self\s*\.\s*audit_cache\s*\)",
+        body,
+    ):
+        guard_vars.add(match.group(1))
+    for match in re.finditer(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*self\s*\.\s*audit_cache\s*\.\s*lock\s*\(",
+        body,
+    ):
+        guard_vars.add(match.group(1))
+    for match in re.finditer(
+        r"\b(?:if\s+let|while\s+let|let)\s+Ok\s*\(\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=\s*(?:self\s*\.\s*audit_cache\s*\.\s*lock\s*\(|lock_unpoisoned\s*\(\s*&self\s*\.\s*audit_cache\s*\))",
+        body,
+    ):
+        guard_vars.add(match.group(1))
+    for match in re.finditer(
+        r"\bmatch\s+(?:self\s*\.\s*audit_cache\s*\.\s*lock\s*\([^)]*\)|lock_unpoisoned\s*\(\s*&self\s*\.\s*audit_cache\s*\))\s*\{",
+        body,
+    ):
+        block = extract_balanced_block(body, match.end() - 1, "{", "}")
+        if block is not None:
+            for arm in re.finditer(
+                r"\bOk\s*\(\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=>",
+                block[0],
+            ):
+                guard_vars.add(arm.group(1))
+    positions: list[int] = []
+    mutation_methods = r"(?:replace|insert|get_or_insert|get_or_insert_with|get_or_insert_default|entry|get_mut)"
+    for var in sorted(guard_vars):
+        for match in re.finditer(rf"\*\s*{re.escape(var)}\s*=", body):
+            positions.append(match.start())
+        for match in re.finditer(
+            rf"\b{re.escape(var)}\s*\.\s*{mutation_methods}\s*\(", body
+        ):
+            positions.append(match.start())
+    for match in re.finditer(r"self\s*\.\s*audit_cache\s*=", body):
+        positions.append(match.start())
+    for match in re.finditer(
+        rf"self\s*\.\s*audit_cache\s*\.\s*{mutation_methods}\s*\(", body
+    ):
+        positions.append(match.start())
+    receiver = r"(?:lock_unpoisoned\s*\(\s*&self\s*\.\s*audit_cache\s*\)|self\s*\.\s*audit_cache(?:\s*\.\s*lock\s*\([^)]*\)(?:\s*\.\s*(?:unwrap|expect)\s*\([^)]*\))?)?)"
+    for match in re.finditer(
+        rf"{receiver}\s*\.\s*{mutation_methods}\s*\(", body
+    ):
+        positions.append(match.start())
+    for match in re.finditer(
+        r"\*\s*(?:lock_unpoisoned\s*\(\s*&self\s*\.\s*audit_cache\s*\)|self\s*\.\s*audit_cache\s*\.\s*lock\s*\([^)]*\)(?:\s*\.\s*(?:unwrap|expect)\s*\([^)]*\))?)\s*=",
+        body,
+    ):
+        positions.append(match.start())
+    for match in re.finditer(
+        r"lock_unpoisoned\s*\(\s*&self\s*\.\s*audit_cache\s*\)\s*=", body
+    ):
+        positions.append(match.start())
+    return sorted(set(positions))
+
+
+def check_sr015_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    runtime_path = root / "crates" / "siftrun-worker" / "src" / "runtime.rs"
+    if not runtime_path.is_file():
+        return [
+            "[FAIL] SR015 crates/siftrun-worker/src/runtime.rs: missing runtime.rs"
+        ]
+    prod = rust_production_source(runtime_path.read_text(encoding="utf-8"))
+    fn_res = extract_fn_body(prod, "evaluate_pre_exec_audit_cached")
+    if fn_res is None:
+        return [
+            "[FAIL] SR015 crates/siftrun-worker/src/runtime.rs: missing production fn evaluate_pre_exec_audit_cached"
+        ]
+    fn_start, fn_body = fn_res
+
+    if not re.search(r"\bcompute_workspace_source_fingerprint\s*\(", fn_body):
+        violations.append(
+            f"[FAIL] SR015.1 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, fn_start) + 1}: evaluate_pre_exec_audit_cached must call compute_workspace_source_fingerprint("
+        )
+    body_pairs = match_brace_pairs(fn_body)
+    cache_returns = [
+        match.start()
+        for match in re.finditer(
+            r"\breturn\s+Ok\s*\(\s*AuditEvaluation\b", fn_body
+        )
+    ]
+    if not cache_returns:
+        violations.append(
+            f"[FAIL] SR015.1 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, fn_start) + 1}: evaluate_pre_exec_audit_cached must return cached AuditEvaluation on cache hit"
+        )
+    for ret_pos in cache_returns:
+        headers = sorted(
+            (
+                (open_pos, brace_header_before(fn_body, open_pos))
+                for open_pos, close_pos in body_pairs.items()
+                if open_pos < ret_pos < close_pos
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        cache_condition = None
+        for _, header in headers:
+            cond = condition_text_from_header(header)
+            if ".audit_dir" in cond or ".fingerprint" in cond or "cached" in cond:
+                cache_condition = cond
+                break
+        ret_lineno = prod.count(chr(10), 0, fn_start + ret_pos) + 1
+        if cache_condition is None:
+            violations.append(
+                f"[FAIL] SR015.1 crates/siftrun-worker/src/runtime.rs:{ret_lineno}: evaluate_pre_exec_audit_cached cache hit is missing its guarding audit_dir and fingerprint condition"
+            )
+            continue
+        conj_ok, has_dir_match, has_fp_match = cache_hit_condition_is_conjunctive(
+            cache_condition
+        )
+        if not conj_ok:
+            violations.append(
+                f"[FAIL] SR015.1 crates/siftrun-worker/src/runtime.rs:{ret_lineno}: evaluate_pre_exec_audit_cached cache-hit condition must combine audit_dir and fingerprint comparisons with && conjuncts and no || disjunction"
+            )
+            continue
+        if not has_dir_match:
+            violations.append(
+                f"[FAIL] SR015.1 crates/siftrun-worker/src/runtime.rs:{ret_lineno}: evaluate_pre_exec_audit_cached cache-hit condition must compare cached.audit_dir == audit_dir"
+            )
+        if not has_fp_match:
+            violations.append(
+                f"[FAIL] SR015.1 crates/siftrun-worker/src/runtime.rs:{ret_lineno}: evaluate_pre_exec_audit_cached cache-hit condition must compare cached.fingerprint == fp_hash"
+            )
+
+    writes = audit_cache_write_positions(fn_body)
+    if not writes:
+        violations.append(
+            f"[FAIL] SR015.2 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, fn_start) + 1}: evaluate_pre_exec_audit_cached must write self.audit_cache under fingerprint and verdict guards"
+        )
+    else:
+        body_pairs = match_brace_pairs(fn_body)
+        for write_pos in writes:
+            headers = enclosing_block_headers(fn_body, write_pos, body_pairs)
+            has_some_guard = any(
+                condition_binds_some_fingerprint(header) for header in headers
+            )
+            has_unavailable_guard = any(
+                condition_excludes_unavailable(header) for header in headers
+            )
+            lineno = prod.count(chr(10), 0, fn_start + write_pos) + 1
+            if not has_some_guard:
+                violations.append(
+                    f"[FAIL] SR015.2 crates/siftrun-worker/src/runtime.rs:{lineno}: self.audit_cache write is not guarded by Some(...) fingerprint binding"
+                )
+            if not has_unavailable_guard:
+                violations.append(
+                    f"[FAIL] SR015.2 crates/siftrun-worker/src/runtime.rs:{lineno}: self.audit_cache write is not guarded against AuditVerdict::Unavailable"
+                )
+
+    clear_positions = [
+        match.start()
+        for match in re.finditer(
+            r"\bclear_last_emitted_audit_sig_for_dir\s*\(", fn_body
+        )
+    ]
+    body_pairs = match_brace_pairs(fn_body)
+    has_guarded_clear = False
+    for clear_pos in clear_positions:
+        headers = enclosing_block_headers(fn_body, clear_pos, body_pairs)
+        if any(
+            re.search(r"CoreError\s*::\s*AuditorUnavailable", header)
+            for header in headers
+        ):
+            has_guarded_clear = True
+            break
+    if not has_guarded_clear:
+        violations.append(
+            f"[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, fn_start) + 1}: evaluate_pre_exec_audit_cached must call clear_last_emitted_audit_sig_for_dir on CoreError::AuditorUnavailable"
+        )
+
+    signature_re = re.compile(r"==\s*Some\s*\(\s*signature\s*\)|Some\s*\(\s*signature\s*\)\s*==")
+    call_re = re.compile(r"\baudit_findings_signature\s*\(")
+    sync_fn = extract_fn_body(prod, "synchronize_emitted_audit_signature")
+    if sync_fn is None:
+        violations.append(
+            "[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs: missing production fn synchronize_emitted_audit_signature"
+        )
+    else:
+        sync_start, sync_body = sync_fn
+        if not (call_re.search(sync_body) and signature_re.search(sync_body)):
+            violations.append(
+                f"[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, sync_start) + 1}: synchronize_emitted_audit_signature must compare findings signatures to suppress redundant audit payloads"
+            )
+    status_fn = extract_fn_body(prod, "should_suppress_status_audit_summary")
+    if status_fn is None:
+        violations.append(
+            "[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs: missing production fn should_suppress_status_audit_summary"
+        )
+    else:
+        status_start, status_body = status_fn
+        if not (
+            call_re.search(status_body)
+            and signature_re.search(status_body)
+            and re.search(r"\breturn\s+true\s*;", status_body)
+        ):
+            violations.append(
+                f"[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, status_start) + 1}: should_suppress_status_audit_summary must suppress delivered findings signatures on exp_control status"
+            )
+    control_fn = extract_fn_body(prod, "control_experiment_inner")
+    if control_fn is None:
+        violations.append(
+            "[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs: missing production fn control_experiment_inner"
+        )
+    else:
+        control_start, control_body = control_fn
+        if not re.search(r"\bshould_suppress_status_audit_summary\s*\(", control_body):
+            violations.append(
+                f"[FAIL] SR015.3 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, control_start) + 1}: exp_control status path must invoke should_suppress_status_audit_summary"
+            )
+
+    lock_pattern = re.compile(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*self\s*\.\s*audit_inflight\s*\.\s*lock\s*\(\s*\)\s*\.\s*await\b"
+    )
+    lock_match = lock_pattern.search(fn_body)
+    if lock_match is None:
+        violations.append(
+            f"[FAIL] SR015.4 crates/siftrun-worker/src/runtime.rs:{prod.count(chr(10), 0, fn_start) + 1}: evaluate_pre_exec_audit_cached must bind a named self.audit_inflight.lock().await single-flight guard"
+        )
+    else:
+        guard_name = lock_match.group(1)
+        lock_pos = lock_match.start()
+        lock_lineno = prod.count(chr(10), 0, fn_start + lock_pos) + 1
+        if guard_name == "_":
+            violations.append(
+                f"[FAIL] SR015.4 crates/siftrun-worker/src/runtime.rs:{lock_lineno}: audit_inflight guard binding must be named, not bare _"
+            )
+        cache_uses = [
+            match.start()
+            for match in re.finditer(r"self\s*\.\s*audit_cache\b", fn_body)
+        ]
+        eval_calls = [
+            match.start()
+            for match in re.finditer(
+                r"self\s*\.\s*evaluate_pre_exec_audit\s*\(", fn_body
+            )
+        ]
+        critical_positions = cache_uses + eval_calls + writes
+        if any(pos < lock_pos for pos in critical_positions):
+            violations.append(
+                f"[FAIL] SR015.4 crates/siftrun-worker/src/runtime.rs:{lock_lineno}: audit_inflight single-flight lock must be acquired before cache check, audit evaluation, and cache write"
+            )
+        containing_blocks = sorted(
+            (open_pos, close_pos)
+            for open_pos, close_pos in body_pairs.items()
+            if open_pos < lock_pos < close_pos
+        )
+        if not containing_blocks:
+            violations.append(
+                f"[FAIL] SR015.4 crates/siftrun-worker/src/runtime.rs:{lock_lineno}: audit_inflight guard has no enclosing block"
+            )
+        else:
+            guard_block_open, guard_block_close = containing_blocks[-1]
+            if any(
+                not (guard_block_open < pos < guard_block_close)
+                for pos in critical_positions
+            ):
+                violations.append(
+                    f"[FAIL] SR015.4 crates/siftrun-worker/src/runtime.rs:{lock_lineno}: audit_inflight guard enclosing block must strictly contain cache lookup, audit evaluation, and cache write"
+                )
+        if guard_name != "_":
+            drop_pattern = re.compile(
+                rf"\bdrop\s*\(\s*(?:&\s*(?:mut\s+)?)?{re.escape(guard_name)}\s*\)"
+            )
+            drop_positions = [m.start() for m in drop_pattern.finditer(fn_body)]
+            if any(
+                drop_pos < crit_pos
+                for drop_pos in drop_positions
+                for crit_pos in critical_positions
+            ):
+                violations.append(
+                    f"[FAIL] SR015.4 crates/siftrun-worker/src/runtime.rs:{lock_lineno}: audit_inflight guard {guard_name} must not be dropped before the critical section completes"
+                )
+
+    return violations
+
+
+def check_sr015() -> list[str]:
+    return check_sr015_in_root(REPO_ROOT)
+
+
+def build_synthetic_sr015_repo(root: pathlib.Path) -> None:
+    runtime_source = """impl WorkerRuntime {
+    fn synchronize_emitted_audit_signature(
+        &self,
+        audit_dir: &Path,
+        outcome: &PreExecAuditOutcome,
+        has_workspace_fingerprint: bool,
+        allow_omit_when_same: bool,
+    ) -> (bool, Option<(PathBuf, u64)>) {
+        let signature = audit_findings_signature(&outcome.summary);
+        let eligible_verdict = matches!(
+            outcome.summary.verdict,
+            AuditVerdict::Pass | AuditVerdict::Warn
+        ) && !outcome.blocked_by_audit_fail;
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        if eligible_verdict {
+            let expected = (audit_dir.to_path_buf(), signature);
+            let already_emitted = guard.get(audit_dir).copied() == Some(signature);
+            if has_workspace_fingerprint && allow_omit_when_same && already_emitted {
+                return (true, Some(expected));
+            }
+            guard.insert(audit_dir.to_path_buf(), signature);
+            return (false, Some(expected));
+        }
+        guard.remove(audit_dir);
+        (false, None)
+    }
+
+    fn clear_last_emitted_audit_sig_for_dir(&self, audit_dir: &Path) {
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        guard.remove(audit_dir);
+    }
+
+    fn should_suppress_status_audit_summary(
+        &self,
+        audit_dir: &Path,
+        summary: &AuditSummary,
+    ) -> bool {
+        let eligible_verdict = matches!(summary.verdict, AuditVerdict::Pass | AuditVerdict::Warn);
+        let signature = audit_findings_signature(summary);
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        if eligible_verdict {
+            if guard.get(audit_dir).copied() == Some(signature) {
+                return true;
+            }
+            guard.insert(audit_dir.to_path_buf(), signature);
+            return false;
+        }
+        guard.remove(audit_dir);
+        false
+    }
+
+    async fn evaluate_pre_exec_audit_cached(
+        &self,
+        cwd_rel: &str,
+    ) -> Result<AuditEvaluation, CoreError> {
+        let _inflight = self.audit_inflight.lock().await;
+        let audit_dir = self.audit_target_dir(cwd_rel);
+        let fingerprint = compute_workspace_source_fingerprint(&audit_dir);
+        let has_workspace_fingerprint = fingerprint.is_some();
+        if let Some((fp_hash, _)) = fingerprint {
+            let guard = lock_unpoisoned(&self.audit_cache);
+            if let Some(cached) = guard.as_ref()
+                && cached.audit_dir == audit_dir
+                && cached.fingerprint == fp_hash
+            {
+                return Ok(AuditEvaluation {
+                    outcome: cached.outcome.clone(),
+                    has_workspace_fingerprint,
+                });
+            }
+        }
+        let outcome = match self.evaluate_pre_exec_audit(cwd_rel).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if matches!(err, CoreError::AuditorUnavailable(_)) {
+                    self.clear_last_emitted_audit_sig_for_dir(&audit_dir);
+                }
+                return Err(err);
+            }
+        };
+        if let Some((fp_hash, _)) = fingerprint
+            && outcome.summary.verdict != AuditVerdict::Unavailable
+        {
+            let mut guard = lock_unpoisoned(&self.audit_cache);
+            *guard = Some(CachedWorkspaceAudit {
+                audit_dir,
+                fingerprint: fp_hash,
+                outcome: outcome.clone(),
+            });
+        }
+        Ok(AuditEvaluation {
+            outcome,
+            has_workspace_fingerprint,
+        })
+    }
+
+    async fn control_experiment_inner(
+        &self,
+        input: ExpControlInput,
+    ) -> Result<(ExpControlData, bool), CoreError> {
+        match input.action {
+            ControlAction::Status => {
+                match self.store.get_latest_audit(&exp_id)? {
+                    Some(summary) => {
+                        let audit_dir = self.audit_target_dir(&record.cwd_rel);
+                        if self.should_suppress_status_audit_summary(&audit_dir, &summary) {
+                            None
+                        } else {
+                            Some(summary)
+                        }
+                    }
+                    None => None,
+                };
+                Ok((outer, false))
+            }
+            ControlAction::Cancel => Ok((outer, false)),
+        }
+    }
+}
+"""
+    dest = root / "crates" / "siftrun-worker" / "src" / "runtime.rs"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(runtime_source.encode("utf-8"))
+
+
+def run_sr015_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr015_selftest_"))
+    failures = 0
+    runtime_rel = pathlib.Path("crates") / "siftrun-worker" / "src" / "runtime.rs"
+    try:
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr015_repo(base_dir)
+        base_errs = check_sr015_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR015 self-test baseline: expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR015 self-test baseline: clean synthetic repo passes")
+
+        def run_case(name: str, expected_rule: str | None, transform) -> None:
+            nonlocal failures
+            case_dir = sandbox_root / name
+            build_synthetic_sr015_repo(case_dir)
+            target = case_dir / runtime_rel
+            original = target.read_text(encoding="utf-8")
+            target.write_bytes(transform(original).encode("utf-8"))
+            errs = check_sr015_in_root(case_dir)
+            if expected_rule is None:
+                if errs:
+                    failures += 1
+                    print(
+                        f"[FAIL] SR015 self-test {name}: expected clean pass, got {errs}"
+                    )
+                else:
+                    print(f"[PASS] SR015 self-test {name}: clean positive case passes")
+            elif any(expected_rule in e for e in errs):
+                print(f"[PASS] SR015 self-test {name}: rejected with {expected_rule}")
+            else:
+                failures += 1
+                print(
+                    f"[FAIL] SR015 self-test {name}: expected {expected_rule}, got {errs}"
+                )
+
+        tricky_cfg = (
+            "#[cfg(test)]\n"
+            "mod tricky_tests {\n"
+            "    fn probe() {\n"
+            "        let a = '}';\n"
+            "        let b = '{';\n"
+            "        let c = b'}';\n"
+            "        let d = b'{';\n"
+            "        let e = \"{\";\n"
+            "        let f = r#\"{\"#;\n"
+            "        let g = '\\x7d';\n"
+            "        let h = '\\u{7d}';\n"
+            "        let i = '\\'';\n"
+            "    }\n"
+            "}\n"
+        )
+        run_case(
+            "cfg_test_char_byte_string_literals_positive",
+            None,
+            lambda src: src + "\n" + tricky_cfg,
+        )
+        run_case(
+            "production_string_cfg_attr_positive",
+            None,
+            lambda src: 'const MARKER: &str = "#[cfg(test)] {";\n' + src,
+        )
+
+        def leak_cfg_test_source(src: str) -> str:
+            start = src.index("    async fn evaluate_pre_exec_audit_cached(")
+            end = src.index("    async fn control_experiment_inner(", start)
+            valid_eval = src[start:end]
+            broken_eval = valid_eval.replace(
+                "                && cached.audit_dir == audit_dir\n", ""
+            )
+            broken = src[:start] + broken_eval + src[end:]
+            decoy = (
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    fn probe() {\n"
+                "        let a = '}';\n"
+                "        let b = b'}';\n"
+                "        let c = '{';\n"
+                "        let d = \"{\";\n"
+                "    }\n"
+                + valid_eval
+                + "}\n"
+            )
+            return decoy + broken
+
+        run_case(
+            "cfg_test_char_literal_leak_negative",
+            "SR015.1",
+            leak_cfg_test_source,
+        )
+        run_case(
+            "sr015_1_drop_audit_dir_match",
+            "SR015.1",
+            lambda src: src.replace(
+                "                && cached.audit_dir == audit_dir\n", ""
+            ),
+        )
+        run_case(
+            "sr015_1_drop_fingerprint_match",
+            "SR015.1",
+            lambda src: src.replace(
+                "                && cached.fingerprint == fp_hash\n", ""
+            ),
+        )
+        run_case(
+            "sr015_1_disjunction_bypass",
+            "SR015.1",
+            lambda src: src.replace(
+                "                && cached.audit_dir == audit_dir\n                && cached.fingerprint == fp_hash\n",
+                "                && cached.audit_dir == audit_dir\n                || cached.fingerprint == fp_hash\n",
+            ),
+        )
+        run_case(
+            "sr015_2_unguarded_guard_var_write",
+            "SR015.2",
+            lambda src: src.replace(
+                "        if let Some((fp_hash, _)) = fingerprint\n            && outcome.summary.verdict != AuditVerdict::Unavailable\n        {",
+                "        let mut unguarded_guard = lock_unpoisoned(&self.audit_cache);\n        *unguarded_guard = Some(CachedWorkspaceAudit {\n            audit_dir: audit_dir.clone(),\n            fingerprint: 0,\n            outcome: outcome.clone(),\n        });\n        if let Some((fp_hash, _)) = fingerprint\n            && outcome.summary.verdict != AuditVerdict::Unavailable\n        {",
+            ),
+        )
+        run_case(
+            "sr015_2_missing_unavailable_exclusion",
+            "SR015.2",
+            lambda src: src.replace(
+                "            && outcome.summary.verdict != AuditVerdict::Unavailable\n",
+                "",
+            ),
+        )
+        run_case(
+            "sr015_2_chained_replace_write",
+            "SR015.2",
+            lambda src: src.replace(
+                "        Ok(AuditEvaluation {\n            outcome,\n            has_workspace_fingerprint,\n        })",
+                "        lock_unpoisoned(&self.audit_cache).replace(CachedWorkspaceAudit {\n            audit_dir: audit_dir.clone(),\n            fingerprint: 0,\n            outcome: outcome.clone(),\n        });\n        Ok(AuditEvaluation {\n            outcome,\n            has_workspace_fingerprint,\n        })",
+            ),
+        )
+        run_case(
+            "sr015_2_direct_lock_deref_write",
+            "SR015.2",
+            lambda src: src.replace(
+                "        Ok(AuditEvaluation {\n            outcome,\n            has_workspace_fingerprint,\n        })",
+                "        *self.audit_cache.lock().unwrap() = Some(CachedWorkspaceAudit {\n            audit_dir: audit_dir.clone(),\n            fingerprint: 0,\n            outcome: outcome.clone(),\n        });\n        Ok(AuditEvaluation {\n            outcome,\n            has_workspace_fingerprint,\n        })",
+            ),
+        )
+        run_case(
+            "sr015_2_if_let_ok_lock_write",
+            "SR015.2",
+            lambda src: src.replace(
+                "        Ok(AuditEvaluation {\n            outcome,\n            has_workspace_fingerprint,\n        })",
+                "        if let Ok(mut g) = self.audit_cache.lock() {\n            *g = Some(CachedWorkspaceAudit {\n                audit_dir: audit_dir.clone(),\n                fingerprint: 0,\n                outcome: outcome.clone(),\n            });\n        }\n        Ok(AuditEvaluation {\n            outcome,\n            has_workspace_fingerprint,\n        })",
+            ),
+        )
+        run_case(
+            "sr015_3_drop_clear_signature",
+            "SR015.3",
+            lambda src: src.replace(
+                "                    self.clear_last_emitted_audit_sig_for_dir(&audit_dir);\n",
+                "",
+            ),
+        )
+        run_case(
+            "sr015_3_drop_status_signature_suppression",
+            "SR015.3",
+            lambda src: src.replace(
+                "        let signature = audit_findings_signature(summary);\n",
+                "        let signature = 0u64;\n",
+            ),
+        )
+        run_case(
+            "sr015_3_drop_sync_signature_suppression",
+            "SR015.3",
+            lambda src: src.replace(
+                "        let signature = audit_findings_signature(&outcome.summary);\n",
+                "        let signature = 0u64;\n",
+            ),
+        )
+        run_case(
+            "sr015_4_remove_lock_line",
+            "SR015.4",
+            lambda src: src.replace(
+                "        let _inflight = self.audit_inflight.lock().await;\n", ""
+            ),
+        )
+        run_case(
+            "sr015_4_immediate_drop",
+            "SR015.4",
+            lambda src: src.replace(
+                "        let _inflight = self.audit_inflight.lock().await;\n",
+                "        let _ = self.audit_inflight.lock().await;\n",
+            ),
+        )
+        run_case(
+            "sr015_4_inner_block_drop",
+            "SR015.4",
+            lambda src: src.replace(
+                "        let _inflight = self.audit_inflight.lock().await;\n",
+                "        { let _inflight = self.audit_inflight.lock().await; }\n",
+            ),
+        )
+        run_case(
+            "sr015_4_explicit_drop_before_eval",
+            "SR015.4",
+            lambda src: src.replace(
+                "        let outcome = match self.evaluate_pre_exec_audit(cwd_rel).await {",
+                "        drop(_inflight);\n        let outcome = match self.evaluate_pre_exec_audit(cwd_rel).await {",
+            ),
+        )
+
+        def reorder_lock(src: str) -> str:
+            out = src.replace(
+                "        let _inflight = self.audit_inflight.lock().await;\n", ""
+            )
+            return out.replace(
+                "        if let Some((fp_hash, _)) = fingerprint\n            && outcome.summary.verdict != AuditVerdict::Unavailable\n",
+                "        let _inflight = self.audit_inflight.lock().await;\n        if let Some((fp_hash, _)) = fingerprint\n            && outcome.summary.verdict != AuditVerdict::Unavailable\n",
+            )
+
+        run_case("sr015_4_lock_reordered", "SR015.4", reorder_lock)
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr015 self-test failed with {failures} failure(s)")
+        return 1
+    print(
+        "sr015 self-test passed: baseline clean + all SR015 positive and negative cases rejected"
+    )
+    return 0
+
+
+def iter_sr016_production_src_files(root: pathlib.Path) -> list[pathlib.Path]:
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return []
+    result: list[pathlib.Path] = []
+    for path in sorted(crates_dir.rglob("*.rs")):
+        rel_parts = path.relative_to(root).parts
+        if any(part == "tests" for part in rel_parts[:-1]):
+            continue
+        name = path.name
+        if name in ("test_doubles.rs", "tests.rs") or name.endswith("_tests.rs"):
+            continue
+        result.append(path)
+    return result
+
+
+def find_matching_open_paren(code: str, close_pos: int) -> int:
+    depth = 0
+    idx = close_pos
+    while idx >= 0:
+        ch = code[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return idx
+        idx -= 1
+    return -1
+
+
+def find_matching_open_bracket(code: str, close_pos: int) -> int:
+    depth = 0
+    idx = close_pos
+    while idx >= 0:
+        ch = code[idx]
+        if ch == "]":
+            depth += 1
+        elif ch == "[":
+            depth -= 1
+            if depth == 0:
+                return idx
+        idx -= 1
+    return -1
+
+
+def find_matching_open_angle(code: str, close_pos: int) -> int:
+    depth = 0
+    idx = close_pos
+    while idx >= 0:
+        ch = code[idx]
+        if ch == ">":
+            if idx > 0 and code[idx - 1] == "-":
+                idx -= 1
+                continue
+            depth += 1
+        elif ch == "<":
+            if idx + 1 < len(code) and code[idx + 1] == "=":
+                idx -= 1
+                continue
+            depth -= 1
+            if depth == 0:
+                return idx
+        idx -= 1
+    return -1
+
+
+def find_matching_close_angle_forward(code: str, open_pos: int) -> int | None:
+    depth = 0
+    idx = open_pos
+    n = len(code)
+    while idx < n:
+        ch = code[idx]
+        if ch == "<":
+            if idx + 1 < n and code[idx + 1] == "=":
+                idx += 1
+                continue
+            depth += 1
+        elif ch == ">":
+            if idx > 0 and code[idx - 1] == "-":
+                idx += 1
+                continue
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+        idx += 1
+    return None
+
+
+def extract_receiver_chain(code: str, dot_pos: int) -> str:
+    idx = dot_pos - 1
+    while idx >= 0:
+        while idx >= 0 and code[idx].isspace():
+            idx -= 1
+        if idx < 0:
+            break
+        ch = code[idx]
+        if ch == ")":
+            open_pos = find_matching_open_paren(code, idx)
+            if open_pos < 0:
+                break
+            idx = open_pos - 1
+            continue
+        if ch == "]":
+            open_pos = find_matching_open_bracket(code, idx)
+            if open_pos < 0:
+                break
+            idx = open_pos - 1
+            continue
+        if ch == ">":
+            open_pos = find_matching_open_angle(code, idx)
+            if open_pos < 0:
+                break
+            idx = open_pos - 1
+            continue
+        if ch == "?":
+            idx -= 1
+            continue
+        if is_ident_char(ch):
+            while idx >= 0 and is_ident_char(code[idx]):
+                idx -= 1
+            continue
+        if ch in (".", "&", "*", ":", "!"):
+            idx -= 1
+            continue
+        break
+    return code[idx + 1 : dot_pos]
+
+
+def expr_has_one_arg_take(expr: str) -> bool:
+    for match in re.finditer(r"\.\s*take\s*\(", expr):
+        paren_pos = expr.find("(", match.start())
+        block = extract_balanced_block(expr, paren_pos, "(", ")")
+        if block is None:
+            continue
+        args = split_call_args(block[0][1:-1])
+        if len(args) == 1 and args[0] != "":
+            return True
+    return False
+
+
+def extract_rhs_to_semicolon(code: str, start: int) -> str:
+    idx = start
+    paren = 0
+    bracket = 0
+    brace = 0
+    n = len(code)
+    while idx < n:
+        ch = code[idx]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+            return code[start:idx]
+        idx += 1
+    return code[start:]
+
+
+def extract_rhs_until_block(code: str, start: int) -> str:
+    idx = start
+    paren = 0
+    bracket = 0
+    n = len(code)
+    while idx < n:
+        ch = code[idx]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif paren == 0 and bracket == 0:
+            if ch in (";", "{"):
+                return code[start:idx]
+            if code.startswith("else", idx) and (
+                idx == 0 or not is_ident_char(code[idx - 1])
+            ) and (idx + 4 >= n or not is_ident_char(code[idx + 4])):
+                return code[start:idx]
+        idx += 1
+    return code[start:]
+
+
+def chain_identifiers(chain: str) -> list[str]:
+    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*", chain)
+
+
+def expr_touches_pipe(
+    rhs: str, env: dict[str, tuple[bool, bool, bool]]
+) -> bool:
+    if re.search(r"\.\s*(?:stdout|stderr)\b", rhs):
+        return True
+    for ident in chain_identifiers(rhs):
+        if ident in ("stdout", "stderr", "pipe"):
+            return True
+        lowered = ident.lower()
+        if lowered.endswith("_stdout") or lowered.endswith("_stderr") or lowered.endswith("_pipe"):
+            return True
+        if ident in env and env[ident][0]:
+            return True
+    return False
+
+
+def binding_state_for_rhs(
+    rhs: str, env: dict[str, tuple[bool, bool, bool]]
+) -> tuple[bool, bool, bool]:
+    pipe = expr_touches_pipe(rhs, env)
+    bounded = False
+    if pipe:
+        rhs_idents = chain_identifiers(rhs)
+        bounded = expr_has_one_arg_take(rhs) or any(
+            ident in env and env[ident][1] for ident in rhs_idents
+        )
+    command = bool(re.search(r"\bCommand\s*::\s*new\s*\(", rhs))
+    return pipe, bounded, command
+
+
+def extract_all_function_bodies(code: str) -> list[tuple[int, str]]:
+    bodies: list[tuple[int, str]] = []
+    n = len(code)
+    pat = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*")
+    for match in pat.finditer(code):
+        idx = match.end()
+        while idx < n and code[idx].isspace():
+            idx += 1
+        if idx < n and code[idx] == "<":
+            angle_end = find_matching_close_angle_forward(code, idx)
+            if angle_end is None:
+                continue
+            idx = angle_end
+        while idx < n and code[idx].isspace():
+            idx += 1
+        if idx >= n or code[idx] != "(":
+            continue
+        params = extract_balanced_block(code, idx, "(", ")")
+        if params is None:
+            continue
+        j = params[1]
+        paren = 0
+        bracket = 0
+        while j < n:
+            ch = code[j]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{" and paren == 0 and bracket == 0:
+                body = extract_balanced_block(code, j, "{", "}")
+                if body is not None:
+                    bodies.append((j, body[0]))
+                break
+            elif ch == ";" and paren == 0 and bracket == 0:
+                break
+            j += 1
+    return bodies
+
+
+def brace_depths(text: str) -> list[int]:
+    depths: list[int] = []
+    depth = 0
+    for ch in text:
+        depths.append(depth)
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    return depths
+
+
+def collect_sr016_events(body: str) -> list[tuple[int, int, str, tuple]]:
+    events: list[tuple[int, int, str, tuple]] = []
+    binding_prefix = r"(?:(?:ref\s+)?mut\s+|ref\s+)?"
+    some_pat = re.compile(
+        rf"\b(?:let|if\s+let|while\s+let)\s+Some\s*\(\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=\s*"
+    )
+    for match in some_pat.finditer(body):
+        rhs = extract_rhs_until_block(body, match.end())
+        events.append((match.start(), 0, "bind", (match.group(1), rhs)))
+    let_pat = re.compile(
+        rf"\blet\s+{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*"
+    )
+    for match in let_pat.finditer(body):
+        var_name = match.group(1)
+        if var_name in ("Some", "Ok", "Err", "None"):
+            continue
+        rhs = extract_rhs_to_semicolon(body, match.end())
+        events.append((match.start(), 0, "bind", (var_name, rhs)))
+    for match in re.finditer(r"\bmatch\b", body):
+        j = match.end()
+        paren = 0
+        bracket = 0
+        n = len(body)
+        while j < n:
+            ch = body[j]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{" and paren == 0 and bracket == 0:
+                break
+            j += 1
+        if j >= n or body[j] != "{":
+            continue
+        block = extract_balanced_block(body, j, "{", "}")
+        if block is None:
+            continue
+        scrutinee = body[match.end() : j].strip()
+        block_text = block[0]
+        depths = brace_depths(block_text)
+        arm_pat = re.compile(
+            rf"\bSome\s*\(\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=>"
+        )
+        for arm in arm_pat.finditer(block_text):
+            if arm.start() < len(depths) and depths[arm.start()] == 1:
+                events.append(
+                    (j + arm.start(), 0, "bind", (arm.group(1), scrutinee))
+                )
+    map_pat = re.compile(
+        rf"\.\s*(?:stdout|stderr)\s*(?:\.\s*take\s*\(\s*\))?\s*\.\s*(?:map|and_then|inspect)\s*\(\s*\|\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\|"
+    )
+    for match in map_pat.finditer(body):
+        events.append((match.start(), 0, "bind", (match.group(1), match.group(0))))
+    for match in re.finditer(r"\.\s*(read_to_string|read_to_end)\s*\(", body):
+        dot_pos = match.start()
+        chain = extract_receiver_chain(body, dot_pos)
+        events.append((dot_pos, 1, "read", (match.group(1), chain)))
+    for match in re.finditer(r"\.\s*output\s*\(", body):
+        dot_pos = match.start()
+        chain = extract_receiver_chain(body, dot_pos)
+        events.append((dot_pos, 1, "output", (chain,)))
+    return events
+
+
+def chain_is_pipe_receiver(
+    chain: str, env: dict[str, tuple[bool, bool, bool]]
+) -> bool:
+    if re.search(r"\.\s*(?:stdout|stderr)\b", chain):
+        return True
+    for ident in chain_identifiers(chain):
+        if ident in ("stdout", "stderr", "pipe"):
+            return True
+        lowered = ident.lower()
+        if lowered.endswith("_stdout") or lowered.endswith("_stderr") or lowered.endswith("_pipe"):
+            return True
+        if ident in env and env[ident][0]:
+            return True
+    return False
+
+
+def check_sr016_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    seen_violations: set[str] = set()
+
+    def record(message: str) -> None:
+        if message not in seen_violations:
+            seen_violations.add(message)
+            violations.append(message)
+
+    for path in iter_sr016_production_src_files(root):
+        rel_path = path.relative_to(root).as_posix()
+        clean = rust_production_source(path.read_text(encoding="utf-8"))
+        for match in re.finditer(r"\.\s*wait_with_output\s*\(", clean):
+            lineno = clean.count("\n", 0, match.start()) + 1
+            record(
+                f"[FAIL] SR016.1 {rel_path}:{lineno}: .wait_with_output() is forbidden in production code; bound child pipes with one-argument .take(limit)"
+            )
+        function_bodies = extract_all_function_bodies(clean)
+        if not function_bodies:
+            function_bodies = [(0, clean)]
+        for fn_body_start, body in function_bodies:
+            env: dict[str, tuple[bool, bool, bool]] = {}
+            for pos, _order, kind, data in sorted(
+                collect_sr016_events(body), key=lambda item: (item[0], item[1])
+            ):
+                if kind == "bind":
+                    var_name, rhs = data
+                    if var_name == "_":
+                        continue
+                    env[var_name] = binding_state_for_rhs(rhs, env)
+                elif kind == "output":
+                    chain = data[0]
+                    is_command = bool(
+                        re.search(r"\bCommand\s*::\s*new\s*\(", chain)
+                    ) or any(
+                        ident in env and env[ident][2]
+                        for ident in chain_identifiers(chain)
+                    )
+                    if is_command:
+                        lineno = clean.count("\n", 0, fn_body_start + pos) + 1
+                        record(
+                            f"[FAIL] SR016.1 {rel_path}:{lineno}: unbounded Command .output() is forbidden in production code; bound child pipes with one-argument .take(limit)"
+                        )
+                elif kind == "read":
+                    method_name, chain = data
+                    if not chain_is_pipe_receiver(chain, env):
+                        continue
+                    bounded = expr_has_one_arg_take(chain) or any(
+                        ident in env and env[ident][1]
+                        for ident in chain_identifiers(chain)
+                    )
+                    if bounded:
+                        continue
+                    lineno = clean.count("\n", 0, fn_body_start + pos) + 1
+                    record(
+                        f"[FAIL] SR016.2 {rel_path}:{lineno}: unbounded subprocess pipe .{method_name}() read; bound pipe with one-argument .take(limit) before reading"
+                    )
+    return violations
+
+
+def check_sr016() -> list[str]:
+    return check_sr016_in_root(REPO_ROOT)
+
+
+def build_synthetic_sr016_repo(root: pathlib.Path, extra_source: str = "") -> None:
+    source = """fn bounded_std_process(child: &mut Child, limit: u64) -> std::io::Result<Vec<u8>> {
+    let Some(mut pipe) = child.stdout.take() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    pipe.take(limit).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+async fn bounded_tokio_process(child: &mut tokio::process::Child, limit: u64) -> std::io::Result<Vec<u8>> {
+    let Some(mut stdout) = child.stdout.take() else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    stdout.take(limit).read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
+fn bounded_via_alias<R: Read>(mut pipe: R, limit: u64) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let mut bounded = pipe.by_ref().take(limit);
+    let _ = bounded.read_to_end(&mut buffer);
+    buffer
+}
+
+fn read_config(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only_child_helper(child: &mut std::process::Child) {
+        let _ = child.wait_with_output();
+    }
+}
+"""
+    if extra_source:
+        source = source.replace("#[cfg(test)]", extra_source + "\n#[cfg(test)]")
+    dest = root / "crates" / "siftrun-worker" / "src" / "runtime.rs"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(source.encode("utf-8"))
+
+
+def run_sr016_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr016_selftest_"))
+    failures = 0
+    runtime_rel = pathlib.Path("crates") / "siftrun-worker" / "src" / "runtime.rs"
+    try:
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr016_repo(base_dir)
+        base_errs = check_sr016_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR016 self-test baseline: expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR016 self-test baseline: clean synthetic repo passes")
+
+        def run_extra_case(
+            name: str, extra_source: str, expected_rule: str | None
+        ) -> None:
+            nonlocal failures
+            case_dir = sandbox_root / name
+            build_synthetic_sr016_repo(case_dir, extra_source)
+            errs = check_sr016_in_root(case_dir)
+            if expected_rule is None:
+                if errs:
+                    failures += 1
+                    print(
+                        f"[FAIL] SR016 self-test {name}: expected clean pass, got {errs}"
+                    )
+                else:
+                    print(f"[PASS] SR016 self-test {name}: clean positive case passes")
+            elif any(expected_rule in e for e in errs):
+                print(f"[PASS] SR016 self-test {name}: rejected with {expected_rule}")
+            else:
+                failures += 1
+                print(
+                    f"[FAIL] SR016 self-test {name}: expected {expected_rule}, got {errs}"
+                )
+
+        def run_transform_case(
+            name: str, transform, expected_rule: str | None
+        ) -> None:
+            nonlocal failures
+            case_dir = sandbox_root / name
+            build_synthetic_sr016_repo(case_dir)
+            target = case_dir / runtime_rel
+            original = target.read_text(encoding="utf-8")
+            target.write_bytes(transform(original).encode("utf-8"))
+            errs = check_sr016_in_root(case_dir)
+            if expected_rule is None:
+                if errs:
+                    failures += 1
+                    print(
+                        f"[FAIL] SR016 self-test {name}: expected clean pass, got {errs}"
+                    )
+                else:
+                    print(f"[PASS] SR016 self-test {name}: clean positive case passes")
+            elif any(expected_rule in e for e in errs):
+                print(f"[PASS] SR016 self-test {name}: rejected with {expected_rule}")
+            else:
+                failures += 1
+                print(
+                    f"[FAIL] SR016 self-test {name}: expected {expected_rule}, got {errs}"
+                )
+
+        tricky_cfg = (
+            "#[cfg(test)]\n"
+            "mod tricky_tests {\n"
+            "    fn probe(child: &mut std::process::Child) {\n"
+            "        let a = '}';\n"
+            "        let b = '{';\n"
+            "        let c = b'}';\n"
+            "        let d = b'{';\n"
+            "        let e = \"{\";\n"
+            "        let f = r#\"{\"#;\n"
+            "        let g = '\\x7d';\n"
+            "        let h = '\\u{7d}';\n"
+            "        let i = '\\'';\n"
+            "        let _ = child.wait_with_output();\n"
+            "    }\n"
+            "}\n"
+        )
+        run_transform_case(
+            "cfg_test_char_byte_string_wait_positive",
+            lambda src: src + "\n" + tricky_cfg,
+            None,
+        )
+
+        run_extra_case(
+            "cfg_test_unbalanced_literal_hides_wait_negative",
+            (
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    fn probe() {\n"
+                "        let a = \"{\";\n"
+                "        let b = b'{';\n"
+                "        let c = '}';\n"
+                "    }\n"
+                "}\n"
+                "fn literal_hidden_wait(mut cmd: std::process::Command) -> std::io::Result<std::process::Output> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    child.wait_with_output()\n"
+                "}\n"
+            ),
+            "SR016.1",
+        )
+        run_extra_case(
+            "production_string_cfg_attr_hides_wait_negative",
+            (
+                "const TEST_ATTR_LITERAL: &str = \"#[cfg(test)] {\";\n"
+                "fn string_hidden_wait(mut cmd: std::process::Command) -> std::io::Result<std::process::Output> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    child.wait_with_output()\n"
+                "}\n"
+            ),
+            "SR016.1",
+        )
+        run_extra_case(
+            "sr016_1_wait_with_output",
+            (
+                "fn unbounded_wait(mut cmd: std::process::Command) -> std::io::Result<std::process::Output> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    child.wait_with_output()\n"
+                "}\n"
+            ),
+            "SR016.1",
+        )
+        run_extra_case(
+            "sr016_1_std_command_output",
+            (
+                "fn bad_output_std() -> std::io::Result<std::process::Output> {\n"
+                "    std::process::Command::new(\"echo\").arg(\"hi\").output()\n"
+                "}\n"
+            ),
+            "SR016.1",
+        )
+        run_extra_case(
+            "sr016_1_tokio_command_output",
+            (
+                "async fn bad_output_tokio() -> std::io::Result<std::process::Output> {\n"
+                "    tokio::process::Command::new(\"echo\").arg(\"hi\").output().await\n"
+                "}\n"
+            ),
+            "SR016.1",
+        )
+        run_extra_case(
+            "sr016_1_command_output_variable_binding",
+            (
+                "fn bad_output_var() -> std::io::Result<std::process::Output> {\n"
+                "    let mut cmd = Command::new(\"echo\");\n"
+                "    cmd.arg(\"hi\");\n"
+                "    cmd.output()\n"
+                "}\n"
+            ),
+            "SR016.1",
+        )
+        run_extra_case(
+            "sr016_2_std_option_take_read_to_string",
+            (
+                "fn unbounded_std_stdout(mut cmd: std::process::Command) -> std::io::Result<String> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let Some(mut stdout) = child.stdout.take() else {\n"
+                "        return Ok(String::new());\n"
+                "    };\n"
+                "    let mut out = String::new();\n"
+                "    stdout.read_to_string(&mut out)?;\n"
+                "    Ok(out)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_tokio_option_take_read_to_end",
+            (
+                "async fn unbounded_tokio_stdout(mut cmd: tokio::process::Command) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let Some(mut stdout) = child.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut buf = Vec::new();\n"
+                "    stdout.read_to_end(&mut buf).await?;\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_stderr_read_to_end",
+            (
+                "fn unbounded_stderr(mut cmd: std::process::Command) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let Some(mut stderr) = child.stderr.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut buf = Vec::new();\n"
+                "    stderr.read_to_end(&mut buf)?;\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_question_mark_chain",
+            (
+                "fn unbounded_question_chain(mut cmd: std::process::Command) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let mut buf = Vec::new();\n"
+                "    child.stdout.take().ok_or(\"no stdout\")?.read_to_end(&mut buf)?;\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_cross_function_bounded_leak",
+            (
+                "fn good_fn(child: &mut Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut stdout = child.stdout.take().ok_or(\"no stdout\")?;\n"
+                "    let mut stdout = stdout.take(limit);\n"
+                "    let mut buf = Vec::new();\n"
+                "    stdout.read_to_end(&mut buf)?;\n"
+                "    Ok(buf)\n"
+                "}\n"
+                "fn evil_fn(mut cmd: std::process::Command) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let Some(mut stdout) = child.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut buf = Vec::new();\n"
+                "    stdout.read_to_end(&mut buf)?;\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_match_some_mut_binding",
+            (
+                "fn unbounded_match_binding(mut cmd: std::process::Command) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let mut buf = Vec::new();\n"
+                "    match child.stdout.take() {\n"
+                "        Some(mut s) => {\n"
+                "            s.read_to_end(&mut buf)?;\n"
+                "        }\n"
+                "        None => {}\n"
+                "    }\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_match_some_ref_mut_binding",
+            (
+                "fn unbounded_match_ref_binding(child: &mut std::process::Child) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut buf = Vec::new();\n"
+                "    match child.stdout {\n"
+                "        Some(ref mut s) => {\n"
+                "            s.read_to_end(&mut buf)?;\n"
+                "        }\n"
+                "        None => {}\n"
+                "    }\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_if_let_some_ref_mut_binding",
+            (
+                "fn unbounded_if_let_ref(mut cmd: std::process::Command) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = cmd.spawn()?;\n"
+                "    let mut buf = Vec::new();\n"
+                "    if let Some(ref mut s) = child.stdout {\n"
+                "        s.read_to_end(&mut buf)?;\n"
+                "    }\n"
+                "    Ok(buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "file_open_reader_cross_function_positive",
+            (
+                "fn bounded_pipe_reader(child: &mut Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let Some(mut reader) = child.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut buf = Vec::new();\n"
+                "    reader.take(limit).read_to_end(&mut buf)?;\n"
+                "    Ok(buf)\n"
+                "}\n"
+                "fn normal_file_fn(path: &Path) -> std::io::Result<String> {\n"
+                "    let mut reader = File::open(path)?;\n"
+                "    let mut text = String::new();\n"
+                "    reader.read_to_string(&mut text)?;\n"
+                "    Ok(text)\n"
+                "}\n"
+            ),
+            None,
+        )
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr016 self-test failed with {failures} failure(s)")
+        return 1
+    print(
+        "sr016 self-test passed: baseline clean + all SR016 positive and negative cases rejected"
+    )
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[1] == "--sr001-file":
         target = pathlib.Path(argv[2])
@@ -2891,6 +4615,12 @@ def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[1] == "--sr014-self-test":
         return run_sr014_self_test()
 
+    if len(argv) == 2 and argv[1] == "--sr015-self-test":
+        return run_sr015_self_test()
+
+    if len(argv) == 2 and argv[1] == "--sr016-self-test":
+        return run_sr016_self_test()
+
     if len(argv) > 1:
         print(f"[FAIL] SR000: unrecognized arguments: {argv[1:]}", file=sys.stderr)
         return 1
@@ -2911,6 +4641,8 @@ def main(argv: list[str]) -> int:
         ("SR012", "Multi-stream log_chunks UNIQUE(exp_id, stream, seq) invariant", check_sr012),
         ("SR013", "InMemoryStore (seq, chunk_id) SQLite parity and linear-time assertion scan invariant", check_sr013),
         ("SR014", "Multiword metric prose-lead and log-level anti-FP invariant", check_sr014),
+        ("SR015", "Audit cache, signature, and single-flight invariant", check_sr015),
+        ("SR016", "Bounded subprocess stdout/stderr read invariant", check_sr016),
     ]
 
     total_failures = 0
@@ -2926,7 +4658,7 @@ def main(argv: list[str]) -> int:
     if total_failures > 0:
         print(f"arch_lint failed with {total_failures} violation(s)")
         return 1
-    print("arch_lint passed: all 14 rules (SR001-SR014) 14/14 green")
+    print("arch_lint passed: all 16 rules (SR001-SR016) 16/16 green")
     return 0
 
 

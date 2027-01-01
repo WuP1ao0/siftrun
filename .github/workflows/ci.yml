@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run architecture lint (SR001-SR014)
+      - name: Run architecture lint (SR001-SR016)
         shell: bash
         run: bash scripts/arch_lint.sh
       - name: Run SR011 eval lock negative self-test
@@ -43,6 +43,12 @@ jobs:
       - name: Run SR014 multiword metric lead guard self-test
         shell: bash
         run: bash scripts/arch_lint.sh --sr014-self-test
+      - name: Run SR015 audit cache and signature single-flight self-test
+        shell: bash
+        run: bash scripts/arch_lint.sh --sr015-self-test
+      - name: Run SR016 bounded subprocess output self-test
+        shell: bash
+        run: bash scripts/arch_lint.sh --sr016-self-test
       - name: Cross-verify eval lock with sha256sum
         shell: bash
         run: sha256sum -c --status .siftrun-eval.sha256
