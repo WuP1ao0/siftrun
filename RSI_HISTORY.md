@@ -129,3 +129,31 @@
 - **P0 — `siftrun-ingest` (L1 Crate)**: Structured paper & artifact ingestion depending strictly on `siftrun-core`.
 - **P1 — Multi-Experiment Concurrency, WAL & Gated Live `ManuSift` v0.4 Stress Suite**: Concurrent job scheduling, high-volume SQLite WAL stress tests, and optional live `ManuSift` v0.4 `repo-audit` smoke integration.
 - **P1 — Constitution/Docs Refresh & First Release Readiness**: Update `AGENTS.md` §2 wording (`manusift_runtime.worker_entry`), add operator `README.md` + sample `siftrun.toml`, and verify dual-OS GitHub Actions CI upon owner-approved remote push.
+
+---
+
+## 11. 24-Hour Real-Time RSI Cycles 1-32 (`2026-12-30` to `2026-12-31`)
+
+- **Commit range**: `8b55c7b48750` to `e33d149eecc1`. The run landed 95 commits, kept 32 of 32 cycles, and reverted 0 cycles.
+- **Official eval tests**: Increased from `112 / 112` to `474 / 474`.
+- **Lint rules `SR012` and `SR013`**: `SR012` added in Cycle 17 for `UNIQUE(exp_id, stream, seq)` and multi-stream paging invariants. `SR013` added in Cycle 21 for `InMemoryStore` `(seq, chunk_id)` sort parity and linear assertion scanning. Both rules include self-tests and CI checks.
+- **Shadow benchmarks**: Passed `30 / 30` (`v1` through `v30`).
+- **Other verified results**: 10 MB log ingest throughput rose from `3.54 MB/s` to about `39 MB/s`. 10 MB search p99 latency fell from `22.36 ms` to `1.09 ms`. Terminal WAL size fell from `4,039.6 KB` to `0.0 KB`. The L2 differential parity lock reached `26 / 26` tests.
+
+## 12. Stage 3 P0-1 through P0-4 (`2027-01-01`)
+
+- **Commit range**: `e33d149eecc1` to `67e8afc2bb4a`. Official eval tests increased from `474 / 474` to `492 / 492`.
+- **P0-1 safe RPC wait**: `SAFE_RPC_WAIT_SECS = 45` caps effective `exp_submit` and `exp_control` waits after subtracting elapsed audit time.
+- **P0-2 audit dedup and probe skip**: Inline `python -c` probes skip the audit by default when `run_audit` is unset and `require_audit` is false. A workspace source fingerprint cache skips repeat audits when source files do not change. Unchanged audit findings are omitted from `exp_submit` responses.
+- **P0-3 cached runtime env**: `workspace_status(include_runtime_env=true)` runs one bounded Python probe and caches `python_version`, `torch_version`, `cuda_available`, `gpu_name`, `gpu_vram_mb`, `bf16_supported`, and `triton_available` on the `WorkerRuntime`.
+- **P0-4 metric parser fixes**: `siftrun-log` parses space-separated multi-word pipe metrics such as `Iter 0020 | Total Loss 0.621753` for `torchdiffeq`. `IGNORED_KEYS` drops bogus `nanoGPT` `prepare.py` metrics such as `characters`, `size`, and `vocab_size`.
+- **External paper reproduction benchmark**: Five public GitHub paper repositories with `pi` v1.12.0, model `vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214`, NVIDIA RTX 2080 Ti 22 GB, and PyTorch `2.14.1+cu126`. Arm C passed `5 / 5` versus `4 / 5` for vanilla `bash` Arm A, with `-35.89%` tokens, `-19.30%` turns, `-6.08%` wall time, and `-39.77%` exec result bytes. Pure MCP Arm B2 passed `4 / 5` and hit the 300 second trial timeout on R3 and R5.
+
+## 13. v0.1 Release
+
+- **Base commit**: `67e8afc2bb4a`.
+- **Official eval tests**: `500 / 500`, with `470` default and `490` `--all-features` workspace tests after the `SR014` and P1 test additions.
+- **P1 audit and poll cleanup**: Findings-signature audit dedup omits `audit_summary` when a source edit triggers a fresh audit with identical findings and when concurrent `exp_submit` calls produce the same findings. In-progress `exp_control(action=status)` long-polls omit `audit_summary`. Terminal status and `wait_secs=0` keep `audit_summary`.
+- **SR014 metrics lead guard**: `scripts/arch_lint.sh` enforces `SR014` on `crates/siftrun-log/src/metrics.rs` and adds `--sr014-self-test` with negative mutation checks. CI runs the self-test.
+- **Verification skill**: `.agents/skills/verify-siftrun/SKILL.md` documents live stdio verification with launch, doctor, drive, evidence, and cleanup steps.
+- **Repository docs**: Root `README.md`, MIT `LICENSE`, and updated `RSI_HISTORY.md`.
