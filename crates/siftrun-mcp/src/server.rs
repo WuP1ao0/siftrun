@@ -26,7 +26,7 @@ use crate::{CRATE_NAME, CRATE_VERSION, McpAppError};
 
 pub const MAX_SERVER_INSTRUCTIONS_BYTES: usize = 240;
 
-const SERVER_INSTRUCTIONS: &str = "siftrun offloads execution, log distillation, and metrics (all responses <=4096B). Pass wait_secs (<=60) on exp_submit/exp_control to avoid polling and get terminal summary inline; use log_and_metrics(mode=\"summary\") first.";
+pub(crate) const SERVER_INSTRUCTIONS: &str = "siftrun: runs, log summary, metrics (<=4096B). Pass wait_secs<=45 on exp_submit/exp_control (avoid polling); workspace_status(include_runtime_env=true) checks env once; unchanged audits are omitted automatically.";
 
 #[derive(Clone)]
 pub struct SiftrunMcpServer {
@@ -301,8 +301,8 @@ mod tests {
         );
         assert!(SERVER_INSTRUCTIONS.contains("summary"));
         assert!(SERVER_INSTRUCTIONS.contains("4096"));
-        assert!(SERVER_INSTRUCTIONS.contains("wait_secs"));
-        assert!(SERVER_INSTRUCTIONS.contains("60"));
+        assert!(SERVER_INSTRUCTIONS.contains("wait_secs<=45"));
+        assert!(SERVER_INSTRUCTIONS.contains("include_runtime_env"));
         assert!(SERVER_INSTRUCTIONS.contains("exp_submit"));
         assert!(SERVER_INSTRUCTIONS.contains("exp_control"));
         assert!(SERVER_INSTRUCTIONS.contains("polling"));

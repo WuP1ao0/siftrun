@@ -16,20 +16,25 @@ pub const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 pub const TOOL_EXP_SUBMIT: &str = "exp_submit";
 pub const TOOL_EXP_CONTROL: &str = "exp_control";
 pub const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
-pub const MAX_TOOLS_LIST_BYTES: usize = 3600;
+pub const MAX_TOOLS_LIST_BYTES: usize = 3800;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
     #[serde(default)]
     #[schemars(description = "Recent runs (default 5, 1..=20).")]
     pub recent_limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Include cached Python/PyTorch/CUDA env snapshot once (default false)."
+    )]
+    pub include_runtime_env: Option<bool>,
 }
 
 impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
     fn from(args: WorkspaceStatusArgs) -> Self {
         Self {
             recent_limit: args.recent_limit,
-            include_runtime_env: None,
+            include_runtime_env: args.include_runtime_env,
         }
     }
 }
@@ -80,7 +85,7 @@ pub struct ExpSubmitArgs {
     #[schemars(description = "Dedup key for existing run.")]
     pub idempotency_key: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Bounded wait sec (0..=60) for completion + inline summary.")]
+    #[schemars(description = "Bounded wait sec (0..=60; wait_secs<=45 safe) for inline summary.")]
     pub wait_secs: Option<u64>,
 }
 
@@ -133,7 +138,7 @@ pub struct ExpControlArgs {
     pub reason: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Wait sec (0..=60) on status/retry; terminal/cancel return inline summary."
+        description = "Wait sec (0..=60; wait_secs<=45 safe) on status/retry; terminal/cancel inline summary."
     )]
     pub wait_secs: Option<u64>,
 }
@@ -292,7 +297,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let workspace_status_tool = Tool::new(
         TOOL_WORKSPACE_STATUS,
-        "Workspace health, schema versions, run counts, auditor status, and recent runs.",
+        "Workspace health, schema versions, run counts, auditor status, recent runs; include_runtime_env=true checks env once.",
         workspace_status_schema,
     )
     .with_annotations(
@@ -305,7 +310,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_submit_tool = Tool::new(
         TOOL_EXP_SUBMIT,
-        "Submit local/SSH run; pass wait_secs<=60 for inline summary (optional audit/dedup).",
+        "Submit local/SSH run; wait_secs<=45 for inline summary; unchanged audits omitted.",
         exp_submit_schema,
     )
     .with_annotations(
@@ -318,7 +323,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_control_tool = Tool::new(
         TOOL_EXP_CONTROL,
-        "Status, cancel, retry (keeps cwd_rel/env, re-audits if require_audit), or recover orphans.",
+        "Status, cancel, retry (wait_secs<=45; unchanged audits omitted), recover orphans.",
         exp_control_schema,
     )
     .with_annotations(
@@ -434,7 +439,9 @@ mod tests {
             control_wait_prop
                 .get("description")
                 .and_then(Value::as_str)
-                .is_some_and(|d| d.contains("60") && d.contains("terminal/cancel"))
+                .is_some_and(|d| d.contains("60")
+                    && d.contains("wait_secs<=45")
+                    && d.contains("terminal/cancel"))
         );
         assert!(
             control_wait_prop
@@ -483,8 +490,36 @@ mod tests {
             .as_deref()
             .ok_or("missing exp_submit description")?;
         assert!(
-            exp_submit_desc.contains("wait_secs<=60"),
-            "exp_submit description missing wait_secs<=60: {exp_submit_desc}"
+            exp_submit_desc.contains("wait_secs<=45"),
+            "exp_submit description missing wait_secs<=45: {exp_submit_desc}"
+        );
+        let exp_control_desc = exp_control
+            .description
+            .as_deref()
+            .ok_or("missing exp_control description")?;
+        assert!(
+            exp_control_desc.contains("wait_secs<=45"),
+            "exp_control description missing wait_secs<=45: {exp_control_desc}"
+        );
+        let workspace_status_desc = tools
+            .iter()
+            .find(|t| t.name.as_ref() == TOOL_WORKSPACE_STATUS)
+            .and_then(|t| t.description.as_deref())
+            .ok_or("missing workspace_status description")?;
+        assert!(
+            workspace_status_desc.contains("include_runtime_env"),
+            "workspace_status description missing include_runtime_env: {workspace_status_desc}"
+        );
+        let status_runtime_prop = &tools
+            .iter()
+            .find(|t| t.name.as_ref() == TOOL_WORKSPACE_STATUS)
+            .ok_or("missing workspace_status tool")?
+            .input_schema["properties"]["include_runtime_env"];
+        assert!(
+            status_runtime_prop
+                .get("description")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d.contains("Include cached Python/PyTorch/CUDA env snapshot once"))
         );
         let target_prop = &exp_submit.input_schema["properties"]["target"];
         assert_eq!(
@@ -509,7 +544,7 @@ mod tests {
             submit_wait_prop
                 .get("description")
                 .and_then(Value::as_str)
-                .is_some_and(|d| d.contains("60"))
+                .is_some_and(|d| d.contains("60") && d.contains("wait_secs<=45"))
         );
         assert!(
             submit_wait_prop
@@ -609,6 +644,24 @@ mod tests {
     fn args_deserialization_preserves_wire_contract() -> Result<(), Box<dyn Error>> {
         let ws: WorkspaceStatusArgs = serde_json::from_value(json!({}))?;
         assert_eq!(ws.recent_limit, None);
+        assert_eq!(ws.include_runtime_env, None);
+        assert_eq!(WorkspaceStatusInput::from(ws).include_runtime_env, None);
+
+        let ws_false: WorkspaceStatusArgs =
+            serde_json::from_value(json!({ "include_runtime_env": false }))?;
+        assert_eq!(ws_false.include_runtime_env, Some(false));
+        assert_eq!(
+            WorkspaceStatusInput::from(ws_false).include_runtime_env,
+            Some(false)
+        );
+
+        let ws_true: WorkspaceStatusArgs =
+            serde_json::from_value(json!({ "include_runtime_env": true }))?;
+        assert_eq!(ws_true.include_runtime_env, Some(true));
+        assert_eq!(
+            WorkspaceStatusInput::from(ws_true).include_runtime_env,
+            Some(true)
+        );
 
         let submit_default_target: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "t",
@@ -685,6 +738,21 @@ mod tests {
         }))?;
         assert!(matches!(log_stderr.stream, Some(LogStreamArgs::Stderr)));
         Ok(())
+    }
+
+    #[test]
+    fn server_instructions_budget_and_guidance_contract() {
+        let instructions = crate::server::SERVER_INSTRUCTIONS;
+        assert!(!instructions.is_empty());
+        assert!(
+            instructions.len() <= crate::server::MAX_SERVER_INSTRUCTIONS_BYTES,
+            "SERVER_INSTRUCTIONS bytes {} exceeded {}",
+            instructions.len(),
+            crate::server::MAX_SERVER_INSTRUCTIONS_BYTES
+        );
+        assert!(instructions.contains("wait_secs<=45"));
+        assert!(instructions.contains("include_runtime_env"));
+        assert!(instructions.contains("audit"));
     }
 
     #[test]

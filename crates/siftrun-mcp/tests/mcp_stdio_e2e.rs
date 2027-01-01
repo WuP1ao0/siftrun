@@ -1348,3 +1348,230 @@ fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
     assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }
+
+fn toml_quoted_string(raw: &str) -> String {
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[test]
+fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("tools_list_contract")?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let init_resp = client.initialize()?;
+    let init_result = init_resp.get("result").ok_or("missing initialize result")?;
+    let instructions = init_result["instructions"]
+        .as_str()
+        .ok_or("missing initialize.result.instructions")?;
+    assert!(
+        instructions.len() <= MAX_SERVER_INSTRUCTIONS_BYTES,
+        "instructions length {} exceeded {}B",
+        instructions.len(),
+        MAX_SERVER_INSTRUCTIONS_BYTES
+    );
+    assert!(instructions.contains("wait_secs<=45"));
+    assert!(instructions.contains("include_runtime_env"));
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert!(
+        list_result_json.len() <= 3800,
+        "tools/list serialized bytes {} exceeded 3800B",
+        list_result_json.len()
+    );
+    assert!(
+        list_result_json.len() <= MAX_TOOLS_LIST_BYTES,
+        "tools/list serialized bytes {} exceeded {}B",
+        list_result_json.len(),
+        MAX_TOOLS_LIST_BYTES
+    );
+    assert!(list_result_json.contains("wait_secs<=45"));
+    assert!(list_result_json.contains("include_runtime_env"));
+
+    let tools = list_result["tools"]
+        .as_array()
+        .ok_or("tools/list result.tools is not an array")?;
+    let workspace_status = tools
+        .iter()
+        .find(|t| t["name"] == json!("workspace_status"))
+        .ok_or("missing workspace_status in tools/list")?;
+    let runtime_prop = &workspace_status["inputSchema"]["properties"]["include_runtime_env"];
+    assert!(runtime_prop.is_object());
+    assert!(
+        workspace_status["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("include_runtime_env"))
+    );
+
+    let exp_submit = tools
+        .iter()
+        .find(|t| t["name"] == json!("exp_submit"))
+        .ok_or("missing exp_submit in tools/list")?;
+    assert!(
+        exp_submit["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("wait_secs<=45"))
+    );
+    assert!(
+        exp_submit["inputSchema"]["properties"]["wait_secs"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("wait_secs<=45"))
+    );
+
+    let exp_control = tools
+        .iter()
+        .find(|t| t["name"] == json!("exp_control"))
+        .ok_or("missing exp_control in tools/list")?;
+    assert!(
+        exp_control["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("wait_secs<=45"))
+    );
+    assert!(
+        exp_control["inputSchema"]["properties"]["wait_secs"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("wait_secs<=45"))
+    );
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 2);
+    assert!(max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_workspace_status_runtime_env_probe_and_cache() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("runtime_env_probe")?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let (default_env, default_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!default_err);
+    assert_eq!(default_env["status"], json!("ok"));
+    assert!(
+        default_env["data"]
+            .get("runtime_env")
+            .is_none_or(Value::is_null)
+    );
+
+    let (first_env, first_err) =
+        client.call_tool("workspace_status", json!({ "include_runtime_env": true }))?;
+    assert!(!first_err);
+    let first_snapshot = first_env["data"]
+        .get("runtime_env")
+        .filter(|value| value.is_object())
+        .ok_or("missing runtime_env snapshot")?;
+    assert!(
+        first_snapshot["python_version"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty()),
+        "runtime_env missing python_version: {first_snapshot}"
+    );
+
+    let (second_env, second_err) =
+        client.call_tool("workspace_status", json!({ "include_runtime_env": true }))?;
+    assert!(!second_err);
+    let second_snapshot = second_env["data"]
+        .get("runtime_env")
+        .filter(|value| value.is_object())
+        .ok_or("missing cached runtime_env snapshot")?;
+    assert_eq!(first_snapshot, second_snapshot);
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 4);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_exp_submit_inline_probe_auto_skip_and_audit_dedup() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("audit_dedup_inline_probe")?;
+    let python = find_python_binary().ok_or("python interpreter not found")?;
+    std::fs::write(ws.path().join("train.py"), "print('step=1 loss=0.5')\n")?;
+    let auditor_script = "import sys; open(sys.argv[sys.argv.index('--response') + 1], 'w').write('{\"ok\":true,\"result\":{}}')";
+    let config = [
+        "config_version = 1".to_owned(),
+        "workspace_id = \"audit_dedup_lab\"".to_owned(),
+        "[auditor]".to_owned(),
+        "kind = \"manusift\"".to_owned(),
+        format!("executable = {}", toml_quoted_string(&python)),
+        format!(
+            "prefix_args = [\"-c\", {}]",
+            toml_quoted_string(auditor_script)
+        ),
+        "timeout_ms = 10000".to_owned(),
+    ]
+    .join("\n");
+    std::fs::write(ws.path().join("siftrun.toml"), config)?;
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let (probe_env, probe_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "inline_probe_run",
+            "command": [python.as_str(), "-c", "print('probe_ok')"],
+            "wait_secs": 10
+        }),
+    )?;
+    assert!(!probe_err, "inline probe submit failed: {probe_env}");
+    assert_eq!(probe_env["status"], json!("ok"));
+    assert_eq!(probe_env["data"]["status"], json!("succeeded"));
+    assert!(
+        probe_env["data"]
+            .get("audit_summary")
+            .is_none_or(Value::is_null)
+    );
+
+    let (first_env, first_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "train_script_first",
+            "command": [python.as_str(), "train.py"],
+            "wait_secs": 10
+        }),
+    )?;
+    assert!(!first_err, "first script submit failed: {first_env}");
+    assert_eq!(first_env["status"], json!("ok"));
+    assert_eq!(first_env["data"]["status"], json!("succeeded"));
+    let first_audit = first_env["data"]
+        .get("audit_summary")
+        .filter(|value| value.is_object())
+        .ok_or("first real script submit missing audit_summary")?;
+    assert_eq!(first_audit["auditor_id"], json!("manusift"));
+    assert_eq!(first_audit["verdict"], json!("pass"));
+
+    let (second_env, second_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "train_script_second",
+            "command": [python.as_str(), "train.py"],
+            "wait_secs": 10
+        }),
+    )?;
+    assert!(!second_err, "second script submit failed: {second_env}");
+    assert_eq!(second_env["status"], json!("ok"));
+    assert_eq!(second_env["data"]["status"], json!("succeeded"));
+    assert!(
+        second_env["data"]
+            .get("audit_summary")
+            .is_none_or(Value::is_null),
+        "second unchanged submit should omit audit_summary: {second_env}"
+    );
+    assert!(
+        second_env["data"]["next_hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("audit unchanged")),
+        "second unchanged submit missing audit unchanged hint: {second_env}"
+    );
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 4);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
