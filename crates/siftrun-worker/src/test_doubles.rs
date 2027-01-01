@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use siftrun_core::{
-    AUDIT_SUMMARY_SCHEMA_VERSION, AuditFinding, AuditRequest, AuditSeverity, AuditSummary,
-    AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError, ExecOutcome,
-    ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief, ExperimentEventRecord,
-    ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore, ExtractedMetric,
-    LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MAX_LOG_LIMIT, MetricQuery,
-    MetricRecord, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, StatusCounts,
-    StatusTransition, WorkspaceId, WorkspaceRecord,
+    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactEntry, AuditFinding, AuditRequest, AuditSeverity,
+    AuditSummary, AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError,
+    ExecOutcome, ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief,
+    ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
+    ExtractedMetric, LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MAX_LOG_LIMIT,
+    MetricQuery, MetricRecord, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
+    ReproBookmark, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
 };
+
+const MAX_PHASE_A_ITEM_LIMIT: u32 = 512;
 use tokio::sync::Notify;
 
 use crate::summary::{ParsedSearchTerm, line_matches_parsed_term, parse_structured_search_terms};
@@ -388,6 +390,20 @@ impl PaperAuditor for SwitchableAuditorStub {
     }
 }
 
+#[derive(Clone)]
+struct StoredRunArtifact {
+    artifact_id: i64,
+    exp_id: ExperimentId,
+    entry: ArtifactEntry,
+    recorded_at_ms: i64,
+}
+
+#[derive(Clone)]
+struct StoredReproBookmark {
+    bookmark_id: i64,
+    bookmark: ReproBookmark,
+}
+
 #[derive(Default)]
 struct StoreState {
     workspaces: HashMap<WorkspaceId, WorkspaceRecord>,
@@ -400,6 +416,10 @@ struct StoreState {
     metrics: HashMap<ExperimentId, Vec<MetricRecord>>,
     next_metric_id: i64,
     audits: HashMap<ExperimentId, Vec<AuditSummary>>,
+    artifacts: Vec<StoredRunArtifact>,
+    next_artifact_id: i64,
+    bookmarks: Vec<StoredReproBookmark>,
+    next_bookmark_id: i64,
 }
 
 pub(crate) struct InMemoryStore {
@@ -415,6 +435,8 @@ impl InMemoryStore {
                 next_event_id: 1,
                 next_chunk_id: 1,
                 next_metric_id: 1,
+                next_artifact_id: 1,
+                next_bookmark_id: 1,
                 ..StoreState::default()
             }),
             record_metrics_calls: AtomicU64::new(0),
@@ -932,6 +954,208 @@ impl ExperimentStore for InMemoryStore {
             }
         }
         Ok(counts)
+    }
+
+    fn record_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        entries: &[ArtifactEntry],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut normalized = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut candidate = entry.clone();
+            candidate.normalize_and_cap()?;
+            candidate.validate()?;
+            if !candidate.is_text {
+                candidate.text_excerpt = None;
+            }
+            let _ = i64::try_from(candidate.size_bytes).map_err(|_| {
+                CoreError::InvalidInput(format!(
+                    "run_artifacts.size_bytes exceeds i64 range: {}",
+                    candidate.size_bytes
+                ))
+            })?;
+            normalized.push(candidate);
+        }
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let mut guard = lock_guard(&self.state);
+        if !guard.experiments.contains_key(exp_id) {
+            return Err(CoreError::StorageFailure(format!(
+                "experiment does not exist: {exp_id}"
+            )));
+        }
+        for entry in normalized {
+            let existing_idx = guard.artifacts.iter().position(|stored| {
+                &stored.exp_id == exp_id
+                    && stored.entry.path_rel == entry.path_rel
+                    && stored.entry.change_kind == entry.change_kind
+            });
+            if let Some(idx) = existing_idx {
+                guard.artifacts[idx].entry = entry;
+                guard.artifacts[idx].recorded_at_ms = now_ms;
+            } else {
+                let artifact_id = guard.next_artifact_id;
+                guard.next_artifact_id += 1;
+                guard.artifacts.push(StoredRunArtifact {
+                    artifact_id,
+                    exp_id: exp_id.clone(),
+                    entry,
+                    recorded_at_ms: now_ms,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn list_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let max_items = usize::try_from(limit.min(MAX_PHASE_A_ITEM_LIMIT)).unwrap_or(usize::MAX);
+        let guard = lock_guard(&self.state);
+        let mut items: Vec<&StoredRunArtifact> = guard
+            .artifacts
+            .iter()
+            .filter(|stored| &stored.exp_id == exp_id)
+            .collect();
+        items.sort_by(|left, right| {
+            right
+                .recorded_at_ms
+                .cmp(&left.recorded_at_ms)
+                .then_with(|| left.entry.path_rel.cmp(&right.entry.path_rel))
+                .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+        });
+        items.truncate(max_items);
+        Ok(items
+            .into_iter()
+            .map(|stored| stored.entry.clone())
+            .collect())
+    }
+
+    fn search_run_artifacts_fts(
+        &self,
+        workspace_id: &WorkspaceId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let terms = parse_structured_search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_items = usize::try_from(limit.min(MAX_PHASE_A_ITEM_LIMIT)).unwrap_or(usize::MAX);
+        let guard = lock_guard(&self.state);
+        let workspace_exp_ids: HashSet<ExperimentId> = guard
+            .experiments
+            .values()
+            .filter(|rec| &rec.workspace_id == workspace_id)
+            .map(|rec| rec.exp_id.clone())
+            .collect();
+        let mut items: Vec<&StoredRunArtifact> = guard
+            .artifacts
+            .iter()
+            .filter(|stored| workspace_exp_ids.contains(&stored.exp_id))
+            .filter(|stored| {
+                let excerpt_lower = stored
+                    .entry
+                    .text_excerpt
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let path_lower = stored.entry.path_rel.to_lowercase();
+                terms.iter().all(|term| {
+                    excerpt_lower.contains(term.text.as_str())
+                        || path_lower.contains(term.text.as_str())
+                })
+            })
+            .collect();
+        items.sort_by(|left, right| {
+            right
+                .recorded_at_ms
+                .cmp(&left.recorded_at_ms)
+                .then_with(|| left.entry.path_rel.cmp(&right.entry.path_rel))
+                .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+        });
+        items.truncate(max_items);
+        Ok(items
+            .into_iter()
+            .map(|stored| stored.entry.clone())
+            .collect())
+    }
+
+    fn upsert_repro_bookmark(&self, bookmark: &ReproBookmark) -> Result<i64, CoreError> {
+        bookmark.validate()?;
+        let mut guard = lock_guard(&self.state);
+        if let Some(exp_id) = bookmark.exp_id.as_ref() {
+            let belongs_to_workspace = guard
+                .experiments
+                .get(exp_id)
+                .is_some_and(|record| record.workspace_id == bookmark.workspace_id);
+            if !belongs_to_workspace {
+                return Err(CoreError::InvalidInput(format!(
+                    "bookmark exp_id must reference an experiment in workspace {}: {exp_id}",
+                    bookmark.workspace_id
+                )));
+            }
+        }
+        let existing_idx = guard.bookmarks.iter().position(|stored| {
+            stored.bookmark.workspace_id == bookmark.workspace_id
+                && stored.bookmark.kind == bookmark.kind
+                && stored.bookmark.bookmark_key == bookmark.bookmark_key
+        });
+        if let Some(idx) = existing_idx {
+            let bookmark_id = guard.bookmarks[idx].bookmark_id;
+            let created_at_ms = guard.bookmarks[idx].bookmark.created_at_ms;
+            let mut updated = bookmark.clone();
+            updated.created_at_ms = created_at_ms;
+            guard.bookmarks[idx].bookmark = updated;
+            return Ok(bookmark_id);
+        }
+        let bookmark_id = guard.next_bookmark_id;
+        guard.next_bookmark_id += 1;
+        guard.bookmarks.push(StoredReproBookmark {
+            bookmark_id,
+            bookmark: bookmark.clone(),
+        });
+        Ok(bookmark_id)
+    }
+
+    fn list_repro_bookmarks(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ReproBookmark>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let max_items = usize::try_from(limit.min(MAX_PHASE_A_ITEM_LIMIT)).unwrap_or(usize::MAX);
+        let guard = lock_guard(&self.state);
+        let mut items: Vec<&StoredReproBookmark> = guard
+            .bookmarks
+            .iter()
+            .filter(|stored| &stored.bookmark.workspace_id == workspace_id)
+            .collect();
+        items.sort_by(|left, right| {
+            right
+                .bookmark
+                .updated_at_ms
+                .cmp(&left.bookmark.updated_at_ms)
+                .then_with(|| right.bookmark_id.cmp(&left.bookmark_id))
+        });
+        items.truncate(max_items);
+        Ok(items
+            .into_iter()
+            .map(|stored| stored.bookmark.clone())
+            .collect())
     }
 }
 

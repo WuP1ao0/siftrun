@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use siftrun_core::{
-    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactRef, AuditFinding, AuditMode, AuditRequest,
-    AuditSeverity, AuditSummary, AuditVerdict, CompressionStats, ControlAction, CoreError,
-    ENVELOPE_VERSION, EnvelopeStatus, ErrorCode, ExecTargetSpec, ExpControlData, ExpControlInput,
-    ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentStatus, ExperimentStore,
-    ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogQueryMode,
-    LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS, MetricQuery,
-    MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, RequestId,
-    ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId,
-    WorkspaceStatusData, WorkspaceStatusInput, truncate_utf8_bytes,
+    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditFinding,
+    AuditMode, AuditRequest, AuditSeverity, AuditSummary, AuditVerdict, CompressionStats,
+    ControlAction, CoreError, ENVELOPE_VERSION, EnvelopeStatus, ErrorCode, ExecTargetSpec,
+    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentStatus,
+    ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
+    LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS,
+    MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor,
+    ReproBookmark, ReproBookmarkKind, RequestId, ResponseEnvelope, StatusTransition, SystemClock,
+    WorkspaceConfig, WorkspaceId, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput,
+    truncate_utf8_bytes,
 };
 use tokio::sync::Notify;
 
@@ -171,21 +172,29 @@ impl PaperAuditor for SequencedAuditor {
 
 struct ConcurrentSameFindingsAuditor {
     calls: AtomicU64,
-    first_arrived: Notify,
-    second_arrived: Notify,
+    entered: Notify,
+    release: Notify,
 }
 
 impl ConcurrentSameFindingsAuditor {
     fn new() -> Self {
         Self {
             calls: AtomicU64::new(0),
-            first_arrived: Notify::new(),
-            second_arrived: Notify::new(),
+            entered: Notify::new(),
+            release: Notify::new(),
         }
     }
 
     fn call_count(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
+    }
+
+    async fn wait_until_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release_audit(&self) {
+        self.release.notify_one();
     }
 }
 
@@ -202,15 +211,10 @@ impl PaperAuditor for ConcurrentSameFindingsAuditor {
         &'a self,
         _request: &'a AuditRequest,
     ) -> Pin<Box<dyn Future<Output = Result<AuditSummary, CoreError>> + Send + 'a>> {
-        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
-            if call == 0 {
-                self.first_arrived.notify_one();
-                self.second_arrived.notified().await;
-            } else {
-                self.second_arrived.notify_one();
-                self.first_arrived.notified().await;
-            }
+            self.entered.notify_one();
+            self.release.notified().await;
             Ok(audit_summary_with(
                 AuditVerdict::Warn,
                 2,
@@ -7934,14 +7938,25 @@ fn inline_summary_and_audit_cobudget_preserves_root_cause_across_all_four_zero_p
         assert_eq!(status_env.status, EnvelopeStatus::Ok);
         let status_data = status_env.data.ok_or("missing status wait data")?;
         assert_eq!(status_data.current_status, Some(ExperimentStatus::Failed));
-        assert_cobudget_audit_and_summary(
-            "status_wait",
-            status_json.len(),
-            status_env.truncated,
-            &status_env.truncation_meta,
-            status_data.audit_summary.as_ref(),
-            status_data.summary.as_ref(),
-        )?;
+        assert!(status_json.len() <= MAX_ENVELOPE_BYTES);
+        assert!(!status_env.truncated);
+        assert!(status_env.truncation_meta.is_none());
+        assert!(status_data.audit_summary.is_none());
+        let status_summary = status_data
+            .summary
+            .as_ref()
+            .ok_or("status_wait: missing inline summary")?;
+        let status_joined: String = status_summary
+            .log_lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            status_joined.contains("flash_attention_kernel.py")
+                && status_joined.contains("ROOT_CAUSE_SENTINEL"),
+            "status_wait: missing root cause in summary.log_lines: {status_joined}"
+        );
 
         let retry_json = runtime
             .control_experiment_json(
@@ -8038,11 +8053,7 @@ fn inline_summary_and_audit_cobudget_preserves_root_cause_across_all_four_zero_p
             .data
             .ok_or("missing wait_secs=0 status data")?;
         assert!(status_nowait_data.summary.is_none());
-        let status_full_audit = status_nowait_data
-            .audit_summary
-            .ok_or("missing wait_secs=0 status audit_summary")?;
-        assert_eq!(status_full_audit.findings_total, 16);
-        assert_eq!(status_full_audit.findings.len(), 16);
+        assert!(status_nowait_data.audit_summary.is_none());
 
         Ok::<(), Box<dyn Error>>(())
     })?
@@ -14410,8 +14421,8 @@ fn auditor_unavailable_error_clears_emitted_signature_for_submit_and_retry()
 }
 
 #[test]
-fn concurrent_implicit_submits_emit_identical_findings_at_most_once() -> Result<(), Box<dyn Error>>
-{
+fn concurrent_implicit_submits_singleflight_audit_and_emit_identical_findings_once()
+-> Result<(), Box<dyn Error>> {
     run_async(async {
         let temp = TempWorkspace::new("audit_sig_concurrent")?;
         let source_path = temp.path.join("train.py");
@@ -14453,6 +14464,9 @@ fn concurrent_implicit_submits_emit_identical_findings_at_most_once() -> Result<
                 .submit_experiment(second_request, second_input)
                 .await
         });
+        auditor.wait_until_entered().await;
+        tokio::task::yield_now().await;
+        auditor.release_audit();
         let first_env = first_task
             .await
             .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -14463,13 +14477,14 @@ fn concurrent_implicit_submits_emit_identical_findings_at_most_once() -> Result<
         assert_eq!(second_env.status, EnvelopeStatus::Ok);
         let first_data = first_env.data.ok_or("missing concurrent first data")?;
         let second_data = second_env.data.ok_or("missing concurrent second data")?;
-        assert_eq!(auditor.call_count(), 2);
-        let emitted_count = usize::from(first_data.audit_summary.is_some())
-            + usize::from(second_data.audit_summary.is_some());
-        assert_eq!(emitted_count, 1);
-        let unchanged_hint_count = usize::from(first_data.next_hint.contains("audit unchanged"))
-            + usize::from(second_data.next_hint.contains("audit unchanged"));
-        assert_eq!(unchanged_hint_count, 1);
+        assert_eq!(auditor.call_count(), 1);
+        assert_eq!(
+            first_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Warn)
+        );
+        assert!(second_data.audit_summary.is_none());
+        assert!(!first_data.next_hint.contains("audit unchanged"));
+        assert!(second_data.next_hint.contains("audit unchanged"));
         let _ = runtime.wait_for_experiment(&first_data.exp_id).await?;
         let _ = runtime.wait_for_experiment(&second_data.exp_id).await?;
         Ok::<(), Box<dyn Error>>(())
@@ -14477,7 +14492,7 @@ fn concurrent_implicit_submits_emit_identical_findings_at_most_once() -> Result<
 }
 
 #[test]
-fn status_long_poll_omits_in_progress_audit_but_keeps_immediate_and_terminal_audit()
+fn status_omits_delivered_audit_on_immediate_and_terminal_polls_while_keeping_summary()
 -> Result<(), Box<dyn Error>> {
     run_async(async {
         let temp = TempWorkspace::new("status_poll_audit_omit")?;
@@ -14557,13 +14572,7 @@ fn status_long_poll_omits_in_progress_audit_but_keeps_immediate_and_terminal_aud
             running_nowait_data.current_status,
             Some(ExperimentStatus::Running)
         );
-        assert_eq!(
-            running_nowait_data
-                .audit_summary
-                .as_ref()
-                .map(|a| a.verdict),
-            Some(AuditVerdict::Pass)
-        );
+        assert!(running_nowait_data.audit_summary.is_none());
 
         release.notify_waiters();
         let finished = runtime.wait_for_experiment(&exp_id).await?;
@@ -14588,10 +14597,7 @@ fn status_long_poll_omits_in_progress_audit_but_keeps_immediate_and_terminal_aud
             terminal_wait_data.current_status,
             Some(ExperimentStatus::Succeeded)
         );
-        assert_eq!(
-            terminal_wait_data.audit_summary.as_ref().map(|a| a.verdict),
-            Some(AuditVerdict::Pass)
-        );
+        assert!(terminal_wait_data.audit_summary.is_none());
         assert!(terminal_wait_data.summary.is_some());
         Ok::<(), Box<dyn Error>>(())
     })?
@@ -14924,5 +14930,747 @@ fn parse_runtime_env_probe_stdout_validates_clamps_and_bounds() -> Result<(), Bo
         .err()
         .ok_or("expected missing python_version error")?;
     assert_eq!(missing_python, "probe_missing_python_version");
+    Ok(())
+}
+
+#[test]
+fn status_suppresses_delivered_audit_and_emits_changed_fresh_fail_unavailable()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("status_audit_suppression")?;
+        std::fs::write(temp.path.join("train.py"), "print('v1')\n")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"ok\n".to_vec())],
+            Some(0),
+            Some(8701),
+        ));
+        let auditor = Arc::new(SwitchableAuditorStub::new(SwitchableAuditMode::Pass));
+        let clock = Arc::new(FakeClock::new(1_700_003_000_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config.clone(),
+        )?;
+        let mut submit_input = sample_submit_input("status_suppress_pass", None);
+        submit_input.run_audit = None;
+        submit_input.wait_secs = Some(0);
+        let submit_env = runtime
+            .submit_experiment(RequestId::new("req_status_suppress_submit")?, submit_input)
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env
+            .data
+            .ok_or("missing status suppression submit data")?;
+        assert_eq!(
+            submit_data.audit_summary.as_ref().map(|a| a.verdict),
+            Some(AuditVerdict::Pass)
+        );
+        let exp_id = submit_data.exp_id;
+        let _ = runtime.wait_for_experiment(&exp_id).await?;
+
+        let status_immediate = runtime
+            .control_experiment(
+                RequestId::new("req_status_suppress_immediate")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        let status_immediate_data = status_immediate
+            .data
+            .ok_or("missing immediate suppressed status data")?;
+        assert!(status_immediate_data.audit_summary.is_none());
+
+        let status_terminal = runtime
+            .control_experiment(
+                RequestId::new("req_status_suppress_terminal")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(1),
+                },
+            )
+            .await;
+        let status_terminal_data = status_terminal
+            .data
+            .ok_or("missing terminal suppressed status data")?;
+        assert!(status_terminal_data.audit_summary.is_none());
+        assert!(status_terminal_data.summary.is_some());
+
+        let changed_summary = audit_summary_with(
+            AuditVerdict::Warn,
+            2,
+            vec![
+                audit_finding("R_CHANGED_1", AuditSeverity::Critical, "changed one"),
+                audit_finding("R_CHANGED_2", AuditSeverity::Warning, "changed two"),
+            ],
+        );
+        store.record_audit(&exp_id, &changed_summary, 1_700_003_000_100)?;
+        let status_changed = runtime
+            .control_experiment(
+                RequestId::new("req_status_changed")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        let status_changed_data = status_changed.data.ok_or("missing changed status data")?;
+        let changed_audit = status_changed_data
+            .audit_summary
+            .as_ref()
+            .ok_or("changed findings must be emitted on status")?;
+        assert_eq!(changed_audit.verdict, AuditVerdict::Warn);
+        assert_eq!(changed_audit.findings_total, 2);
+
+        let status_changed_repeat = runtime
+            .control_experiment(
+                RequestId::new("req_status_changed_repeat")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        let status_changed_repeat_data = status_changed_repeat
+            .data
+            .ok_or("missing changed repeat status data")?;
+        assert!(status_changed_repeat_data.audit_summary.is_none());
+
+        let fresh_runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::clone(&auditor) as Arc<dyn PaperAuditor>,
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+        let fresh_status = fresh_runtime
+            .control_experiment(
+                RequestId::new("req_status_fresh")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        let fresh_status_data = fresh_status.data.ok_or("missing fresh status data")?;
+        let fresh_audit = fresh_status_data
+            .audit_summary
+            .as_ref()
+            .ok_or("undelivered fresh-runtime status must emit audit")?;
+        assert_eq!(fresh_audit.verdict, AuditVerdict::Warn);
+        assert_eq!(fresh_audit.findings_total, 2);
+
+        let fresh_repeat = fresh_runtime
+            .control_experiment(
+                RequestId::new("req_status_fresh_repeat")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: Some(0),
+                },
+            )
+            .await;
+        let fresh_repeat_data = fresh_repeat
+            .data
+            .ok_or("missing fresh repeat status data")?;
+        assert!(fresh_repeat_data.audit_summary.is_none());
+
+        let fail_summary = audit_summary_with(
+            AuditVerdict::Fail,
+            1,
+            vec![audit_finding(
+                "R_BLOCKING",
+                AuditSeverity::Critical,
+                "blocking failure",
+            )],
+        );
+        store.record_audit(&exp_id, &fail_summary, 1_700_003_000_200)?;
+        for request_tag in ["fail_first", "fail_second"] {
+            let fail_status = fresh_runtime
+                .control_experiment(
+                    RequestId::new(format!("req_status_{request_tag}"))?,
+                    ExpControlInput {
+                        action: ControlAction::Status,
+                        exp_id: Some(exp_id.clone()),
+                        reason: None,
+                        wait_secs: Some(0),
+                    },
+                )
+                .await;
+            let fail_data = fail_status.data.ok_or("missing fail status data")?;
+            assert_eq!(
+                fail_data.audit_summary.as_ref().map(|a| a.verdict),
+                Some(AuditVerdict::Fail)
+            );
+        }
+
+        let unavailable_summary = AuditSummary::unavailable("status_stub", "binary_missing", 3);
+        store.record_audit(&exp_id, &unavailable_summary, 1_700_003_000_300)?;
+        for request_tag in ["unavailable_first", "unavailable_second"] {
+            let unavailable_status = fresh_runtime
+                .control_experiment(
+                    RequestId::new(format!("req_status_{request_tag}"))?,
+                    ExpControlInput {
+                        action: ControlAction::Status,
+                        exp_id: Some(exp_id.clone()),
+                        reason: None,
+                        wait_secs: Some(0),
+                    },
+                )
+                .await;
+            let unavailable_data = unavailable_status
+                .data
+                .ok_or("missing unavailable status data")?;
+            assert_eq!(
+                unavailable_data.audit_summary.as_ref().map(|a| a.verdict),
+                Some(AuditVerdict::Unavailable)
+            );
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+fn seed_store_workspace_experiment(
+    store: &InMemoryStore,
+    workspace_id: &WorkspaceId,
+    exp_id: &ExperimentId,
+    now_ms: i64,
+) -> Result<(), Box<dyn Error>> {
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: workspace_id.clone(),
+        root_path: "phase_a_workspace".to_owned(),
+        config_version: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    })?;
+    store.create_experiment(&NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id: workspace_id.clone(),
+        name: "phase_a_run".to_owned(),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: now_ms,
+    })?;
+    Ok(())
+}
+
+fn phase_a_artifact(
+    path_rel: &str,
+    change_kind: ArtifactChangeKind,
+    is_text: bool,
+    text_excerpt: Option<&str>,
+) -> ArtifactEntry {
+    ArtifactEntry {
+        path_rel: path_rel.to_owned(),
+        change_kind,
+        size_bytes: 128,
+        sha256: None,
+        mtime_ms: Some(1_700_003_100_000),
+        is_text,
+        text_excerpt: text_excerpt.map(str::to_owned),
+    }
+}
+
+#[test]
+fn in_memory_store_phase_a_artifacts_and_bookmarks_match_contract() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws_a = WorkspaceId::new("ws_phase_a")?;
+    let ws_b = WorkspaceId::new("ws_phase_b")?;
+    let exp_a = ExperimentId::new("exp_phase_a_1")?;
+    let exp_shared = ExperimentId::new("exp_phase_a_2")?;
+    let exp_b = ExperimentId::new("exp_phase_b_1")?;
+    seed_store_workspace_experiment(&store, &ws_a, &exp_a, 1_000)?;
+    seed_store_workspace_experiment(&store, &ws_a, &exp_shared, 1_000)?;
+    seed_store_workspace_experiment(&store, &ws_b, &exp_b, 1_000)?;
+
+    let binary = phase_a_artifact(
+        "runs\\exp_a\\weights.bin",
+        ArtifactChangeKind::Created,
+        false,
+        Some("must be cleared"),
+    );
+    let text = phase_a_artifact(
+        "runs/exp_a/log.txt",
+        ArtifactChangeKind::Modified,
+        true,
+        Some("step=1 loss=0.42 SHARED_NEEDLE alpha"),
+    );
+    store.record_run_artifacts(&exp_a, &[binary, text], 1_000)?;
+    let listed = store.list_run_artifacts(&exp_a, 10)?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].path_rel, "runs/exp_a/log.txt");
+    assert_eq!(listed[1].path_rel, "runs/exp_a/weights.bin");
+    assert_eq!(listed[1].text_excerpt, None);
+
+    let updated_text = phase_a_artifact(
+        "runs/exp_a/log.txt",
+        ArtifactChangeKind::Modified,
+        true,
+        Some("step=2 loss=0.20 SHARED_NEEDLE alpha"),
+    );
+    let mut updated_text = updated_text;
+    updated_text.size_bytes = 256;
+    store.record_run_artifacts(&exp_a, &[updated_text], 2_000)?;
+    let listed_after_upsert = store.list_run_artifacts(&exp_a, 10)?;
+    assert_eq!(listed_after_upsert.len(), 2);
+    assert_eq!(listed_after_upsert[0].path_rel, "runs/exp_a/log.txt");
+    assert_eq!(listed_after_upsert[0].size_bytes, 256);
+    assert_eq!(
+        listed_after_upsert[0].text_excerpt.as_deref(),
+        Some("step=2 loss=0.20 SHARED_NEEDLE alpha")
+    );
+
+    let dup_created = phase_a_artifact(
+        "runs/exp_a/dup.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("dup created"),
+    );
+    let dup_modified = phase_a_artifact(
+        "runs/exp_a/dup.txt",
+        ArtifactChangeKind::Modified,
+        true,
+        Some("dup modified"),
+    );
+    store.record_run_artifacts(&exp_a, &[dup_created], 4_000)?;
+    store.record_run_artifacts(&exp_a, &[dup_modified], 4_000)?;
+    let ordered = store.list_run_artifacts(&exp_a, 10)?;
+    assert_eq!(ordered[0].path_rel, "runs/exp_a/dup.txt");
+    assert_eq!(ordered[0].change_kind, ArtifactChangeKind::Modified);
+    assert_eq!(ordered[1].change_kind, ArtifactChangeKind::Created);
+    assert_eq!(ordered[2].path_rel, "runs/exp_a/log.txt");
+    assert_eq!(ordered[3].path_rel, "runs/exp_a/weights.bin");
+    assert!(store.list_run_artifacts(&exp_a, 0)?.is_empty());
+    let one = store.list_run_artifacts(&exp_a, 1)?;
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].change_kind, ArtifactChangeKind::Modified);
+
+    let text_to_binary = phase_a_artifact(
+        "runs/exp_a/classify.txt",
+        ArtifactChangeKind::Present,
+        true,
+        Some("UNIQUE_OLD_EXCERPT_TOKEN"),
+    );
+    store.record_run_artifacts(&exp_a, &[text_to_binary], 5_000)?;
+    assert_eq!(
+        store
+            .search_run_artifacts_fts(&ws_a, "UNIQUE_OLD_EXCERPT_TOKEN", 10)?
+            .len(),
+        1
+    );
+    let count_before_binary_upsert = store.list_run_artifacts(&exp_a, 10)?.len();
+    let binary_upsert = phase_a_artifact(
+        "runs/exp_a/classify.txt",
+        ArtifactChangeKind::Present,
+        false,
+        Some("UNIQUE_OLD_EXCERPT_TOKEN retained attempt"),
+    );
+    let mut binary_upsert = binary_upsert;
+    binary_upsert.size_bytes = 999;
+    store.record_run_artifacts(&exp_a, &[binary_upsert], 6_000)?;
+    assert_eq!(
+        store.list_run_artifacts(&exp_a, 10)?.len(),
+        count_before_binary_upsert
+    );
+    assert!(
+        store
+            .search_run_artifacts_fts(&ws_a, "UNIQUE_OLD_EXCERPT_TOKEN", 10)?
+            .is_empty()
+    );
+    let listed_after_binary = store.list_run_artifacts(&exp_a, 10)?;
+    assert_eq!(listed_after_binary[0].path_rel, "runs/exp_a/classify.txt");
+    assert!(!listed_after_binary[0].is_text);
+    assert_eq!(listed_after_binary[0].text_excerpt, None);
+    assert_eq!(listed_after_binary[0].size_bytes, 999);
+
+    let ws_b_artifact = phase_a_artifact(
+        "runs/exp_b/train.py",
+        ArtifactChangeKind::Present,
+        true,
+        Some("SHARED_NEEDLE beta"),
+    );
+    store.record_run_artifacts(&exp_b, &[ws_b_artifact], 3_000)?;
+    let shared_a = phase_a_artifact(
+        "runs/exp_a/shared.txt",
+        ArtifactChangeKind::Present,
+        true,
+        Some("SHARED_NEEDLE gamma"),
+    );
+    store.record_run_artifacts(&exp_shared, &[shared_a], 3_000)?;
+
+    let search_a = store.search_run_artifacts_fts(&ws_a, "shared_needle", 10)?;
+    assert_eq!(search_a.len(), 2);
+    assert!(
+        search_a
+            .iter()
+            .all(|entry| entry.path_rel.starts_with("runs/exp_a/"))
+    );
+    let search_a_path = store.search_run_artifacts_fts(&ws_a, "runs/exp_a log", 10)?;
+    assert_eq!(search_a_path.len(), 1);
+    assert_eq!(search_a_path[0].path_rel, "runs/exp_a/log.txt");
+    let search_b = store.search_run_artifacts_fts(&ws_b, "SHARED_NEEDLE", 10)?;
+    assert_eq!(search_b.len(), 1);
+    assert_eq!(search_b[0].path_rel, "runs/exp_b/train.py");
+    assert!(store.search_run_artifacts_fts(&ws_a, "   ", 10)?.is_empty());
+    assert!(
+        store
+            .search_run_artifacts_fts(&ws_a, "shared_needle", 0)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_run_artifacts_fts(&ws_a, "missing_token", 10)?
+            .is_empty()
+    );
+    let limited = store.search_run_artifacts_fts(&ws_a, "shared_needle", 1)?;
+    assert_eq!(limited.len(), 1);
+
+    let mut bookmark = ReproBookmark {
+        workspace_id: ws_a.clone(),
+        exp_id: Some(exp_a.clone()),
+        kind: ReproBookmarkKind::Pin,
+        bookmark_key: "best_checkpoint".to_owned(),
+        note: Some("first note".to_owned()),
+        payload_json: "{\"step\":1}".to_owned(),
+        created_at_ms: 10_000,
+        updated_at_ms: 10_000,
+    };
+    let first_id = store.upsert_repro_bookmark(&bookmark)?;
+    let mut bookmark_update = bookmark.clone();
+    bookmark_update.note = Some("second note".to_owned());
+    bookmark_update.payload_json = "{\"step\":2}".to_owned();
+    bookmark_update.created_at_ms = 99_999;
+    bookmark_update.updated_at_ms = 20_000;
+    let second_id = store.upsert_repro_bookmark(&bookmark_update)?;
+    assert_eq!(first_id, second_id);
+    let bookmarks = store.list_repro_bookmarks(&ws_a, 10)?;
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0].note.as_deref(), Some("second note"));
+    assert_eq!(bookmarks[0].payload_json, "{\"step\":2}");
+    assert_eq!(bookmarks[0].created_at_ms, 10_000);
+    assert_eq!(bookmarks[0].updated_at_ms, 20_000);
+
+    let newer_bookmark = ReproBookmark {
+        workspace_id: ws_a.clone(),
+        exp_id: None,
+        kind: ReproBookmarkKind::Note,
+        bookmark_key: "note_a".to_owned(),
+        note: Some("newer".to_owned()),
+        payload_json: "{}".to_owned(),
+        created_at_ms: 30_000,
+        updated_at_ms: 30_000,
+    };
+    let newer_id = store.upsert_repro_bookmark(&newer_bookmark)?;
+    assert_ne!(newer_id, first_id);
+    let ordered_bookmarks = store.list_repro_bookmarks(&ws_a, 10)?;
+    assert_eq!(ordered_bookmarks.len(), 2);
+    assert_eq!(ordered_bookmarks[0].bookmark_key, "note_a");
+    assert_eq!(ordered_bookmarks[1].bookmark_key, "best_checkpoint");
+    assert!(store.list_repro_bookmarks(&ws_a, 0)?.is_empty());
+    assert_eq!(store.list_repro_bookmarks(&ws_a, 1)?.len(), 1);
+
+    let other_workspace_bookmark = ReproBookmark {
+        workspace_id: ws_b.clone(),
+        exp_id: Some(exp_b.clone()),
+        kind: ReproBookmarkKind::Pin,
+        bookmark_key: "best_checkpoint".to_owned(),
+        note: None,
+        payload_json: "{}".to_owned(),
+        created_at_ms: 40_000,
+        updated_at_ms: 40_000,
+    };
+    let other_id = store.upsert_repro_bookmark(&other_workspace_bookmark)?;
+    assert_ne!(other_id, first_id);
+    let ws_b_bookmarks = store.list_repro_bookmarks(&ws_b, 10)?;
+    assert_eq!(ws_b_bookmarks.len(), 1);
+    assert_eq!(ws_b_bookmarks[0].workspace_id, ws_b);
+
+    let missing_exp_id = ExperimentId::new("exp_phase_a_missing")?;
+    let missing_exp_bookmark = ReproBookmark {
+        workspace_id: ws_a.clone(),
+        exp_id: Some(missing_exp_id),
+        kind: ReproBookmarkKind::BestRun,
+        bookmark_key: "missing_exp".to_owned(),
+        note: Some("missing experiment".to_owned()),
+        payload_json: "{}".to_owned(),
+        created_at_ms: 50_000,
+        updated_at_ms: 50_000,
+    };
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&missing_exp_bookmark)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert!(
+        store
+            .list_repro_bookmarks(&ws_a, 10)?
+            .iter()
+            .all(|item| item.bookmark_key != "missing_exp")
+    );
+
+    let cross_workspace_insert = ReproBookmark {
+        workspace_id: ws_a.clone(),
+        exp_id: Some(exp_b.clone()),
+        kind: ReproBookmarkKind::BestRun,
+        bookmark_key: "cross_workspace_insert".to_owned(),
+        note: Some("cross workspace experiment".to_owned()),
+        payload_json: "{}".to_owned(),
+        created_at_ms: 50_000,
+        updated_at_ms: 50_000,
+    };
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&cross_workspace_insert)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert!(
+        store
+            .list_repro_bookmarks(&ws_a, 10)?
+            .iter()
+            .all(|item| item.bookmark_key != "cross_workspace_insert")
+    );
+
+    let mut missing_exp_update = bookmark.clone();
+    missing_exp_update.exp_id = Some(ExperimentId::new("exp_phase_a_missing_update")?);
+    missing_exp_update.note = Some("should not overwrite missing".to_owned());
+    missing_exp_update.updated_at_ms = 60_000;
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&missing_exp_update)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let mut cross_workspace_update = bookmark.clone();
+    cross_workspace_update.exp_id = Some(exp_b.clone());
+    cross_workspace_update.note = Some("should not overwrite cross".to_owned());
+    cross_workspace_update.updated_at_ms = 61_000;
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&cross_workspace_update)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    let untouched_bookmark = store
+        .list_repro_bookmarks(&ws_a, 10)?
+        .into_iter()
+        .find(|item| item.bookmark_key == "best_checkpoint")
+        .ok_or("missing untouched bookmark")?;
+    assert_eq!(untouched_bookmark.exp_id, Some(exp_a.clone()));
+    assert_eq!(untouched_bookmark.note.as_deref(), Some("second note"));
+    assert_eq!(untouched_bookmark.created_at_ms, 10_000);
+    assert_eq!(untouched_bookmark.updated_at_ms, 20_000);
+
+    bookmark.bookmark_key = "   ".to_owned();
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&bookmark)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_record_run_artifacts_rejects_missing_experiment_and_empty_batch()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_artifact_fk")?;
+    let exp = ExperimentId::new("exp_artifact_fk")?;
+    seed_store_workspace_experiment(&store, &ws, &exp, 1_000)?;
+    store.record_run_artifacts(&exp, &[], 1_100)?;
+    assert!(store.list_run_artifacts(&exp, 10)?.is_empty());
+
+    let missing = ExperimentId::new("exp_artifact_missing")?;
+    let orphan = phase_a_artifact(
+        "runs/orphan.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("orphan needle"),
+    );
+    let err = store
+        .record_run_artifacts(&missing, &[orphan], 1_200)
+        .err()
+        .ok_or("expected missing experiment rejection")?;
+    assert!(matches!(err, CoreError::StorageFailure(_)));
+    assert!(store.list_run_artifacts(&missing, 10)?.is_empty());
+    assert!(
+        store
+            .search_run_artifacts_fts(&ws, "orphan needle", 10)?
+            .is_empty()
+    );
+    store.record_run_artifacts(&missing, &[], 1_300)?;
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_record_run_artifacts_is_atomic_on_batch_validation_failure()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_artifact_atomic")?;
+    let exp = ExperimentId::new("exp_artifact_atomic")?;
+    seed_store_workspace_experiment(&store, &ws, &exp, 1_000)?;
+    let valid_first = phase_a_artifact(
+        "runs/first.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("valid first needle"),
+    );
+    let control_bad = phase_a_artifact(
+        "runs/bad\nname.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("bad control"),
+    );
+    let traversal_bad = phase_a_artifact(
+        "../escape.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("bad traversal"),
+    );
+    let mut overflow_bad = phase_a_artifact(
+        "runs/huge.bin",
+        ArtifactChangeKind::Created,
+        false,
+        Some("ignored"),
+    );
+    overflow_bad.size_bytes = u64::MAX;
+    let cases = [
+        ("control", control_bad, ErrorCode::InvalidInput),
+        ("traversal", traversal_bad, ErrorCode::PathTraversalDenied),
+        ("overflow", overflow_bad, ErrorCode::InvalidInput),
+    ];
+    for (label, bad, expected_code) in cases {
+        let err = store
+            .record_run_artifacts(&exp, &[valid_first.clone(), bad], 2_000)
+            .err()
+            .ok_or(format!("{label}: expected batch validation failure"))?;
+        assert_eq!(err.code(), expected_code, "{label}: unexpected error code");
+        assert!(
+            store.list_run_artifacts(&exp, 10)?.is_empty(),
+            "{label}: first entry mutated despite batch failure"
+        );
+        assert!(
+            store
+                .search_run_artifacts_fts(&ws, "valid first needle", 10)?
+                .is_empty(),
+            "{label}: first entry searchable despite batch failure"
+        );
+    }
+    store.record_run_artifacts(&exp, &[valid_first], 2_500)?;
+    assert_eq!(store.list_run_artifacts(&exp, 10)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_search_run_artifacts_matches_structured_term_parity()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_artifact_structured")?;
+    let exp = ExperimentId::new("exp_artifact_structured")?;
+    seed_store_workspace_experiment(&store, &ws, &exp, 1_000)?;
+    let entries = vec![
+        phase_a_artifact(
+            "runs/phrase.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("out of memory while training"),
+        ),
+        phase_a_artifact(
+            "runs/decoy.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("out of bounds; of course; memory released"),
+        ),
+        phase_a_artifact(
+            "runs/percent.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("progress 50% complete"),
+        ),
+        phase_a_artifact(
+            "runs/flags.txt",
+            ArtifactChangeKind::Modified,
+            true,
+            Some("compiled with g++ and error[E0308]"),
+        ),
+        phase_a_artifact(
+            "runs/unicode.txt",
+            ArtifactChangeKind::Present,
+            true,
+            Some("\u{8bad}\u{7ec3}\u{8fdb}\u{5ea6} 80% done"),
+        ),
+        phase_a_artifact(
+            "runs/loss.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("loss=0.42 converged"),
+        ),
+        phase_a_artifact("beta.txt", ArtifactChangeKind::Created, true, Some("alpha")),
+    ];
+    store.record_run_artifacts(&exp, &entries, 2_000)?;
+
+    let phrase = store.search_run_artifacts_fts(&ws, "\"out of memory\"", 10)?;
+    assert_eq!(phrase.len(), 1);
+    assert_eq!(phrase[0].path_rel, "runs/phrase.txt");
+
+    let boundary = store.search_run_artifacts_fts(&ws, "\"alpha\nbeta\"", 10)?;
+    assert!(boundary.is_empty());
+    let boundary_space = store.search_run_artifacts_fts(&ws, "\"alpha beta\"", 10)?;
+    assert!(boundary_space.is_empty());
+
+    for punctuation_query in ["%", "***", "---", "()"] {
+        assert!(
+            store
+                .search_run_artifacts_fts(&ws, punctuation_query, 10)?
+                .is_empty(),
+            "punctuation query should be empty: {punctuation_query}"
+        );
+    }
+    assert!(store.search_run_artifacts_fts(&ws, "\0\0", 10)?.is_empty());
+    let nul_loss = store.search_run_artifacts_fts(&ws, "loss\0", 10)?;
+    assert_eq!(nul_loss.len(), 1);
+    assert_eq!(nul_loss[0].path_rel, "runs/loss.txt");
+
+    let percent = store.search_run_artifacts_fts(&ws, "50%", 10)?;
+    assert_eq!(percent.len(), 1);
+    assert_eq!(percent[0].path_rel, "runs/percent.txt");
+    let cpp = store.search_run_artifacts_fts(&ws, "g++", 10)?;
+    assert_eq!(cpp.len(), 1);
+    assert_eq!(cpp[0].path_rel, "runs/flags.txt");
+    let unicode = store.search_run_artifacts_fts(&ws, "\u{8fdb}\u{5ea6}", 10)?;
+    assert_eq!(unicode.len(), 1);
+    assert_eq!(unicode[0].path_rel, "runs/unicode.txt");
     Ok(())
 }
