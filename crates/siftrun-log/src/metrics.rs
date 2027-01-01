@@ -325,6 +325,31 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
             continue;
         }
 
+        if !feats.has_eq_or_colon
+            && feats.pipe_count >= 1
+            && let Some((pipe_metrics, line_epoch)) =
+                try_extract_pipe_kv_line(trimmed, banner_epoch, feats.has_percent)
+        {
+            active_table = None;
+            active_csv_headers = None;
+            if pipe_metrics.is_empty()
+                && let Some(ep) = line_epoch
+            {
+                banner_epoch = Some(ep);
+            }
+            let can_skip = !has_conflicting_same_name_uncoord(&pipe_metrics);
+            for metric in pipe_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
+            prev_fast_skip_line = can_skip.then_some(trimmed);
+            continue;
+        }
+
         if feats.has_table_bar
             && let Some(table_metrics) =
                 try_parse_table_line(trimmed, &mut active_table, banner_epoch)
@@ -548,6 +573,23 @@ pub(crate) fn extract_metrics_from_slices<S: AsRef<str>>(lines: &[S]) -> Vec<Ext
                 &mut seen_coord_metrics,
                 &mut last_uncoord_by_name,
             );
+            prev_fast_skip_line = Some(trimmed);
+            continue;
+        }
+
+        if feats.pipe_count == 0
+            && !feats.has_lbrace
+            && !feats.has_rbrace
+            && let Some(step_metrics) = try_extract_step_comma_multiword_line(trimmed, banner_epoch)
+        {
+            for metric in step_metrics {
+                push_deduped(
+                    metric,
+                    &mut results,
+                    &mut seen_coord_metrics,
+                    &mut last_uncoord_by_name,
+                );
+            }
             prev_fast_skip_line = Some(trimmed);
             continue;
         }
@@ -1629,7 +1671,10 @@ fn try_extract_multiword_metric_line(
     }
 
     let first_lower = words[0].to_ascii_lowercase();
-    if is_labeled_unit_forbidden_lead(words[0]) || is_multiword_forbidden_prose_lead(&first_lower) {
+    if first_lower == "total"
+        || is_labeled_unit_forbidden_lead(words[0])
+        || is_multiword_forbidden_prose_lead(&first_lower)
+    {
         return None;
     }
 
@@ -1829,8 +1874,7 @@ fn is_multiword_ml_head_token(last_lower: &str) -> bool {
 fn is_multiword_forbidden_prose_lead(first_lower: &str) -> bool {
     matches!(
         first_lower,
-        "total"
-            | "elapsed"
+        "elapsed"
             | "exit"
             | "return"
             | "file"
@@ -1943,6 +1987,7 @@ fn try_extract_pipe_kv_line(
     }
 
     let mut has_multi_word_kv = false;
+    let mut has_space_multi_word_metric = false;
     let mut line_step: Option<i64> = None;
     let mut line_epoch: Option<i64> = None;
     let mut raw_pairs: Vec<(String, ParsedValue)> = Vec::new();
@@ -1998,6 +2043,14 @@ fn try_extract_pipe_kv_line(
             }
         }
 
+        if split_single_pipe_kv(seg).is_none()
+            && let Some((name, parsed)) = parse_pipe_space_multiword_metric(seg)
+        {
+            raw_pairs.push((name, parsed));
+            has_space_multi_word_metric = true;
+            continue;
+        }
+
         if line_epoch.is_none() {
             line_epoch = extract_bare_coord(seg, b"epoch");
         }
@@ -2006,6 +2059,12 @@ fn try_extract_pipe_kv_line(
                 .or_else(|| extract_bare_coord(seg, b"iteration"))
                 .or_else(|| extract_bare_coord(seg, b"iter"));
         }
+    }
+
+    if has_space_multi_word_metric
+        && (line_step.is_some() || line_epoch.is_some() || raw_pairs.len() >= 2)
+    {
+        has_multi_word_kv = true;
     }
 
     if !has_multi_word_kv {
@@ -2183,6 +2242,182 @@ fn split_single_pipe_kv(seg: &str) -> Option<(&str, &str)> {
 fn is_multi_word_pipe_key(lhs: &str) -> bool {
     let word_count = lhs.split_ascii_whitespace().count();
     (2..=5).contains(&word_count)
+}
+
+fn is_space_multiword_ml_qualifier_lead(word: &str) -> bool {
+    matches!(
+        word,
+        "train"
+            | "training"
+            | "val"
+            | "valid"
+            | "validation"
+            | "eval"
+            | "evaluation"
+            | "test"
+            | "dev"
+            | "total"
+            | "avg"
+            | "average"
+            | "mean"
+            | "min"
+            | "max"
+            | "best"
+            | "last"
+            | "curr"
+            | "current"
+            | "running"
+            | "epoch"
+            | "step"
+            | "batch"
+            | "grad"
+            | "gradient"
+            | "policy"
+            | "value"
+            | "actor"
+            | "critic"
+            | "kl"
+            | "ce"
+            | "mse"
+            | "mae"
+            | "l1"
+            | "l2"
+            | "top1"
+            | "top5"
+            | "top"
+            | "micro"
+            | "macro"
+            | "weighted"
+            | "recon"
+            | "reconstruction"
+            | "gen"
+            | "disc"
+            | "cls"
+            | "box"
+            | "dfl"
+            | "obj"
+            | "seg"
+            | "mask"
+            | "aux"
+            | "lm"
+            | "mlm"
+            | "nsp"
+            | "ctc"
+            | "iou"
+            | "miou"
+            | "dice"
+            | "fid"
+            | "psnr"
+            | "ssim"
+            | "lpips"
+            | "char"
+            | "word"
+            | "token"
+            | "seq"
+            | "learning"
+            | "lr"
+            | "weight"
+            | "ema"
+            | "student"
+            | "teacher"
+            | "target"
+            | "source"
+            | "domain"
+            | "contrastive"
+            | "triplet"
+            | "focal"
+            | "smooth"
+            | "distill"
+            | "distillation"
+            | "rank"
+            | "global"
+            | "local"
+    )
+}
+
+fn try_extract_step_comma_multiword_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+) -> Option<Vec<ExtractedMetric>> {
+    if !starts_with_ascii_ci(line.as_bytes(), b"step") {
+        return None;
+    }
+    if line.contains(['|', '{', '}', '=']) || line.contains("://") {
+        return None;
+    }
+    if is_system_error_kv_skip_line(line) || starts_with_error_class_prefix(line) {
+        return None;
+    }
+    let (prefix, rest) = line.split_once(':')?;
+    if rest.contains(':') {
+        return None;
+    }
+    let prefix_tokens: Vec<&str> = prefix.split_ascii_whitespace().collect();
+    if prefix_tokens.len() != 2 || !prefix_tokens[0].eq_ignore_ascii_case("step") {
+        return None;
+    }
+    let step = parse_fairseq_coord_int(prefix_tokens[1])?;
+    let mut metrics = Vec::new();
+    for raw_seg in rest.split(',') {
+        let seg = raw_seg.trim().trim_end_matches('.');
+        if seg.is_empty() {
+            continue;
+        }
+        let (name, parsed) = parse_pipe_space_multiword_metric(seg)?;
+        metrics.push(build_metric(name, Some(step), banner_epoch, parsed));
+    }
+    if metrics.is_empty() {
+        None
+    } else {
+        Some(metrics)
+    }
+}
+
+fn parse_pipe_space_multiword_metric(seg: &str) -> Option<(String, ParsedValue)> {
+    let mut tokens = [""; 4];
+    let mut token_count = 0usize;
+    for tok in seg.split_ascii_whitespace() {
+        if token_count == tokens.len() {
+            return None;
+        }
+        tokens[token_count] = tok;
+        token_count += 1;
+    }
+    if !(3..=4).contains(&token_count) {
+        return None;
+    }
+    let key_words = &tokens[..token_count - 1];
+    let val_tok = tokens[token_count - 1];
+    let first_lower = key_words[0].to_ascii_lowercase();
+    if !is_space_multiword_ml_qualifier_lead(&first_lower)
+        || is_labeled_unit_forbidden_lead(key_words[0])
+        || is_multiword_forbidden_prose_lead(&first_lower)
+    {
+        return None;
+    }
+    let last_lower = key_words[key_words.len() - 1].to_ascii_lowercase();
+    if !is_multiword_ml_head_token(&last_lower) {
+        return None;
+    }
+    if key_words.len() == 3 {
+        let middle_lower = key_words[1].to_ascii_lowercase();
+        if !is_multiword_three_word_qualifier(&first_lower)
+            || !is_space_multiword_ml_qualifier_lead(&middle_lower)
+        {
+            return None;
+        }
+    }
+    let normalized = normalize_multiword_metric_name(key_words)?;
+    if is_step_key(&normalized)
+        || is_epoch_key(&normalized)
+        || is_ignored_key(&normalized)
+        || !is_valid_metric_key(&normalized)
+    {
+        return None;
+    }
+    let parsed = parse_pipe_kv_value(val_tok, None)
+        .or_else(|| parse_metric_value(trim_value_punctuation(val_tok)))?;
+    Some((normalized, parsed))
 }
 
 fn parse_pipe_coord(rhs: &str) -> Option<i64> {
@@ -6243,6 +6478,7 @@ const IGNORED_KEYS: &[&str] = &[
     "batch",
     "batch_idx",
     "batch_size",
+    "characters",
     "chunk_id",
     "code",
     "col",
@@ -6338,6 +6574,7 @@ const IGNORED_KEYS: &[&str] = &[
     "seqnum",
     "sid",
     "signal",
+    "size",
     "sock",
     "socket",
     "split",
@@ -6366,6 +6603,7 @@ const IGNORED_KEYS: &[&str] = &[
     "uid",
     "updated_at",
     "v_num",
+    "vocab_size",
     "warn",
     "warning",
     "worker",
