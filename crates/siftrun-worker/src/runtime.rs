@@ -514,7 +514,8 @@ pub struct WorkerRuntime {
     active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
     id_counter: AtomicU64,
     audit_cache: Mutex<Option<CachedWorkspaceAudit>>,
-    last_emitted_audit_sig: Mutex<Option<(PathBuf, u64)>>,
+    audit_inflight: tokio::sync::Mutex<()>,
+    last_emitted_audit_sig: Mutex<HashMap<PathBuf, u64>>,
     runtime_env_cache: Mutex<Option<RuntimeEnvSnapshot>>,
 }
 
@@ -547,7 +548,8 @@ impl WorkerRuntime {
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             id_counter: AtomicU64::new(1),
             audit_cache: Mutex::new(None),
-            last_emitted_audit_sig: Mutex::new(None),
+            audit_inflight: tokio::sync::Mutex::new(()),
+            last_emitted_audit_sig: Mutex::new(HashMap::new()),
             runtime_env_cache: Mutex::new(None),
         })
     }
@@ -1035,26 +1037,22 @@ impl WorkerRuntime {
             AuditVerdict::Pass | AuditVerdict::Warn
         ) && !outcome.blocked_by_audit_fail;
         let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
-        if eligible_verdict && has_workspace_fingerprint {
+        if eligible_verdict {
             let expected = (audit_dir.to_path_buf(), signature);
-            let already_emitted = guard.as_ref() == Some(&expected);
-            if allow_omit_when_same && already_emitted {
+            let already_emitted = guard.get(audit_dir).copied() == Some(signature);
+            if has_workspace_fingerprint && allow_omit_when_same && already_emitted {
                 return (true, Some(expected));
             }
-            *guard = Some(expected.clone());
+            guard.insert(audit_dir.to_path_buf(), signature);
             return (false, Some(expected));
         }
-        if guard.as_ref().is_some_and(|(dir, _)| dir == audit_dir) {
-            *guard = None;
-        }
+        guard.remove(audit_dir);
         (false, None)
     }
 
     fn clear_last_emitted_audit_sig_for_dir(&self, audit_dir: &Path) {
         let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
-        if guard.as_ref().is_some_and(|(dir, _)| dir == audit_dir) {
-            *guard = None;
-        }
+        guard.remove(audit_dir);
     }
 
     fn rollback_emitted_audit_signature(&self, expected: Option<&(PathBuf, u64)>) {
@@ -1062,18 +1060,35 @@ impl WorkerRuntime {
             return;
         };
         let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
-        if guard
-            .as_ref()
-            .is_some_and(|(dir, sig)| dir == audit_dir && sig == signature)
-        {
-            *guard = None;
+        if guard.get(audit_dir).copied() == Some(*signature) {
+            guard.remove(audit_dir);
         }
+    }
+
+    fn should_suppress_status_audit_summary(
+        &self,
+        audit_dir: &Path,
+        summary: &AuditSummary,
+    ) -> bool {
+        let eligible_verdict = matches!(summary.verdict, AuditVerdict::Pass | AuditVerdict::Warn);
+        let signature = audit_findings_signature(summary);
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        if eligible_verdict {
+            if guard.get(audit_dir).copied() == Some(signature) {
+                return true;
+            }
+            guard.insert(audit_dir.to_path_buf(), signature);
+            return false;
+        }
+        guard.remove(audit_dir);
+        false
     }
 
     async fn evaluate_pre_exec_audit_cached(
         &self,
         cwd_rel: &str,
     ) -> Result<AuditEvaluation, CoreError> {
+        let _inflight = self.audit_inflight.lock().await;
         let audit_dir = self.audit_target_dir(cwd_rel);
         let fingerprint = compute_workspace_source_fingerprint(&audit_dir);
         let has_workspace_fingerprint = fingerprint.is_some();
@@ -1227,7 +1242,17 @@ impl WorkerRuntime {
                 let audit_summary = if wait_secs > 0 && !record.status.is_terminal() {
                     None
                 } else {
-                    self.store.get_latest_audit(&exp_id)?
+                    match self.store.get_latest_audit(&exp_id)? {
+                        Some(summary) => {
+                            let audit_dir = self.audit_target_dir(&record.cwd_rel);
+                            if self.should_suppress_status_audit_summary(&audit_dir, &summary) {
+                                None
+                            } else {
+                                Some(summary)
+                            }
+                        }
+                        None => None,
+                    }
                 };
                 let attach_inline = wait_secs > 0 && record.status.is_terminal();
                 let mut outer = ExpControlData {
