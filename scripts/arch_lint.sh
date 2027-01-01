@@ -2472,6 +2472,403 @@ def run_sr013_self_test() -> int:
     return 0
 
 
+def extract_test_functions_preserving_literals(source: str) -> list[tuple[str, str]]:
+    clean = strip_rust_comments(source)
+    pat = re.compile(
+        r"#\s*\[\s*(?:tokio::)?test[^\]]*\]\s*(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\("
+    )
+    funcs: list[tuple[str, str]] = []
+    n = len(clean)
+    for match in pat.finditer(clean):
+        fn_name = match.group(1)
+        paren_pos = match.end() - 1
+        params_block = extract_balanced_block(clean, paren_pos, "(", ")")
+        if params_block is None:
+            continue
+        idx = params_block[1]
+        while idx < n and clean[idx] not in "{;":
+            idx += 1
+        if idx < n and clean[idx] == "{":
+            body_block = extract_balanced_block(clean, idx, "{", "}")
+            if body_block is not None:
+                funcs.append((fn_name, body_block[0]))
+    return funcs
+
+
+def check_sr014_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+
+    metrics_path = root / "crates" / "siftrun-log" / "src" / "metrics.rs"
+    if not metrics_path.is_file():
+        violations.append(
+            "[FAIL] SR014 crates/siftrun-log/src/metrics.rs: missing metrics.rs"
+        )
+    else:
+        metrics_raw = metrics_path.read_text(encoding="utf-8")
+        metrics_clean = strip_rust_comments(metrics_raw)
+        multiword_fn = extract_fn_body(metrics_clean, "try_extract_multiword_metric_line")
+        if multiword_fn is None:
+            violations.append(
+                "[FAIL] SR014.1 crates/siftrun-log/src/metrics.rs: missing production fn try_extract_multiword_metric_line"
+            )
+        else:
+            mw_start, mw_body_raw = multiword_fn
+            mw_body = strip_rust_string_literals(mw_body_raw)
+            mw_lineno = metrics_clean.count("\n", 0, mw_start) + 1
+            if not re.search(r"\bis_labeled_unit_forbidden_lead\s*\(", mw_body):
+                violations.append(
+                    f"[FAIL] SR014.1 crates/siftrun-log/src/metrics.rs:{mw_lineno}: fn try_extract_multiword_metric_line must call is_labeled_unit_forbidden_lead("
+                )
+            if not re.search(r"\bis_multiword_forbidden_prose_lead\s*\(", mw_body):
+                violations.append(
+                    f"[FAIL] SR014.1 crates/siftrun-log/src/metrics.rs:{mw_lineno}: fn try_extract_multiword_metric_line must call is_multiword_forbidden_prose_lead("
+                )
+        space_fn = extract_fn_body(metrics_clean, "parse_pipe_space_multiword_metric")
+        if space_fn is None:
+            violations.append(
+                "[FAIL] SR014.2 crates/siftrun-log/src/metrics.rs: missing production fn parse_pipe_space_multiword_metric"
+            )
+        else:
+            sp_start, sp_body_raw = space_fn
+            sp_body = strip_rust_string_literals(sp_body_raw)
+            sp_lineno = metrics_clean.count("\n", 0, sp_start) + 1
+            if not re.search(r"\bis_space_multiword_ml_qualifier_lead\s*\(", sp_body):
+                violations.append(
+                    f"[FAIL] SR014.2 crates/siftrun-log/src/metrics.rs:{sp_lineno}: fn parse_pipe_space_multiword_metric must call is_space_multiword_ml_qualifier_lead("
+                )
+
+        ignored_src = metrics_clean
+        ignored_match = re.search(
+            r"\bconst\s+IGNORED_KEYS\s*:[^=]*=\s*&\[", ignored_src
+        )
+        if ignored_match is None:
+            violations.append(
+                "[FAIL] SR014.3 crates/siftrun-log/src/metrics.rs: missing const IGNORED_KEYS declaration"
+            )
+        else:
+            ignored_block = extract_balanced_block(
+                ignored_src, ignored_match.end() - 1, "[", "]"
+            )
+            if ignored_block is None:
+                violations.append(
+                    "[FAIL] SR014.3 crates/siftrun-log/src/metrics.rs: unterminated const IGNORED_KEYS array"
+                )
+            else:
+                ignored_keys = re.findall(r'"([^"\\]*)"', ignored_block[0])
+                if not ignored_keys:
+                    violations.append(
+                        "[FAIL] SR014.3 crates/siftrun-log/src/metrics.rs: const IGNORED_KEYS has no string entries"
+                    )
+                else:
+                    for idx in range(1, len(ignored_keys)):
+                        prev_key = ignored_keys[idx - 1]
+                        curr_key = ignored_keys[idx]
+                        if prev_key == curr_key:
+                            violations.append(
+                                f"[FAIL] SR014.3 crates/siftrun-log/src/metrics.rs: const IGNORED_KEYS duplicate entry '{curr_key}'"
+                            )
+                        elif prev_key.encode("utf-8") > curr_key.encode("utf-8"):
+                            violations.append(
+                                f"[FAIL] SR014.3 crates/siftrun-log/src/metrics.rs: const IGNORED_KEYS out of LC_ALL=C ascending order: '{prev_key}' before '{curr_key}'"
+                            )
+                    for required_key in (
+                        "characters",
+                        "size",
+                        "vocab_size",
+                        "batch_size",
+                        "num_steps",
+                    ):
+                        if required_key not in ignored_keys:
+                            violations.append(
+                                f"[FAIL] SR014.3 crates/siftrun-log/src/metrics.rs: const IGNORED_KEYS missing required entry '{required_key}'"
+                            )
+
+    tests_path = (
+        root
+        / "crates"
+        / "siftrun-log"
+        / "tests"
+        / "torchdiffeq_and_nanogpt_metrics.rs"
+    )
+    if not tests_path.is_file():
+        violations.append(
+            "[FAIL] SR014.4 crates/siftrun-log/tests/torchdiffeq_and_nanogpt_metrics.rs: missing anti-FP regression test file"
+        )
+    else:
+        test_source = tests_path.read_text(encoding="utf-8")
+        test_funcs = extract_test_functions_preserving_literals(test_source)
+        prose_ok = any(
+            "checking loss" in body
+            and "the loss" in body
+            and "extract_metrics" in body
+            and bool(re.search(r"\bassert(?:_eq)?!\s*\(", body))
+            for _, body in test_funcs
+        )
+        if not prose_ok:
+            violations.append(
+                "[FAIL] SR014.4 crates/siftrun-log/tests/torchdiffeq_and_nanogpt_metrics.rs: missing anti-FP regression test with prose-lead markers ('checking loss' / 'the loss') asserting extract_metrics rejects them"
+            )
+        nanogpt_ok = any(
+            "length of dataset in characters" in body
+            and "vocab size" in body
+            and "extract_metrics" in body
+            and bool(re.search(r"\bassert(?:_eq)?!\s*\(", body))
+            for _, body in test_funcs
+        )
+        if not nanogpt_ok:
+            violations.append(
+                "[FAIL] SR014.4 crates/siftrun-log/tests/torchdiffeq_and_nanogpt_metrics.rs: missing nanoGPT prepare.py zero-metric hygiene test markers ('length of dataset in characters' / 'vocab size')"
+            )
+
+    return violations
+
+
+def check_sr014() -> list[str]:
+    return check_sr014_in_root(REPO_ROOT)
+
+
+def build_synthetic_sr014_repo(root: pathlib.Path) -> None:
+    files = {
+        "crates/siftrun-log/src/metrics.rs": """
+fn is_labeled_unit_forbidden_lead(first_word: &str) -> bool {
+    matches!(first_word, "warning" | "error" | "info")
+}
+
+fn is_multiword_forbidden_prose_lead(first_lower: &str) -> bool {
+    matches!(first_lower, "checking" | "the")
+}
+
+fn is_space_multiword_ml_qualifier_lead(word: &str) -> bool {
+    matches!(word, "train" | "val" | "total")
+}
+
+fn try_extract_multiword_metric_line(
+    line: &str,
+    banner_epoch: Option<i64>,
+    has_lparen: bool,
+) -> Option<Vec<ExtractedMetric>> {
+    let words: Vec<&str> = line.split_ascii_whitespace().collect();
+    let first_lower = words[0].to_ascii_lowercase();
+    if is_labeled_unit_forbidden_lead(words[0]) {
+        return None;
+    }
+    if is_multiword_forbidden_prose_lead(&first_lower) {
+        return None;
+    }
+    None
+}
+
+fn parse_pipe_space_multiword_metric(seg: &str) -> Option<(String, ParsedValue)> {
+    let first_lower = seg.to_ascii_lowercase();
+    if !is_space_multiword_ml_qualifier_lead(&first_lower) {
+        return None;
+    }
+    None
+}
+
+const IGNORED_KEYS: &[&str] = &[
+    "batch_size",
+    "characters",
+    "num_steps",
+    "size",
+    "vocab_size",
+];
+""",
+        "crates/siftrun-log/tests/torchdiffeq_and_nanogpt_metrics.rs": """
+#[test]
+fn rejects_prose_leads() -> Result<(), Box<dyn Error>> {
+    let lines: Vec<String> = vec![
+        "step 10: checking loss 0.5".to_owned(),
+        "step 10: the loss 0.5".to_owned(),
+    ];
+    let metrics = extract_metrics(&lines);
+    assert!(metrics.is_empty(), "unexpected prose metrics: {metrics:?}");
+    Ok(())
+}
+
+#[test]
+fn ignores_nanogpt_prepare_stdout() -> Result<(), Box<dyn Error>> {
+    let lines: Vec<String> = vec![
+        "length of dataset in characters: 1,115,394".to_owned(),
+        "vocab size: 65".to_owned(),
+    ];
+    let metrics = extract_metrics(&lines);
+    assert!(metrics.is_empty(), "unexpected prepare metrics: {metrics:?}");
+    Ok(())
+}
+""",
+    }
+    for rel_path, content in files.items():
+        dest = root / pathlib.Path(*pathlib.PurePosixPath(rel_path).parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content.lstrip("\n").encode("utf-8"))
+
+
+def run_sr014_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr014_selftest_"))
+    failures = 0
+    try:
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr014_repo(base_dir)
+        base_errs = check_sr014_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR014 self-test baseline: expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR014 self-test baseline: clean synthetic repo passes")
+
+        case1_dir = sandbox_root / "case1_drop_labeled_unit_lead"
+        build_synthetic_sr014_repo(case1_dir)
+        metrics1 = case1_dir / "crates" / "siftrun-log" / "src" / "metrics.rs"
+        metrics1.write_bytes(
+            metrics1.read_text(encoding="utf-8")
+            .replace(
+                "    if is_labeled_unit_forbidden_lead(words[0]) {\n        return None;\n    }\n",
+                "",
+            )
+            .encode("utf-8")
+        )
+        errs1 = check_sr014_in_root(case1_dir)
+        if any("SR014.1" in e and "is_labeled_unit_forbidden_lead" in e for e in errs1):
+            print(
+                "[PASS] SR014 self-test 1/6: dropping is_labeled_unit_forbidden_lead from try_extract_multiword_metric_line rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR014 self-test 1/6: expected SR014.1 labeled-unit lead violation, got {errs1}"
+            )
+
+        case2_dir = sandbox_root / "case2_drop_space_qualifier"
+        build_synthetic_sr014_repo(case2_dir)
+        metrics2 = case2_dir / "crates" / "siftrun-log" / "src" / "metrics.rs"
+        metrics2.write_bytes(
+            metrics2.read_text(encoding="utf-8")
+            .replace(
+                "    if !is_space_multiword_ml_qualifier_lead(&first_lower) {\n        return None;\n    }\n",
+                "",
+            )
+            .encode("utf-8")
+        )
+        errs2 = check_sr014_in_root(case2_dir)
+        if any("SR014.2" in e and "is_space_multiword_ml_qualifier_lead" in e for e in errs2):
+            print(
+                "[PASS] SR014 self-test 2/6: dropping is_space_multiword_ml_qualifier_lead from parse_pipe_space_multiword_metric rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR014 self-test 2/6: expected SR014.2 space-qualifier violation, got {errs2}"
+            )
+
+        case3_dir = sandbox_root / "case3_unsort_ignored_keys"
+        build_synthetic_sr014_repo(case3_dir)
+        metrics3 = case3_dir / "crates" / "siftrun-log" / "src" / "metrics.rs"
+        metrics3.write_bytes(
+            metrics3.read_text(encoding="utf-8")
+            .replace(
+                '    "size",\n    "vocab_size",\n',
+                '    "vocab_size",\n    "size",\n',
+            )
+            .encode("utf-8")
+        )
+        errs3 = check_sr014_in_root(case3_dir)
+        if any("SR014.3" in e and "ascending order" in e for e in errs3):
+            print(
+                "[PASS] SR014 self-test 3/6: unsorting IGNORED_KEYS rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR014 self-test 3/6: expected SR014.3 ascending-order violation, got {errs3}"
+            )
+
+        case4_dir = sandbox_root / "case4_duplicate_ignored_keys"
+        build_synthetic_sr014_repo(case4_dir)
+        metrics4 = case4_dir / "crates" / "siftrun-log" / "src" / "metrics.rs"
+        metrics4.write_bytes(
+            metrics4.read_text(encoding="utf-8")
+            .replace(
+                '    "size",\n',
+                '    "size",\n    "size",\n',
+            )
+            .encode("utf-8")
+        )
+        errs4 = check_sr014_in_root(case4_dir)
+        if any("SR014.3" in e and "duplicate" in e for e in errs4):
+            print(
+                "[PASS] SR014 self-test 4/6: duplicating an IGNORED_KEYS entry rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR014 self-test 4/6: expected SR014.3 duplicate violation, got {errs4}"
+            )
+
+        case5_dir = sandbox_root / "case5_drop_prose_markers"
+        build_synthetic_sr014_repo(case5_dir)
+        tests5 = (
+            case5_dir
+            / "crates"
+            / "siftrun-log"
+            / "tests"
+            / "torchdiffeq_and_nanogpt_metrics.rs"
+        )
+        tests5.write_bytes(
+            tests5.read_text(encoding="utf-8")
+            .replace('"step 10: checking loss 0.5"', '"step 10: checking foo 0.5"')
+            .replace('"step 10: the loss 0.5"', '"step 10: the foo 0.5"')
+            .encode("utf-8")
+        )
+        errs5 = check_sr014_in_root(case5_dir)
+        if any("SR014.4" in e and "prose-lead" in e for e in errs5):
+            print(
+                "[PASS] SR014 self-test 5/6: deleting prose-lead anti-FP test markers rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR014 self-test 5/6: expected SR014.4 prose-lead violation, got {errs5}"
+            )
+
+        case6_dir = sandbox_root / "case6_drop_nanogpt_markers"
+        build_synthetic_sr014_repo(case6_dir)
+        tests6 = (
+            case6_dir
+            / "crates"
+            / "siftrun-log"
+            / "tests"
+            / "torchdiffeq_and_nanogpt_metrics.rs"
+        )
+        tests6.write_bytes(
+            tests6.read_text(encoding="utf-8")
+            .replace(
+                '"length of dataset in characters: 1,115,394"',
+                '"length of dataset in foo: 1,115,394"',
+            )
+            .replace('"vocab size: 65"', '"vocab foo: 65"')
+            .encode("utf-8")
+        )
+        errs6 = check_sr014_in_root(case6_dir)
+        if any("SR014.4" in e and "nanoGPT" in e for e in errs6):
+            print(
+                "[PASS] SR014 self-test 6/6: deleting nanoGPT prepare.py zero-metric hygiene test markers rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR014 self-test 6/6: expected SR014.4 nanoGPT violation, got {errs6}"
+            )
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr014 self-test failed with {failures} failure(s)")
+        return 1
+    print("sr014 self-test passed: baseline clean + all 6 negative mutation cases rejected")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[1] == "--sr001-file":
         target = pathlib.Path(argv[2])
@@ -2490,6 +2887,9 @@ def main(argv: list[str]) -> int:
 
     if len(argv) == 2 and argv[1] == "--sr013-self-test":
         return run_sr013_self_test()
+
+    if len(argv) == 2 and argv[1] == "--sr014-self-test":
+        return run_sr014_self_test()
 
     if len(argv) > 1:
         print(f"[FAIL] SR000: unrecognized arguments: {argv[1:]}", file=sys.stderr)
@@ -2510,6 +2910,7 @@ def main(argv: list[str]) -> int:
         ("SR011", "Immutable eval and governance lock", check_sr011),
         ("SR012", "Multi-stream log_chunks UNIQUE(exp_id, stream, seq) invariant", check_sr012),
         ("SR013", "InMemoryStore (seq, chunk_id) SQLite parity and linear-time assertion scan invariant", check_sr013),
+        ("SR014", "Multiword metric prose-lead and log-level anti-FP invariant", check_sr014),
     ]
 
     total_failures = 0
@@ -2525,7 +2926,7 @@ def main(argv: list[str]) -> int:
     if total_failures > 0:
         print(f"arch_lint failed with {total_failures} violation(s)")
         return 1
-    print("arch_lint passed: all 13 rules (SR001-SR013) green")
+    print("arch_lint passed: all 14 rules (SR001-SR014) 14/14 green")
     return 0
 
 
