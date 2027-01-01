@@ -2,14 +2,98 @@
 
 ## What siftrun does
 
+![Side-by-side benchmark comparing ML paper reproduction without siftrun versus with siftrun](assets/benchmark-comparison.gif)
+
+Recorded single-run-per-arm benchmark with `pi` and `vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1214` on an NVIDIA RTX 2080 Ti (22 GB) at commit `67e8afc2`: 5/5 vs 4/5 pass rate, -35.89% tokens, -19.30% turns, -6.08% wall time, -2.35% USD cost, and 0 vs 4 orphan leaks for Arm C with siftrun against Arm A bash. Each arm ran one trial per repository with a 300 second timeout, so the deltas are point estimates from single runs.
+
 `siftrun` is a deterministic MCP server written in Rust. It runs local experiments, with optional SSH support through the `ssh` feature, terminates the full child process tree on cancel or timeout, compacts noisy logs, extracts metrics and fatal diagnostics, and caps every tool response at 4,096 bytes. It can also run an optional `ManuSift` static audit before an experiment starts and omit audit payloads when findings do not change.
 
 ## Quickstart
 
+### One-line install
+
+The installers download the latest release binary, verify it against `SHA256SUMS.txt`, and register MCP clients. Run this command in PowerShell on Windows:
+
+```powershell
+irm https://raw.githubusercontent.com/WuP1ao0/siftrun/main/scripts/install.ps1 | iex
+```
+
+Run this command on Linux x86_64 or macOS arm64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/WuP1ao0/siftrun/main/scripts/install.sh | sh
+```
+
+The POSIX script accepts `--version <tag>`, `--dry-run`, `--no-rules`, `--only <clients>`, `--auditor-dir <path>`, and `--install-dir <dir>`. The PowerShell script accepts `-Version`, `-DryRun`, `-NoRules`, `-Only`, `-AuditorDir`, and `-InstallDir`. Both scripts read `SIFTRUN_VERSION`, `SIFTRUN_DRY_RUN`, `SIFTRUN_NO_RULES`, `SIFTRUN_ONLY`, `SIFTRUN_AUDITOR_DIR`, and `SIFTRUN_INSTALL_DIR`.
+
+### Prebuilt binary install
+
+Download the binary for your platform from [GitHub Releases](https://github.com/WuP1ao0/siftrun/releases). Each release publishes these files:
+
+- `siftrun-mcp-linux-x86_64`
+- `siftrun-mcp-macos-arm64`
+- `siftrun-mcp-windows-x86_64.exe`
+- `SHA256SUMS.txt`
+- `THIRD_PARTY_LICENSES.txt`
+
+Verify the download against `SHA256SUMS.txt` before you run it:
+
+```sh
+curl -fsSLO https://github.com/WuP1ao0/siftrun/releases/download/<tag>/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+```
+
+On macOS use `shasum -a 256 -c SHA256SUMS.txt`. On Windows use `(Get-FileHash .\siftrun-mcp-windows-x86_64.exe -Algorithm SHA256).Hash`.
+
+Preview client configuration changes with zero disk writes:
+
+```sh
+siftrun-mcp install --dry-run
+```
+
+Install the binary and register clients with the rule block:
+
+```sh
+siftrun-mcp install --with-rules \
+  --only pi,claude-code \
+  --workspace /abs/path/to/workspace
+```
+
+To enable the optional `ManuSift` audit in the registered server, add `--auditor-kind manusift` and `--auditor-dir`:
+
+```sh
+siftrun-mcp install --with-rules \
+  --only pi,claude-code \
+  --workspace /abs/path/to/workspace \
+  --auditor-kind manusift \
+  --auditor-dir /abs/path/to/ManuSift
+```
+
+`siftrun-mcp install` copies the binary to `%LOCALAPPDATA%\siftrun` on Windows and `$HOME/.local/bin` on Linux and macOS. Pass `--install-dir <PATH>` to choose the target directory, or pass `--no-copy` to register the current executable path in place. `--with-rules` writes the managed siftrun rule block into supported client rule files. `--only <id1,id2,...>` selects the listed client IDs. Without `--only`, `install` configures detected clients.
+
+Supported client IDs are `pi`, `claude-code`, `claude-desktop`, `cursor`, `codex`, `antigravity`, `opencode`, and `windsurf`.
+
+When `install` changes an existing client config, it writes a `.siftrun.bak` backup next to that config and preserves the original contents. The `--auditor-kind <noop|manusift>` and `--auditor-dir <PATH>` flags configure the optional ManuSift pre-run audit for the registered server. Check the installation and local runtime with:
+
+```sh
+siftrun-mcp doctor
+```
+
+`doctor` prints a read-only report to stderr and writes nothing to the workspace. It reports the binary path, workspace checks, SQLite WAL probe, client status, optional ManuSift readiness, and the Python probe. Remove the client entries and managed rule blocks with:
+
+```sh
+siftrun-mcp uninstall --dry-run
+siftrun-mcp uninstall
+```
+
+`uninstall` accepts `--only <id1,id2,...>`, `--install-dir <PATH>`, `--dry-run`, and `--remove-binary`. It preserves unrelated client configuration and writes `.siftrun.bak` backups before changing existing config files. Pass `--remove-binary` to delete the installed binary.
+
+### Build from source
+
 Build the server binary. Rust 1.89 or newer is required.
 
 ```bash
-cargo build --release -p siftrun-mcp
+cargo build --release --locked -p siftrun-mcp
 ```
 
 Register the binary as a stdio MCP server in `pi` for the current project. Pass an absolute workspace path so the server does not depend on the client working directory.
@@ -19,7 +103,7 @@ pi mcp add siftrun -l -- "$(pwd)/target/release/siftrun-mcp" \
   --workspace /abs/path/to/workspace
 ```
 
-To enable the optional `ManuSift` pre-run audit, add `--auditor-kind manusift` and `--auditor-dir`.
+To enable the optional `ManuSift` pre-run audit, add `--auditor-kind manusift` and `--auditor-dir`. The server also accepts `--auditor-bin <PATH>` to override the ManuSift executable path.
 
 ```bash
 pi mcp add siftrun -l -- "$(pwd)/target/release/siftrun-mcp" \
@@ -74,7 +158,7 @@ All four tools return JSON responses bounded by `MAX_ENVELOPE_BYTES = 4096` byte
 | `siftrun-worker` | `WorkerRuntime` orchestration, bounded waits, audit cache, and optional `ManuSiftAdapter`. | `siftrun-core` |
 | `siftrun-mcp` | Composition root, CLI and config loading, `rmcp` stdio server, tool schemas, and the four tools. | all five crates |
 
-`AGENTS.md` defines the repository rules. `scripts/arch_lint.sh` enforces `SR001` through `SR014` and runs self-tests for the lint rules. `Cargo.toml` declares 9 direct external crates: `serde`, `serde_json`, `thiserror`, `rusqlite`, `tokio`, `russh`, `rmcp`, `schemars`, and `toml`. The workspace uses Rust edition 2024 and MSRV 1.89. It sets `unsafe_code = "forbid"`, denies `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `print_stdout`, `dbg_macro`, and `exit`, and keeps Rust source files free of comments. `docs/` is untracked.
+`AGENTS.md` defines the repository rules. `scripts/arch_lint.sh` enforces `SR001` through `SR014` and runs self-tests for the lint rules. `Cargo.toml` declares 9 direct external crates: `serde`, `serde_json`, `thiserror`, `rusqlite`, `tokio`, `russh`, `rmcp`, `schemars`, and `toml`. The workspace uses Rust edition 2024 and MSRV 1.89. It sets `unsafe_code = "forbid"`, denies `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `print_stdout`, `dbg_macro`, and `exit`, and keeps Rust source files free of comments.
 
 ## Measured benchmarks
 
@@ -118,7 +202,7 @@ Run the official offline gates with the following command. The script exits nonz
 bash scripts/rsi_eval.sh --verify-gates
 ```
 
-At v0.1, the gate reports `500 / 500` eval tests, with `470` default and `490` `--all-features` workspace tests. The gate sets `gates_passed = true` and `manifest_verified = true`, with a log compression ratio of `0.998848` (`868.41x`), traceback recall `1.0`, metric extraction F1 `1.0`, anomaly recovery `6 / 6`, and a maximum envelope size of `2,498` B.
+At v0.1, the gate reports `523 / 523` eval tests, with `493` default and `513` `--all-features` workspace tests. The gate sets `gates_passed = true` and `manifest_verified = true`, with a log compression ratio of `0.998848` (`868.41x`), traceback recall `1.0`, metric extraction F1 `1.0`, anomaly recovery `6 / 6`, and a maximum envelope size of `2,498` B.
 
 ## License
 
