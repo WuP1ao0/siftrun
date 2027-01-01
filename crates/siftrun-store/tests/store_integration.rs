@@ -6,10 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use siftrun_core::{
-    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactRef, AuditFinding, AuditSeverity, AuditSummary,
-    AuditVerdict, CONFIG_SCHEMA_VERSION, ErrorCode, ExecTargetSpec, ExperimentId, ExperimentStatus,
-    ExperimentStore, ExtractedMetric, LogStream, MetricQuery, MetricSpecialValue, NewExperiment,
-    NewLogChunk, SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord,
+    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditFinding,
+    AuditSeverity, AuditSummary, AuditVerdict, CONFIG_SCHEMA_VERSION, ErrorCode, ExecTargetSpec,
+    ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric, LogStream,
+    MAX_ARTIFACT_EXCERPT_BYTES, MetricQuery, MetricSpecialValue, NewExperiment, NewLogChunk,
+    ReproBookmark, ReproBookmarkKind, SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId,
+    WorkspaceRecord,
 };
 use siftrun_store::{SqliteExperimentStore, escape_fts5_query, extract_search_terms};
 
@@ -3586,5 +3588,785 @@ fn search_logs_fts_dual_stream_shared_seq_and_zero_seq_quoted_phrase_preserves_s
     );
 
     assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+    Ok(())
+}
+
+fn sample_artifact(
+    path_rel: &str,
+    change_kind: ArtifactChangeKind,
+    is_text: bool,
+    excerpt: Option<&str>,
+) -> ArtifactEntry {
+    ArtifactEntry {
+        path_rel: path_rel.to_owned(),
+        change_kind,
+        size_bytes: 128,
+        sha256: None,
+        mtime_ms: Some(1_700_000_000_000),
+        is_text,
+        text_excerpt: excerpt.map(ToOwned::to_owned),
+    }
+}
+
+#[test]
+fn run_artifacts_crud_upsert_normalization_and_listing_order() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_artifacts_crud")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_artifacts_crud",
+        "exp_artifacts_crud",
+        None,
+        1000,
+    )?)?;
+
+    let invalid_path = sample_artifact(
+        "../escape.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("no"),
+    );
+    assert_eq!(
+        store
+            .record_run_artifacts(&exp.exp_id, &[invalid_path], 1100)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::PathTraversalDenied)
+    );
+
+    let mut invalid_sha = sample_artifact(
+        "runs/exp/sha.txt",
+        ArtifactChangeKind::Present,
+        true,
+        Some("sha"),
+    );
+    invalid_sha.sha256 = Some("not-a-sha".to_owned());
+    assert_eq!(
+        store
+            .record_run_artifacts(&exp.exp_id, &[invalid_sha], 1100)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let long_excerpt = "\u{6c49}".repeat(40_000);
+    let mut windows_entry = sample_artifact(
+        "runs\\exp_01\\out.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some(&long_excerpt),
+    );
+    windows_entry.mtime_ms = Some(1234);
+    let binary_entry = sample_artifact(
+        "runs/exp_01/weights.bin",
+        ArtifactChangeKind::Created,
+        false,
+        Some("binary excerpt must be cleared"),
+    );
+    store.record_run_artifacts(&exp.exp_id, &[windows_entry, binary_entry], 2000)?;
+
+    assert!(store.list_run_artifacts(&exp.exp_id, 0)?.is_empty());
+    let listed = store.list_run_artifacts(&exp.exp_id, 1000)?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].path_rel, "runs/exp_01/out.txt");
+    let capped = listed[0]
+        .text_excerpt
+        .as_deref()
+        .ok_or("expected capped text excerpt")?;
+    assert!(capped.len() <= MAX_ARTIFACT_EXCERPT_BYTES);
+    assert_eq!(capped.chars().count(), MAX_ARTIFACT_EXCERPT_BYTES / 3);
+    assert_eq!(listed[1].path_rel, "runs/exp_01/weights.bin");
+    assert_eq!(listed[1].text_excerpt, None);
+
+    let mut updated = sample_artifact(
+        "runs/exp_01/out.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("fresh excerpt after upsert"),
+    );
+    updated.size_bytes = 2048;
+    store.record_run_artifacts(&exp.exp_id, &[updated], 3000)?;
+    let listed_after = store.list_run_artifacts(&exp.exp_id, 10)?;
+    assert_eq!(listed_after.len(), 2);
+    assert_eq!(listed_after[0].path_rel, "runs/exp_01/out.txt");
+    assert_eq!(listed_after[0].size_bytes, 2048);
+    assert_eq!(
+        listed_after[0].text_excerpt.as_deref(),
+        Some("fresh excerpt after upsert")
+    );
+
+    let second_same_time = sample_artifact(
+        "runs/a.txt",
+        ArtifactChangeKind::Modified,
+        true,
+        Some("alpha"),
+    );
+    let third_same_time = sample_artifact(
+        "runs/b.txt",
+        ArtifactChangeKind::Modified,
+        true,
+        Some("beta"),
+    );
+    store.record_run_artifacts(&exp.exp_id, &[third_same_time, second_same_time], 4000)?;
+    let ordered = store.list_run_artifacts(&exp.exp_id, 10)?;
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|entry| entry.path_rel.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "runs/a.txt",
+            "runs/b.txt",
+            "runs/exp_01/out.txt",
+            "runs/exp_01/weights.bin"
+        ]
+    );
+    let unknown_exp = ExperimentId::new("exp_missing")?;
+    assert!(store.list_run_artifacts(&unknown_exp, 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn run_artifacts_fts_search_handles_symbols_paths_unicode_and_workspace_isolation()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws_a = sample_workspace("ws_search_a")?;
+    let ws_b = sample_workspace("ws_search_b")?;
+    store.ensure_workspace(&ws_a)?;
+    store.ensure_workspace(&ws_b)?;
+    let exp_a = store.create_experiment(&sample_experiment(
+        "ws_search_a",
+        "exp_search_a",
+        None,
+        1000,
+    )?)?;
+    let exp_b = store.create_experiment(&sample_experiment(
+        "ws_search_b",
+        "exp_search_b",
+        None,
+        1000,
+    )?)?;
+
+    let entries_a = vec![
+        sample_artifact(
+            "runs/out.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("RuntimeError: OutOfMemoryError during training"),
+        ),
+        sample_artifact(
+            "runs/flags.txt",
+            ArtifactChangeKind::Modified,
+            true,
+            Some("compiled with g++ flags lr=1e-4 error[E0308]"),
+        ),
+        sample_artifact(
+            "runs/checkpoint/model.pt",
+            ArtifactChangeKind::Present,
+            true,
+            Some("converged normally"),
+        ),
+        sample_artifact(
+            "runs/unicode.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("\u{8bad}\u{7ec3}\u{8fdb}\u{5ea6} 80% done"),
+        ),
+    ];
+    store.record_run_artifacts(&exp_a.exp_id, &entries_a, 2000)?;
+    let entries_b = vec![sample_artifact(
+        "runs/out.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("RuntimeError: OutOfMemoryError during training"),
+    )];
+    store.record_run_artifacts(&exp_b.exp_id, &entries_b, 2000)?;
+
+    let camel = store.search_run_artifacts_fts(&ws_a.workspace_id, "OutOfMemory", 10)?;
+    assert_eq!(camel.len(), 1);
+    assert_eq!(camel[0].path_rel, "runs/out.txt");
+
+    let symbol = store.search_run_artifacts_fts(&ws_a.workspace_id, "lr=1e-4", 10)?;
+    assert_eq!(symbol.len(), 1);
+    assert_eq!(symbol[0].path_rel, "runs/flags.txt");
+
+    let cpp = store.search_run_artifacts_fts(&ws_a.workspace_id, "g++", 10)?;
+    assert_eq!(cpp.len(), 1);
+    assert_eq!(cpp[0].path_rel, "runs/flags.txt");
+
+    let bracket = store.search_run_artifacts_fts(&ws_a.workspace_id, "error[E0308]", 10)?;
+    assert_eq!(bracket.len(), 1);
+    assert_eq!(bracket[0].path_rel, "runs/flags.txt");
+
+    let path_only = store.search_run_artifacts_fts(&ws_a.workspace_id, "checkpoint", 10)?;
+    assert_eq!(path_only.len(), 1);
+    assert_eq!(path_only[0].path_rel, "runs/checkpoint/model.pt");
+
+    let unicode = store.search_run_artifacts_fts(&ws_a.workspace_id, "\u{8fdb}\u{5ea6}", 10)?;
+    assert_eq!(unicode.len(), 1);
+    assert_eq!(unicode[0].path_rel, "runs/unicode.txt");
+
+    let ws_b_hits = store.search_run_artifacts_fts(&ws_b.workspace_id, "OutOfMemory", 10)?;
+    assert_eq!(ws_b_hits.len(), 1);
+    assert_eq!(ws_b_hits[0].path_rel, "runs/out.txt");
+    let ws_a_misses_b = store.search_run_artifacts_fts(&ws_a.workspace_id, "training", 10)?;
+    assert_eq!(ws_a_misses_b.len(), 1);
+    let ws_b_misses_a =
+        store.search_run_artifacts_fts(&ws_b.workspace_id, "\u{8fdb}\u{5ea6}", 10)?;
+    assert!(ws_b_misses_a.is_empty());
+
+    for empty_query in ["", "   \t\n", "***", "---", "()"] {
+        assert!(
+            store
+                .search_run_artifacts_fts(&ws_a.workspace_id, empty_query, 10)?
+                .is_empty()
+        );
+    }
+    assert!(
+        store
+            .search_run_artifacts_fts(&ws_a.workspace_id, "OutOfMemory", 0)?
+            .is_empty()
+    );
+
+    let shared_a = sample_artifact(
+        "runs/shared_a.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("orderprobe shared"),
+    );
+    let shared_b = sample_artifact(
+        "runs/shared_b.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("orderprobe shared"),
+    );
+    store.record_run_artifacts(&exp_a.exp_id, &[shared_b, shared_a], 3000)?;
+    let limited = store.search_run_artifacts_fts(&ws_a.workspace_id, "orderprobe", 1)?;
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].path_rel, "runs/shared_a.txt");
+    let all = store.search_run_artifacts_fts(&ws_a.workspace_id, "orderprobe", 1000)?;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].path_rel, "runs/shared_a.txt");
+    assert_eq!(all[1].path_rel, "runs/shared_b.txt");
+    Ok(())
+}
+
+#[test]
+fn repro_bookmarks_upsert_preserves_fields_and_workspace_isolation() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws_a = sample_workspace("ws_bookmarks_a")?;
+    let ws_b = sample_workspace("ws_bookmarks_b")?;
+    store.ensure_workspace(&ws_a)?;
+    store.ensure_workspace(&ws_b)?;
+    let exp_a = store.create_experiment(&sample_experiment(
+        "ws_bookmarks_a",
+        "exp_bookmarks_a",
+        None,
+        1000,
+    )?)?;
+
+    let invalid = ReproBookmark {
+        workspace_id: ws_a.workspace_id.clone(),
+        exp_id: None,
+        kind: ReproBookmarkKind::Note,
+        bookmark_key: "   ".to_owned(),
+        note: None,
+        payload_json: "{}".to_owned(),
+        created_at_ms: 1000,
+        updated_at_ms: 1000,
+    };
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&invalid)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    let mut bad_payload = invalid.clone();
+    bad_payload.bookmark_key = "valid_key".to_owned();
+    bad_payload.payload_json = "{not-json".to_owned();
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&bad_payload)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let bookmark = ReproBookmark {
+        workspace_id: ws_a.workspace_id.clone(),
+        exp_id: Some(exp_a.exp_id.clone()),
+        kind: ReproBookmarkKind::BestRun,
+        bookmark_key: "best_model".to_owned(),
+        note: Some("initial note".to_owned()),
+        payload_json: "{\"checkpoint\":\"model.pt\",\"step\":10}".to_owned(),
+        created_at_ms: 1100,
+        updated_at_ms: 1200,
+    };
+    let first_id = store.upsert_repro_bookmark(&bookmark)?;
+    assert!(first_id > 0);
+    assert!(
+        store
+            .list_repro_bookmarks(&ws_a.workspace_id, 0)?
+            .is_empty()
+    );
+    assert_eq!(
+        store.list_repro_bookmarks(&ws_a.workspace_id, 10)?,
+        vec![bookmark.clone()]
+    );
+    assert!(
+        store
+            .list_repro_bookmarks(&ws_b.workspace_id, 10)?
+            .is_empty()
+    );
+
+    let updated = ReproBookmark {
+        workspace_id: ws_a.workspace_id.clone(),
+        exp_id: None,
+        kind: ReproBookmarkKind::BestRun,
+        bookmark_key: "best_model".to_owned(),
+        note: Some("updated note".to_owned()),
+        payload_json: "{\"checkpoint\":\"model2.pt\"}".to_owned(),
+        created_at_ms: 9999,
+        updated_at_ms: 1500,
+    };
+    let second_id = store.upsert_repro_bookmark(&updated)?;
+    assert_eq!(second_id, first_id);
+    let listed = store.list_repro_bookmarks(&ws_a.workspace_id, 10)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].created_at_ms, 1100);
+    assert_eq!(listed[0].updated_at_ms, 1500);
+    assert_eq!(listed[0].exp_id, None);
+    assert_eq!(listed[0].note.as_deref(), Some("updated note"));
+    assert_eq!(listed[0].payload_json, "{\"checkpoint\":\"model2.pt\"}");
+
+    for (idx, kind) in [
+        ReproBookmarkKind::Pin,
+        ReproBookmarkKind::Note,
+        ReproBookmarkKind::ReproBrief,
+        ReproBookmarkKind::ClaimBinding,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = ReproBookmark {
+            workspace_id: ws_a.workspace_id.clone(),
+            exp_id: Some(exp_a.exp_id.clone()),
+            kind,
+            bookmark_key: format!("key_{idx}"),
+            note: None,
+            payload_json: "{}".to_owned(),
+            created_at_ms: 2000 + idx as i64,
+            updated_at_ms: 2000 + idx as i64,
+        };
+        store.upsert_repro_bookmark(&entry)?;
+    }
+    let ordered = store.list_repro_bookmarks(&ws_a.workspace_id, 1000)?;
+    assert_eq!(ordered.len(), 5);
+    assert_eq!(
+        ordered.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+        vec![
+            ReproBookmarkKind::ClaimBinding,
+            ReproBookmarkKind::ReproBrief,
+            ReproBookmarkKind::Note,
+            ReproBookmarkKind::Pin,
+            ReproBookmarkKind::BestRun
+        ]
+    );
+    let clamped = store.list_repro_bookmarks(&ws_a.workspace_id, 2)?;
+    assert_eq!(clamped.len(), 2);
+    assert_eq!(clamped[0].kind, ReproBookmarkKind::ClaimBinding);
+    assert_eq!(clamped[1].kind, ReproBookmarkKind::ReproBrief);
+    Ok(())
+}
+
+#[test]
+fn artifacts_and_bookmarks_cascade_with_experiments_and_workspaces() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("v2_cascades")?;
+    let (ws_id, exp_keep_id) = {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let ws = sample_workspace("ws_cascade")?;
+        store.ensure_workspace(&ws)?;
+        let exp_drop =
+            store.create_experiment(&sample_experiment("ws_cascade", "exp_drop", None, 1000)?)?;
+        let exp_keep =
+            store.create_experiment(&sample_experiment("ws_cascade", "exp_keep", None, 1001)?)?;
+        let entries = vec![sample_artifact(
+            "runs/cascade.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("cascade token"),
+        )];
+        store.record_run_artifacts(&exp_drop.exp_id, &entries, 1100)?;
+        store.record_run_artifacts(&exp_keep.exp_id, &entries, 1100)?;
+        let bookmark = ReproBookmark {
+            workspace_id: ws.workspace_id.clone(),
+            exp_id: Some(exp_drop.exp_id.clone()),
+            kind: ReproBookmarkKind::Pin,
+            bookmark_key: "cascade_pin".to_owned(),
+            note: None,
+            payload_json: "{}".to_owned(),
+            created_at_ms: 1200,
+            updated_at_ms: 1200,
+        };
+        store.upsert_repro_bookmark(&bookmark)?;
+        (ws.workspace_id, exp_keep.exp_id)
+    };
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+        raw.execute("DELETE FROM experiments WHERE exp_id = 'exp_drop';", [])?;
+        let artifacts_left: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM run_artifacts WHERE exp_id = 'exp_drop';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(artifacts_left, 0);
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        let hits_left: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM run_artifacts_fts WHERE run_artifacts_fts MATCH '\"cascade\"';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(hits_left, 1);
+    }
+
+    {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let bookmarks = store.list_repro_bookmarks(&ws_id, 10)?;
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].exp_id, None);
+        assert_eq!(bookmarks[0].kind, ReproBookmarkKind::Pin);
+        assert_eq!(store.list_run_artifacts(&exp_keep_id, 10)?.len(), 1);
+    }
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+        raw.execute(
+            "DELETE FROM workspaces WHERE workspace_id = 'ws_cascade';",
+            [],
+        )?;
+        let artifacts_left: i64 =
+            raw.query_row("SELECT COUNT(*) FROM run_artifacts;", [], |r| r.get(0))?;
+        let bookmarks_left: i64 =
+            raw.query_row("SELECT COUNT(*) FROM repro_bookmarks;", [], |r| r.get(0))?;
+        assert_eq!(artifacts_left, 0);
+        assert_eq!(bookmarks_left, 0);
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        let hits_left: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM run_artifacts_fts WHERE run_artifacts_fts MATCH '\"cascade\"';",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(hits_left, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn repro_bookmarks_reject_cross_workspace_or_missing_experiment() -> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws_a = sample_workspace("ws_guard_a")?;
+    let ws_b = sample_workspace("ws_guard_b")?;
+    store.ensure_workspace(&ws_a)?;
+    store.ensure_workspace(&ws_b)?;
+    let exp_a =
+        store.create_experiment(&sample_experiment("ws_guard_a", "exp_guard_a", None, 1000)?)?;
+    let exp_b =
+        store.create_experiment(&sample_experiment("ws_guard_b", "exp_guard_b", None, 1001)?)?;
+
+    let bad_initial = ReproBookmark {
+        workspace_id: ws_b.workspace_id.clone(),
+        exp_id: Some(exp_a.exp_id.clone()),
+        kind: ReproBookmarkKind::Pin,
+        bookmark_key: "cross_initial".to_owned(),
+        note: Some("must not insert".to_owned()),
+        payload_json: "{}".to_owned(),
+        created_at_ms: 1100,
+        updated_at_ms: 1200,
+    };
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&bad_initial)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert!(
+        store
+            .list_repro_bookmarks(&ws_b.workspace_id, 10)?
+            .is_empty()
+    );
+
+    let original = ReproBookmark {
+        workspace_id: ws_b.workspace_id.clone(),
+        exp_id: Some(exp_b.exp_id.clone()),
+        kind: ReproBookmarkKind::Pin,
+        bookmark_key: "cross_initial".to_owned(),
+        note: Some("keep existing row".to_owned()),
+        payload_json: "{\"version\":1}".to_owned(),
+        created_at_ms: 1300,
+        updated_at_ms: 1400,
+    };
+    assert!(store.upsert_repro_bookmark(&original)? > 0);
+
+    let bad_update = ReproBookmark {
+        workspace_id: ws_b.workspace_id.clone(),
+        exp_id: Some(exp_a.exp_id.clone()),
+        kind: ReproBookmarkKind::Pin,
+        bookmark_key: "cross_initial".to_owned(),
+        note: Some("hijacked note".to_owned()),
+        payload_json: "{\"version\":2}".to_owned(),
+        created_at_ms: 9999,
+        updated_at_ms: 1500,
+    };
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&bad_update)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        store.list_repro_bookmarks(&ws_b.workspace_id, 10)?,
+        vec![original.clone()]
+    );
+
+    let missing = ReproBookmark {
+        workspace_id: ws_b.workspace_id.clone(),
+        exp_id: Some(ExperimentId::new("exp_guard_missing")?),
+        kind: ReproBookmarkKind::Note,
+        bookmark_key: "missing_exp".to_owned(),
+        note: None,
+        payload_json: "{}".to_owned(),
+        created_at_ms: 1600,
+        updated_at_ms: 1700,
+    };
+    assert_eq!(
+        store
+            .upsert_repro_bookmark(&missing)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        store.list_repro_bookmarks(&ws_b.workspace_id, 10)?,
+        vec![original]
+    );
+    Ok(())
+}
+
+#[test]
+fn run_artifacts_text_to_binary_upsert_clears_excerpt_and_fts() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("text_to_binary")?;
+    let (ws_id, exp_id) = {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let ws = sample_workspace("ws_text_binary")?;
+        store.ensure_workspace(&ws)?;
+        let exp = store.create_experiment(&sample_experiment(
+            "ws_text_binary",
+            "exp_text_binary",
+            None,
+            1000,
+        )?)?;
+        let text_entry = sample_artifact(
+            "runs/convert.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("unique_clear_marker converged"),
+        );
+        store.record_run_artifacts(&exp.exp_id, &[text_entry], 2000)?;
+        let hits = store.search_run_artifacts_fts(&ws.workspace_id, "unique_clear_marker", 10)?;
+        assert_eq!(hits.len(), 1);
+
+        let binary_entry = sample_artifact(
+            "runs/convert.txt",
+            ArtifactChangeKind::Created,
+            false,
+            Some("binary conversion must clear excerpt"),
+        );
+        store.record_run_artifacts(&exp.exp_id, &[binary_entry], 3000)?;
+        (ws.workspace_id, exp.exp_id)
+    };
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        let fts_hits: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM run_artifacts_fts WHERE run_artifacts_fts MATCH '\"unique_clear_marker\"';",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fts_hits, 0);
+    }
+
+    {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let listed = store.list_run_artifacts(&exp_id, 10)?;
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].is_text);
+        assert_eq!(listed[0].text_excerpt, None);
+        assert!(
+            store
+                .search_run_artifacts_fts(&ws_id, "unique_clear_marker", 10)?
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_run_artifacts_fts(&ws_id, "binary conversion", 10)?
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn run_artifacts_search_quoted_phrase_and_like_wildcards_stay_literal() -> Result<(), Box<dyn Error>>
+{
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws = sample_workspace("ws_literal_search")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_literal_search",
+        "exp_literal_search",
+        None,
+        1000,
+    )?)?;
+
+    let decoys = vec![
+        sample_artifact(
+            "runs/hyphen_decoy_one.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("INFO out-of-memory guard enabled on device 1"),
+        ),
+        sample_artifact(
+            "runs/hyphen_decoy_two.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("INFO another out-of-memory guard enabled"),
+        ),
+    ];
+    store.record_run_artifacts(&exp.exp_id, &decoys, 2000)?;
+    let real = vec![sample_artifact(
+        "runs/real_phrase.txt",
+        ArtifactChangeKind::Created,
+        true,
+        Some("FATAL real out of memory event REAL_PHRASE_SENTINEL"),
+    )];
+    store.record_run_artifacts(&exp.exp_id, &real, 1900)?;
+
+    let phrase_hits = store.search_run_artifacts_fts(&ws.workspace_id, "\"out of memory\"", 1)?;
+    assert_eq!(phrase_hits.len(), 1);
+    assert_eq!(phrase_hits[0].path_rel, "runs/real_phrase.txt");
+    assert!(phrase_hits.iter().all(|hit| {
+        !hit.text_excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("out-of-memory")
+    }));
+
+    let wildcard_decoys = vec![
+        sample_artifact(
+            "runs/wild_percent_decoy.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("progress 50X complete"),
+        ),
+        sample_artifact(
+            "runs/wild_underscore_decoy.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("token axb done"),
+        ),
+    ];
+    store.record_run_artifacts(&exp.exp_id, &wildcard_decoys, 2100)?;
+    let wildcard_literals = vec![
+        sample_artifact(
+            "runs/wild_percent_literal.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("progress 50% complete"),
+        ),
+        sample_artifact(
+            "runs/wild_underscore_literal.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("token a_b done"),
+        ),
+    ];
+    store.record_run_artifacts(&exp.exp_id, &wildcard_literals, 2200)?;
+
+    let percent_hits = store.search_run_artifacts_fts(&ws.workspace_id, "50%", 10)?;
+    assert_eq!(percent_hits.len(), 1);
+    assert_eq!(percent_hits[0].path_rel, "runs/wild_percent_literal.txt");
+    let underscore_hits = store.search_run_artifacts_fts(&ws.workspace_id, "a_b", 10)?;
+    assert_eq!(underscore_hits.len(), 1);
+    assert_eq!(
+        underscore_hits[0].path_rel,
+        "runs/wild_underscore_literal.txt"
+    );
+    assert!(
+        store
+            .search_run_artifacts_fts(&ws.workspace_id, "%", 10)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn run_artifacts_fts_query_plan_uses_virtual_table_index() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("artifact_query_plan")?;
+    {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let ws = sample_workspace("ws_artifact_plan")?;
+        store.ensure_workspace(&ws)?;
+        let exp = store.create_experiment(&sample_experiment(
+            "ws_artifact_plan",
+            "exp_artifact_plan",
+            None,
+            1000,
+        )?)?;
+        let entry = sample_artifact(
+            "runs/plan.txt",
+            ArtifactChangeKind::Created,
+            true,
+            Some("plan_marker indexed content"),
+        );
+        store.record_run_artifacts(&exp.exp_id, &[entry], 2000)?;
+    }
+
+    let raw = Connection::open(&temp.db_path)?;
+    raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let sql = "\
+        EXPLAIN QUERY PLAN \
+        SELECT a.artifact_id, a.recorded_at_ms, a.path_rel, a.change_kind, a.size_bytes, \
+               a.sha256, a.mtime_ms, a.is_text, a.text_excerpt \
+        FROM run_artifacts_fts \
+        INNER JOIN run_artifacts a ON a.artifact_id = run_artifacts_fts.rowid \
+        INNER JOIN experiments e ON e.exp_id = a.exp_id \
+        WHERE run_artifacts_fts MATCH ?1 AND e.workspace_id = ?2 \
+        ORDER BY a.recorded_at_ms DESC, a.path_rel ASC, a.artifact_id DESC;";
+    let mut stmt = raw.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params!["\"plan_marker\"", "ws_artifact_plan"])?;
+    let mut details = Vec::new();
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(3)?;
+        details.push(detail);
+    }
+    let combined = details.join(" | ");
+    assert!(
+        combined.contains("run_artifacts_fts") && combined.contains("VIRTUAL TABLE INDEX"),
+        "expected run_artifacts_fts virtual table index plan, got: {combined}"
+    );
     Ok(())
 }

@@ -148,6 +148,69 @@ CREATE INDEX IF NOT EXISTS idx_audit_records_exp_created
     ON audit_records(exp_id, created_at_ms DESC);
 "#;
 
+const DDL_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS run_artifacts (
+    artifact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exp_id TEXT NOT NULL REFERENCES experiments(exp_id) ON DELETE CASCADE,
+    path_rel TEXT NOT NULL,
+    change_kind TEXT NOT NULL CHECK (change_kind IN ('created', 'modified', 'deleted', 'present')),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    sha256 TEXT,
+    mtime_ms INTEGER,
+    is_text INTEGER NOT NULL DEFAULT 0 CHECK (is_text IN (0, 1)),
+    text_excerpt TEXT,
+    recorded_at_ms INTEGER NOT NULL,
+    UNIQUE(exp_id, path_rel, change_kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_artifacts_exp_recorded
+    ON run_artifacts(exp_id, recorded_at_ms DESC, artifact_id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS run_artifacts_fts USING fts5(
+    text_excerpt,
+    path_rel UNINDEXED,
+    exp_id UNINDEXED,
+    content='run_artifacts',
+    content_rowid='artifact_id',
+    tokenize='unicode61 remove_diacritics 0'
+);
+
+CREATE TRIGGER IF NOT EXISTS run_artifacts_ai AFTER INSERT ON run_artifacts BEGIN
+    INSERT INTO run_artifacts_fts(rowid, text_excerpt, path_rel, exp_id)
+    VALUES (new.artifact_id, COALESCE(new.text_excerpt, ''), new.path_rel, new.exp_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS run_artifacts_ad AFTER DELETE ON run_artifacts BEGIN
+    INSERT INTO run_artifacts_fts(run_artifacts_fts, rowid, text_excerpt, path_rel, exp_id)
+    VALUES ('delete', old.artifact_id, COALESCE(old.text_excerpt, ''), old.path_rel, old.exp_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS run_artifacts_au AFTER UPDATE ON run_artifacts BEGIN
+    INSERT INTO run_artifacts_fts(run_artifacts_fts, rowid, text_excerpt, path_rel, exp_id)
+    VALUES ('delete', old.artifact_id, COALESCE(old.text_excerpt, ''), old.path_rel, old.exp_id);
+    INSERT INTO run_artifacts_fts(rowid, text_excerpt, path_rel, exp_id)
+    VALUES (new.artifact_id, COALESCE(new.text_excerpt, ''), new.path_rel, new.exp_id);
+END;
+
+CREATE TABLE IF NOT EXISTS repro_bookmarks (
+    bookmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    exp_id TEXT REFERENCES experiments(exp_id) ON DELETE SET NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('best_run', 'pin', 'note', 'repro_brief', 'claim_binding')),
+    bookmark_key TEXT NOT NULL,
+    note TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE(workspace_id, kind, bookmark_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_repro_bookmarks_ws_updated
+    ON repro_bookmarks(workspace_id, updated_at_ms DESC, bookmark_id DESC);
+"#;
+
+const MIGRATION_STEPS: &[(u32, &str)] = &[(1, DDL_V1), (2, DDL_V2)];
+
 pub(crate) fn initialize_connection(conn: &mut Connection) -> Result<(), CoreError> {
     conn.execute_batch(INIT_PRAGMAS_SQL)
         .map_err(|err| sqlite_err("apply initialization pragmas", err))?;
@@ -207,31 +270,62 @@ fn migrate_to_latest(conn: &mut Connection) -> Result<(), CoreError> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| sqlite_err("begin migration transaction", err))?;
 
-    let locked_version = read_user_version(&tx)?;
-    if locked_version > SQLITE_SCHEMA_VERSION {
+    let mut version = read_user_version(&tx)?;
+    if version > SQLITE_SCHEMA_VERSION {
         return Err(CoreError::StorageFailure(format!(
-            "database schema version {locked_version} exceeds supported version {SQLITE_SCHEMA_VERSION}"
+            "database schema version {version} exceeds supported version {SQLITE_SCHEMA_VERSION}"
         )));
     }
-    if locked_version == 0 {
-        tx.execute_batch(DDL_V1)
-            .map_err(|err| sqlite_err("apply v1 schema DDL", err))?;
 
-        let now_ms = SystemClock.now_epoch_ms();
-        let checksum = fnv1a_hex(DDL_V1.as_bytes());
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms, checksum) VALUES (?1, ?2, ?3);",
-            params![i64::from(SQLITE_SCHEMA_VERSION), now_ms, checksum],
-        )
-        .map_err(|err| sqlite_err("record v1 schema migration", err))?;
+    for &(step_version, ddl) in MIGRATION_STEPS {
+        if step_version <= version || step_version > SQLITE_SCHEMA_VERSION {
+            continue;
+        }
+        tx.execute_batch(ddl)
+            .map_err(|err| sqlite_err(step_context(step_version), err))?;
+        record_migration(&tx, step_version, ddl)?;
+        set_user_version(&tx, step_version)?;
+        version = step_version;
+    }
 
-        let set_version_sql = format!("PRAGMA user_version = {SQLITE_SCHEMA_VERSION};");
-        tx.execute_batch(&set_version_sql)
-            .map_err(|err| sqlite_err("set PRAGMA user_version", err))?;
+    if version != SQLITE_SCHEMA_VERSION {
+        return Err(CoreError::StorageFailure(format!(
+            "database schema migration stopped at version {version}, expected {SQLITE_SCHEMA_VERSION}"
+        )));
     }
 
     tx.commit()
         .map_err(|err| sqlite_err("commit migration transaction", err))?;
+    Ok(())
+}
+
+fn step_context(version: u32) -> &'static str {
+    match version {
+        1 => "apply v1 schema DDL",
+        2 => "apply v2 schema DDL",
+        _ => "apply schema DDL",
+    }
+}
+
+fn record_migration(
+    tx: &rusqlite::Transaction<'_>,
+    version: u32,
+    ddl: &str,
+) -> Result<(), CoreError> {
+    let now_ms = SystemClock.now_epoch_ms();
+    let checksum = fnv1a_hex(ddl.as_bytes());
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms, checksum) VALUES (?1, ?2, ?3);",
+        params![i64::from(version), now_ms, checksum],
+    )
+    .map_err(|err| sqlite_err("record schema migration", err))?;
+    Ok(())
+}
+
+fn set_user_version(tx: &rusqlite::Transaction<'_>, version: u32) -> Result<(), CoreError> {
+    let set_version_sql = format!("PRAGMA user_version = {version};");
+    tx.execute_batch(&set_version_sql)
+        .map_err(|err| sqlite_err("set PRAGMA user_version", err))?;
     Ok(())
 }
 
@@ -242,4 +336,262 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("fnv1a64:{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use rusqlite::{Connection, params};
+    use siftrun_core::{
+        ArtifactChangeKind, ArtifactEntry, ExecTargetSpec, ExperimentId, ExperimentStore,
+        MetricQuery, ReproBookmark, ReproBookmarkKind, SQLITE_SCHEMA_VERSION, WorkspaceId,
+    };
+
+    use super::{DDL_V1, fnv1a_hex};
+    use crate::store::SqliteExperimentStore;
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("siftrun_migration_{label}_{pid}_{nanos}"));
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("state.sqlite3");
+            Ok(Self { dir, path })
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn genuine_v1_database_migrates_to_v2_and_keeps_rows_and_fts_integrity()
+    -> Result<(), Box<dyn Error>> {
+        let temp = TempDb::new("v1_fixture")?;
+        {
+            let raw = Connection::open(&temp.path)?;
+            raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+            raw.execute_batch(DDL_V1)?;
+            raw.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms, checksum) VALUES (1, 1000, ?1);",
+                params![fnv1a_hex(DDL_V1.as_bytes())],
+            )?;
+            raw.execute_batch("PRAGMA user_version = 1;")?;
+            raw.execute(
+                "INSERT INTO workspaces (workspace_id, root_path, config_version, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5);",
+                params!["ws_v1", "/workspace/v1", 1i64, 1000i64, 1100i64],
+            )?;
+            let target_json = serde_json::to_string(&ExecTargetSpec::Local)?;
+            raw.execute(
+                "INSERT INTO experiments (exp_id, workspace_id, name, command_json, cwd_rel, env_json, target_kind, target_spec_json, timeout_secs, status, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+                params![
+                    "exp_v1",
+                    "ws_v1",
+                    "train-v1",
+                    "[\"python\"]",
+                    "runs/exp",
+                    "{}",
+                    "local",
+                    target_json,
+                    600i64,
+                    "succeeded",
+                    2000i64,
+                    3000i64,
+                ],
+            )?;
+            raw.execute(
+                "INSERT INTO log_chunks (exp_id, stream, seq, raw_bytes, compacted_bytes, raw_line_count, compacted_line_count, has_fatal_trace, content_text, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+                params![
+                    "exp_v1",
+                    "stdout",
+                    1i64,
+                    64i64,
+                    32i64,
+                    2i64,
+                    1i64,
+                    0i64,
+                    "v1 legacy log line converged",
+                    2100i64,
+                ],
+            )?;
+            raw.execute(
+                "INSERT INTO metrics (exp_id, name, step, epoch, value_f64, special_value, unit, is_anomaly, source_seq, recorded_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9);",
+                params!["exp_v1", "loss", 10i64, 1i64, 0.42f64, "unit", 0i64, 1i64, 2100i64],
+            )?;
+        }
+
+        let store = SqliteExperimentStore::open(&temp.path)?;
+        assert_eq!(store.schema_version()?, SQLITE_SCHEMA_VERSION);
+        assert_eq!(SQLITE_SCHEMA_VERSION, 2);
+        let exp_id = ExperimentId::new("exp_v1")?;
+        let workspace_id = WorkspaceId::new("ws_v1")?;
+        let experiment = store
+            .get_experiment(&exp_id)?
+            .ok_or("expected v1 experiment row preserved")?;
+        assert_eq!(experiment.name, "train-v1");
+        let logs = store.list_log_chunks(&exp_id, None, None, 10, false)?;
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].content_text.contains("legacy log line"));
+        let metrics = store.query_metrics(&MetricQuery {
+            exp_id: exp_id.clone(),
+            names: None,
+            limit: 10,
+        })?;
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].name, "loss");
+
+        let entries = vec![
+            ArtifactEntry {
+                path_rel: "runs/exp_01/out.txt".to_owned(),
+                change_kind: ArtifactChangeKind::Created,
+                size_bytes: 128,
+                sha256: None,
+                mtime_ms: Some(3000),
+                is_text: true,
+                text_excerpt: Some("checkpoint converged marker".to_owned()),
+            },
+            ArtifactEntry {
+                path_rel: "runs/exp_01/weights.bin".to_owned(),
+                change_kind: ArtifactChangeKind::Created,
+                size_bytes: 4096,
+                sha256: None,
+                mtime_ms: Some(3001),
+                is_text: false,
+                text_excerpt: Some("must be cleared".to_owned()),
+            },
+        ];
+        store.record_run_artifacts(&exp_id, &entries, 4000)?;
+        let listed = store.list_run_artifacts(&exp_id, 10)?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[1].text_excerpt, None);
+        let hits = store.search_run_artifacts_fts(&workspace_id, "converged", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path_rel, "runs/exp_01/out.txt");
+
+        let bookmark = ReproBookmark {
+            workspace_id: workspace_id.clone(),
+            exp_id: Some(exp_id.clone()),
+            kind: ReproBookmarkKind::BestRun,
+            bookmark_key: "best_v1".to_owned(),
+            note: Some("promoted from v1".to_owned()),
+            payload_json: "{\"step\":10}".to_owned(),
+            created_at_ms: 4100,
+            updated_at_ms: 4200,
+        };
+        let bookmark_id = store.upsert_repro_bookmark(&bookmark)?;
+        assert!(bookmark_id > 0);
+        let bookmarks = store.list_repro_bookmarks(&workspace_id, 10)?;
+        assert_eq!(bookmarks, vec![bookmark]);
+        drop(store);
+
+        let raw = Connection::open(&temp.path)?;
+        raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let user_version: i64 = raw.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        assert_eq!(user_version, 2);
+        let versions: Vec<i64> = {
+            let mut stmt =
+                raw.prepare("SELECT version FROM schema_migrations ORDER BY version ASC;")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+        assert_eq!(versions, vec![1, 2]);
+        let integrity: String = raw.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+        assert_eq!(integrity, "ok");
+        let fk_violations: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check;",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(fk_violations, 0);
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        raw.execute_batch("INSERT INTO log_chunks_fts(log_chunks_fts) VALUES('integrity-check');")?;
+        raw.execute(
+            "UPDATE run_artifacts SET text_excerpt = 'rotated keyword marker' WHERE path_rel = 'runs/exp_01/out.txt';",
+            [],
+        )?;
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        raw.execute(
+            "UPDATE run_artifacts SET text_excerpt = 'binary now text marker' WHERE path_rel = 'runs/exp_01/weights.bin';",
+            [],
+        )?;
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        raw.execute(
+            "DELETE FROM run_artifacts WHERE path_rel = 'runs/exp_01/weights.bin';",
+            [],
+        )?;
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        raw.execute("DELETE FROM run_artifacts;", [])?;
+        raw.execute_batch(
+            "INSERT INTO run_artifacts_fts(run_artifacts_fts) VALUES('integrity-check');",
+        )?;
+        let fts_hits: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM run_artifacts_fts WHERE run_artifacts_fts MATCH '\"rotated\"';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(fts_hits, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_of_v2_database_is_idempotent_and_future_version_fails_closed()
+    -> Result<(), Box<dyn Error>> {
+        let temp = TempDb::new("reopen_v2")?;
+        let first = SqliteExperimentStore::open(&temp.path)?;
+        assert_eq!(first.schema_version()?, 2);
+        drop(first);
+        {
+            let raw = Connection::open(&temp.path)?;
+            raw.execute(
+                "UPDATE schema_migrations SET applied_at_ms = 777 WHERE version = 2;",
+                [],
+            )?;
+        }
+        let second = SqliteExperimentStore::open(&temp.path)?;
+        assert_eq!(second.schema_version()?, 2);
+        drop(second);
+        {
+            let raw = Connection::open(&temp.path)?;
+            let count: i64 =
+                raw.query_row("SELECT COUNT(*) FROM schema_migrations;", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(count, 2);
+            let applied: i64 = raw.query_row(
+                "SELECT applied_at_ms FROM schema_migrations WHERE version = 2;",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(applied, 777);
+            raw.execute_batch("PRAGMA user_version = 3;")?;
+        }
+        let err = SqliteExperimentStore::open(&temp.path)
+            .err()
+            .ok_or("expected future version to fail closed")?;
+        assert!(err.to_string().contains("exceeds supported version"));
+        Ok(())
+    }
 }

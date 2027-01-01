@@ -7,12 +7,12 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use siftrun_core::{
-    ArtifactRef, AuditSummary, CompressionStats, CoreError, ExecTargetSpec, ExperimentBrief,
-    ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
-    ExtractedMetric, LogChunkRecord, LogStream, MAX_LOG_LIMIT, MetricQuery, MetricRecord,
-    MetricSpecialValue, NewExperiment, NewLogChunk, StatusCounts, StatusTransition, WorkspaceId,
-    WorkspaceRecord, validate_env_map, validate_experiment_name, validate_relative_path,
-    validate_timeout_secs,
+    ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditSummary, CompressionStats, CoreError,
+    ExecTargetSpec, ExperimentBrief, ExperimentEventRecord, ExperimentId, ExperimentRecord,
+    ExperimentStatus, ExperimentStore, ExtractedMetric, LogChunkRecord, LogStream, MAX_LOG_LIMIT,
+    MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, ReproBookmark,
+    ReproBookmarkKind, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
+    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
 };
 
 use crate::error::{
@@ -20,8 +20,9 @@ use crate::error::{
     sqlite_err, u32_to_i64, u64_to_i64, usize_to_i64,
 };
 use crate::fts::{
-    extract_search_terms, format_fts5_query, matches_all_lowercase_terms,
-    matches_all_terms_ignore_ascii_case, partition_exact_substring_terms, partition_search_terms,
+    contains_ignore_ascii_case, extract_search_terms, format_fts5_query,
+    matches_all_lowercase_terms, matches_all_terms_ignore_ascii_case,
+    partition_exact_substring_terms, partition_search_terms,
 };
 use crate::migration::{initialize_connection, read_user_version};
 
@@ -36,6 +37,12 @@ const LOG_CHUNK_COLUMNS: &str = "\
 
 const MAX_SQL_EXCLUDED_IDS: usize = 512;
 const MAX_SQL_ASCII_TERM_PREDICATES: usize = 256;
+const MAX_ARTIFACT_QUERY_LIMIT: u32 = 512;
+
+const ARTIFACT_ENTRY_COLUMNS: &str = "\
+    a.path_rel, a.change_kind, a.size_bytes, a.sha256, a.mtime_ms, a.is_text, a.text_excerpt";
+const REPRO_BOOKMARK_COLUMNS: &str = "\
+    workspace_id, exp_id, kind, bookmark_key, note, payload_json, created_at_ms, updated_at_ms";
 
 const LATEST_SERIES_AND_ANOMALIES_SQL: &str = "\
     SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
@@ -973,6 +980,454 @@ impl ExperimentStore for SqliteExperimentStore {
         }
         Ok(counts)
     }
+
+    fn record_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        entries: &[ArtifactEntry],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut normalized = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut candidate = entry.clone();
+            candidate.normalize_and_cap()?;
+            candidate.validate()?;
+            normalized.push(candidate);
+        }
+        if normalized.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin record_run_artifacts transaction", err))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO run_artifacts ( \
+                         exp_id, path_rel, change_kind, size_bytes, sha256, mtime_ms, \
+                         is_text, text_excerpt, recorded_at_ms \
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                     ON CONFLICT(exp_id, path_rel, change_kind) DO UPDATE SET \
+                         size_bytes = excluded.size_bytes, \
+                         sha256 = excluded.sha256, \
+                         mtime_ms = excluded.mtime_ms, \
+                         is_text = excluded.is_text, \
+                         text_excerpt = excluded.text_excerpt, \
+                         recorded_at_ms = excluded.recorded_at_ms;",
+                )
+                .map_err(|err| sqlite_err("prepare insert run artifact", err))?;
+
+            for entry in &normalized {
+                let size_bytes = u64_to_i64("run_artifacts.size_bytes", entry.size_bytes)?;
+                stmt.execute(params![
+                    exp_id.as_str(),
+                    entry.path_rel.as_str(),
+                    entry.change_kind.as_str(),
+                    size_bytes,
+                    entry.sha256.as_deref(),
+                    entry.mtime_ms,
+                    i64::from(entry.is_text),
+                    entry.text_excerpt.as_deref(),
+                    now_ms,
+                ])
+                .map_err(|err| sqlite_err("insert run artifact", err))?;
+            }
+        }
+        tx.commit()
+            .map_err(|err| sqlite_err("commit record_run_artifacts transaction", err))?;
+        Ok(())
+    }
+
+    fn list_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = u32_to_i64(limit.min(MAX_ARTIFACT_QUERY_LIMIT));
+        let sql = format!(
+            "SELECT {ARTIFACT_ENTRY_COLUMNS} \
+             FROM run_artifacts a \
+             WHERE a.exp_id = ?1 \
+             ORDER BY a.recorded_at_ms DESC, a.path_rel ASC, a.artifact_id DESC \
+             LIMIT ?2;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_run_artifacts", err))?;
+        let mut rows = stmt
+            .query(params![exp_id.as_str(), limit_i64])
+            .map_err(|err| sqlite_err("query list_run_artifacts", err))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_run_artifacts", err))?
+        {
+            out.push(decode_artifact_entry(row, 0)?);
+        }
+        Ok(out)
+    }
+
+    fn search_run_artifacts_fts(
+        &self,
+        workspace_id: &WorkspaceId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let terms = extract_search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(escaped_query) = format_fts5_query(&terms) else {
+            return Ok(Vec::new());
+        };
+        let limit_usize = i64_to_usize(
+            "search_run_artifacts_fts.limit",
+            u32_to_i64(limit.min(MAX_ARTIFACT_QUERY_LIMIT)),
+        )?;
+
+        let conn = self.lock_conn()?;
+        let mut rows =
+            query_run_artifacts_fts(&conn, workspace_id, &escaped_query, &terms, limit_usize)?;
+        let fallback_rows = query_run_artifacts_fallback(&conn, workspace_id, &terms, limit_usize)?;
+        let mut seen: HashSet<i64> = rows.iter().map(|row| row.artifact_id).collect();
+        for row in fallback_rows {
+            if seen.insert(row.artifact_id) {
+                rows.push(row);
+            }
+        }
+        rows.sort_by(|left, right| {
+            right
+                .recorded_at_ms
+                .cmp(&left.recorded_at_ms)
+                .then_with(|| left.entry.path_rel.cmp(&right.entry.path_rel))
+                .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+        });
+        rows.truncate(limit_usize);
+        Ok(rows.into_iter().map(|row| row.entry).collect())
+    }
+
+    fn upsert_repro_bookmark(&self, bookmark: &ReproBookmark) -> Result<i64, CoreError> {
+        bookmark.validate()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin upsert_repro_bookmark transaction", err))?;
+
+        if let Some(exp_id) = bookmark.exp_id.as_ref() {
+            let exp_workspace: Option<String> = tx
+                .query_row(
+                    "SELECT workspace_id FROM experiments WHERE exp_id = ?1;",
+                    params![exp_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| sqlite_err("query repro bookmark experiment workspace", err))?;
+            if exp_workspace.as_deref() != Some(bookmark.workspace_id.as_str()) {
+                return Err(CoreError::InvalidInput(format!(
+                    "repro bookmark experiment {exp_id} does not belong to workspace {}",
+                    bookmark.workspace_id
+                )));
+            }
+        }
+
+        let bookmark_id: i64 = tx
+            .query_row(
+                "INSERT INTO repro_bookmarks ( \
+                     workspace_id, exp_id, kind, bookmark_key, note, payload_json, \
+                     created_at_ms, updated_at_ms \
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT(workspace_id, kind, bookmark_key) DO UPDATE SET \
+                     exp_id = excluded.exp_id, \
+                     note = excluded.note, \
+                     payload_json = excluded.payload_json, \
+                     updated_at_ms = excluded.updated_at_ms \
+                 RETURNING bookmark_id;",
+                params![
+                    bookmark.workspace_id.as_str(),
+                    bookmark.exp_id.as_ref().map(ExperimentId::as_str),
+                    bookmark.kind.as_str(),
+                    bookmark.bookmark_key.as_str(),
+                    bookmark.note.as_deref(),
+                    bookmark.payload_json.as_str(),
+                    bookmark.created_at_ms,
+                    bookmark.updated_at_ms,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|err| sqlite_err("upsert repro bookmark", err))?;
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit upsert_repro_bookmark transaction", err))?;
+        Ok(bookmark_id)
+    }
+
+    fn list_repro_bookmarks(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ReproBookmark>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = u32_to_i64(limit.min(MAX_ARTIFACT_QUERY_LIMIT));
+        let sql = format!(
+            "SELECT {REPRO_BOOKMARK_COLUMNS} \
+             FROM repro_bookmarks \
+             WHERE workspace_id = ?1 \
+             ORDER BY updated_at_ms DESC, bookmark_id DESC \
+             LIMIT ?2;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_repro_bookmarks", err))?;
+        let mut rows = stmt
+            .query(params![workspace_id.as_str(), limit_i64])
+            .map_err(|err| sqlite_err("query list_repro_bookmarks", err))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_repro_bookmarks", err))?
+        {
+            out.push(decode_repro_bookmark(row)?);
+        }
+        Ok(out)
+    }
+}
+
+struct ArtifactSearchRow {
+    artifact_id: i64,
+    recorded_at_ms: i64,
+    entry: ArtifactEntry,
+}
+
+fn query_run_artifacts_fts(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    escaped_query: &str,
+    terms: &[String],
+    limit: usize,
+) -> Result<Vec<ArtifactSearchRow>, CoreError> {
+    let sql = format!(
+        "SELECT a.artifact_id, a.recorded_at_ms, {ARTIFACT_ENTRY_COLUMNS} \
+         FROM run_artifacts_fts \
+         INNER JOIN run_artifacts a ON a.artifact_id = run_artifacts_fts.rowid \
+         INNER JOIN experiments e ON e.exp_id = a.exp_id \
+         WHERE run_artifacts_fts MATCH ?1 AND e.workspace_id = ?2 \
+         ORDER BY a.recorded_at_ms DESC, a.path_rel ASC, a.artifact_id DESC;"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare query_run_artifacts_fts", err))?;
+    let mut rows = stmt
+        .query(params![escaped_query, workspace_id.as_str()])
+        .map_err(|err| sqlite_err("query query_run_artifacts_fts", err))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err("iterate query_run_artifacts_fts", err))?
+    {
+        let candidate = decode_artifact_search_row(row)?;
+        if artifact_matches_terms(
+            candidate.entry.text_excerpt.as_deref(),
+            candidate.entry.path_rel.as_str(),
+            terms,
+        ) {
+            out.push(candidate);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn query_run_artifacts_fallback(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    terms: &[String],
+    limit: usize,
+) -> Result<Vec<ArtifactSearchRow>, CoreError> {
+    let partitioned = partition_search_terms(terms);
+    let sql_ascii_count = partitioned
+        .ascii_lower
+        .len()
+        .min(MAX_SQL_ASCII_TERM_PREDICATES);
+    let mut bound_values = vec![Value::Text(workspace_id.as_str().to_owned())];
+    let mut sql = format!(
+        "SELECT a.artifact_id, a.recorded_at_ms, {ARTIFACT_ENTRY_COLUMNS} \
+         FROM run_artifacts a \
+         INNER JOIN experiments e ON e.exp_id = a.exp_id \
+         WHERE e.workspace_id = ?1"
+    );
+    for term in &partitioned.ascii_lower[..sql_ascii_count] {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(
+            " AND (instr(lower(COALESCE(a.text_excerpt, '')), lower(?{idx})) > 0 OR instr(lower(a.path_rel), lower(?{idx})) > 0)"
+        ));
+        bound_values.push(Value::Text(term.clone()));
+    }
+    sql.push_str(" ORDER BY a.recorded_at_ms DESC, a.path_rel ASC, a.artifact_id DESC;");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare query_run_artifacts_fallback", err))?;
+    let mut rows = stmt
+        .query(params_from_iter(bound_values.iter()))
+        .map_err(|err| sqlite_err("query query_run_artifacts_fallback", err))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err("iterate query_run_artifacts_fallback", err))?
+    {
+        let candidate = decode_artifact_search_row(row)?;
+        if artifact_matches_terms(
+            candidate.entry.text_excerpt.as_deref(),
+            candidate.entry.path_rel.as_str(),
+            terms,
+        ) {
+            out.push(candidate);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn artifact_matches_terms(text_excerpt: Option<&str>, path_rel: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let text = text_excerpt.unwrap_or("");
+    let text_lower = text.to_lowercase();
+    let path_lower = path_rel.to_lowercase();
+    for term in terms {
+        if term.is_ascii() {
+            if !contains_ignore_ascii_case(text, term)
+                && !contains_ignore_ascii_case(path_rel, term)
+            {
+                return false;
+            }
+        } else {
+            let lowered = term.to_lowercase();
+            if !text_lower.contains(&lowered) && !path_lower.contains(&lowered) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn decode_artifact_search_row(row: &Row<'_>) -> Result<ArtifactSearchRow, CoreError> {
+    let artifact_id: i64 = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode run_artifacts.artifact_id", err))?;
+    let recorded_at_ms: i64 = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode run_artifacts.recorded_at_ms", err))?;
+    let entry = decode_artifact_entry(row, 2)?;
+    Ok(ArtifactSearchRow {
+        artifact_id,
+        recorded_at_ms,
+        entry,
+    })
+}
+
+fn decode_artifact_entry(row: &Row<'_>, offset: usize) -> Result<ArtifactEntry, CoreError> {
+    let path_rel: String = row
+        .get(offset)
+        .map_err(|err| sqlite_err("decode run_artifacts.path_rel", err))?;
+    let change_kind_raw: String = row
+        .get(offset + 1)
+        .map_err(|err| sqlite_err("decode run_artifacts.change_kind", err))?;
+    let size_bytes_raw: i64 = row
+        .get(offset + 2)
+        .map_err(|err| sqlite_err("decode run_artifacts.size_bytes", err))?;
+    let sha256: Option<String> = row
+        .get(offset + 3)
+        .map_err(|err| sqlite_err("decode run_artifacts.sha256", err))?;
+    let mtime_ms: Option<i64> = row
+        .get(offset + 4)
+        .map_err(|err| sqlite_err("decode run_artifacts.mtime_ms", err))?;
+    let is_text_raw: i64 = row
+        .get(offset + 5)
+        .map_err(|err| sqlite_err("decode run_artifacts.is_text", err))?;
+    let text_excerpt: Option<String> = row
+        .get(offset + 6)
+        .map_err(|err| sqlite_err("decode run_artifacts.text_excerpt", err))?;
+
+    let change_kind = ArtifactChangeKind::from_str(&change_kind_raw)
+        .map_err(|err| corrupted_row("run_artifacts.change_kind", err.to_string()))?;
+    let size_bytes = i64_to_u64("run_artifacts.size_bytes", size_bytes_raw)?;
+    Ok(ArtifactEntry {
+        path_rel,
+        change_kind,
+        size_bytes,
+        sha256,
+        mtime_ms,
+        is_text: is_text_raw != 0,
+        text_excerpt,
+    })
+}
+
+fn decode_repro_bookmark(row: &Row<'_>) -> Result<ReproBookmark, CoreError> {
+    let workspace_id_raw: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.workspace_id", err))?;
+    let exp_id_raw: Option<String> = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.exp_id", err))?;
+    let kind_raw: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.kind", err))?;
+    let bookmark_key: String = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.bookmark_key", err))?;
+    let note: Option<String> = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.note", err))?;
+    let payload_json: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.payload_json", err))?;
+    let created_at_ms: i64 = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.created_at_ms", err))?;
+    let updated_at_ms: i64 = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode repro_bookmarks.updated_at_ms", err))?;
+
+    let workspace_id = WorkspaceId::new(workspace_id_raw)
+        .map_err(|err| corrupted_row("repro_bookmarks.workspace_id", err.to_string()))?;
+    let exp_id = match exp_id_raw {
+        Some(raw) => Some(
+            ExperimentId::new(raw)
+                .map_err(|err| corrupted_row("repro_bookmarks.exp_id", err.to_string()))?,
+        ),
+        None => None,
+    };
+    let kind = ReproBookmarkKind::from_str(&kind_raw)
+        .map_err(|err| corrupted_row("repro_bookmarks.kind", err.to_string()))?;
+
+    Ok(ReproBookmark {
+        workspace_id,
+        exp_id,
+        kind,
+        bookmark_key,
+        note,
+        payload_json,
+        created_at_ms,
+        updated_at_ms,
+    })
 }
 
 struct MetricsSqlPlan {

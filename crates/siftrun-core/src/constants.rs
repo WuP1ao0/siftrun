@@ -1,5 +1,5 @@
 pub const ENVELOPE_VERSION: u32 = 1;
-pub const SQLITE_SCHEMA_VERSION: u32 = 1;
+pub const SQLITE_SCHEMA_VERSION: u32 = 2;
 pub const AUDIT_SUMMARY_SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
