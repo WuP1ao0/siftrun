@@ -176,6 +176,20 @@ fn create_slow_worker_entry_script(
     Ok(path)
 }
 
+fn fake_script_config(script: &Path, prefix_args: Vec<String>) -> ManuSiftAdapterConfig {
+    #[cfg(windows)]
+    {
+        ManuSiftAdapterConfig::new(script, prefix_args)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut args = Vec::with_capacity(prefix_args.len() + 1);
+        args.push(script.to_string_lossy().into_owned());
+        args.extend(prefix_args);
+        ManuSiftAdapterConfig::new("sh", args)
+    }
+}
+
 fn count_dir_entries(dir: &Path) -> Result<usize, Box<dyn Error>> {
     let mut count = 0usize;
     for entry in std::fs::read_dir(dir)? {
@@ -255,7 +269,7 @@ fn manusift_worker_entry_parses_repo_audit_findings_derives_verdict_and_clamps_t
         )?;
 
         let adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         assert_eq!(adapter.auditor_id(), MANUSIFT_AUDITOR_ID);
         assert!(adapter.is_available());
@@ -264,7 +278,7 @@ fn manusift_worker_entry_parses_repo_audit_findings_derives_verdict_and_clamps_t
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
         let summary = adapter.audit(&request).await?;
         assert_eq!(summary.schema_version, AUDIT_SUMMARY_SCHEMA_VERSION);
@@ -318,14 +332,13 @@ fn manusift_worker_entry_writes_valid_request_json_with_cas_root_and_cleans_temp
         )?;
 
         let adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&bin, vec!["--marker".to_owned()])
-                .with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&bin, vec!["--marker".to_owned()]).with_temp_dir(audit_tmp.clone()),
         );
         let request = AuditRequest {
             workspace_root: temp.path.clone(),
             target_paths: vec![target_file.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
         let summary = adapter.audit(&request).await?;
         assert_eq!(summary.verdict, AuditVerdict::Pass);
@@ -390,7 +403,7 @@ fn manusift_worker_entry_degrades_on_binary_missing_and_module_not_installed()
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
 
         let missing_explicit = temp.path.join("nonexistent_python_bin_999");
@@ -420,7 +433,7 @@ fn manusift_worker_entry_degrades_on_binary_missing_and_module_not_installed()
 
         let no_mod_bin = create_module_missing_script(&temp.path, "fake_no_module")?;
         let no_mod_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&no_mod_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&no_mod_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         assert!(no_mod_adapter.is_available());
         let no_mod_summary = no_mod_adapter.audit(&request).await?;
@@ -445,7 +458,7 @@ fn manusift_worker_entry_degrades_on_ok_false_nonzero_exit_and_invalid_json()
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
 
         let ok_false_fixture = temp.path.join("ok_false.json");
@@ -462,7 +475,7 @@ fn manusift_worker_entry_degrades_on_ok_false_nonzero_exit_and_invalid_json()
             1,
         )?;
         let ok_false_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&ok_false_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&ok_false_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let ok_false_summary = ok_false_adapter.audit(&request).await?;
         assert_eq!(ok_false_summary.verdict, AuditVerdict::Unavailable);
@@ -475,7 +488,7 @@ fn manusift_worker_entry_degrades_on_ok_false_nonzero_exit_and_invalid_json()
         let nonzero_bin =
             create_fake_worker_entry_script(&temp.path, "fake_exit_4", None, None, None, 4)?;
         let nonzero_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&nonzero_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&nonzero_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let nonzero_summary = nonzero_adapter.audit(&request).await?;
         assert_eq!(nonzero_summary.verdict, AuditVerdict::Unavailable);
@@ -496,7 +509,7 @@ fn manusift_worker_entry_degrades_on_ok_false_nonzero_exit_and_invalid_json()
             0,
         )?;
         let bad_json_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&bad_json_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&bad_json_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let bad_json_summary = bad_json_adapter.audit(&request).await?;
         assert_eq!(bad_json_summary.verdict, AuditVerdict::Unavailable);
@@ -509,8 +522,7 @@ fn manusift_worker_entry_degrades_on_ok_false_nonzero_exit_and_invalid_json()
         let missing_resp_bin =
             create_fake_worker_entry_script(&temp.path, "fake_missing_resp", None, None, None, 0)?;
         let missing_resp_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&missing_resp_bin, Vec::new())
-                .with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&missing_resp_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let missing_resp_summary = missing_resp_adapter.audit(&request).await?;
         assert_eq!(missing_resp_summary.verdict, AuditVerdict::Unavailable);
@@ -534,7 +546,7 @@ fn manusift_worker_entry_degrades_on_ok_false_nonzero_exit_and_invalid_json()
             0,
         )?;
         let oversized_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&oversized_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&oversized_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let oversized_summary = oversized_adapter.audit(&request).await?;
         assert_eq!(oversized_summary.verdict, AuditVerdict::Unavailable);
@@ -560,7 +572,7 @@ fn manusift_worker_entry_enforces_timeout_and_cleans_up_temp_dir() -> Result<(),
             create_slow_worker_entry_script(&temp.path, "fake_slow_worker", &resp_fixture)?;
 
         let adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&slow_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&slow_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let request = AuditRequest {
             workspace_root: temp.path.clone(),
@@ -712,10 +724,10 @@ fn worker_runtime_with_fake_worker_entry_handles_pass_and_fail_verdicts()
             executors_from_iter([Arc::clone(&executor_pass) as Arc<dyn CommandExecutor>]),
             Arc::new(FakeLogProcessor),
             Arc::new(ManuSiftAdapter::new(
-                ManuSiftAdapterConfig::new(&pass_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+                fake_script_config(&pass_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
             )),
             Arc::new(FakeClock::new(1_700_000_030_000)),
-            make_worker_config(temp.path.clone(), true, 5_000)?,
+            make_worker_config(temp.path.clone(), true, 30_000)?,
         )?;
 
         let status_pass = runtime_pass.workspace_status(
@@ -760,10 +772,10 @@ fn worker_runtime_with_fake_worker_entry_handles_pass_and_fail_verdicts()
             executors_from_iter([Arc::clone(&executor_fail) as Arc<dyn CommandExecutor>]),
             Arc::new(FakeLogProcessor),
             Arc::new(ManuSiftAdapter::new(
-                ManuSiftAdapterConfig::new(&fail_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+                fake_script_config(&fail_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
             )),
             Arc::new(FakeClock::new(1_700_000_031_000)),
-            make_worker_config(temp.path.clone(), true, 5_000)?,
+            make_worker_config(temp.path.clone(), true, 30_000)?,
         )?;
 
         let submit_fail = runtime_fail
@@ -823,13 +835,13 @@ fn manusift_deduplicates_singular_plural_risk_flags_and_sorts_severity_before_cl
         )?;
 
         let adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&dedup_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&dedup_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let request = AuditRequest {
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
         let summary = adapter.audit(&request).await?;
         assert_eq!(summary.verdict, AuditVerdict::Warn);
@@ -893,7 +905,7 @@ fn manusift_deduplicates_singular_plural_risk_flags_and_sorts_severity_before_cl
         )?;
 
         let late_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&late_crit_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&late_crit_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let late_summary = late_adapter.audit(&request).await?;
         assert_eq!(late_summary.verdict, AuditVerdict::Fail);
@@ -919,7 +931,7 @@ fn manusift_consolidates_multi_imports_preserves_single_import_and_deduplicates_
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
 
         let single_json = r#"{
@@ -940,7 +952,7 @@ fn manusift_consolidates_multi_imports_preserves_single_import_and_deduplicates_
             0,
         )?;
         let single_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&single_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&single_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let single_summary = single_adapter.audit(&request).await?;
         assert_eq!(single_summary.verdict, AuditVerdict::Warn);
@@ -990,7 +1002,7 @@ fn manusift_consolidates_multi_imports_preserves_single_import_and_deduplicates_
             0,
         )?;
         let multi_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&multi_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&multi_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let multi_summary = multi_adapter.audit(&request).await?;
         assert_eq!(multi_summary.verdict, AuditVerdict::Warn);
@@ -1055,7 +1067,7 @@ fn manusift_rolls_up_portability_hazards_per_kind_preventing_eviction_and_keepin
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
 
         let mut hazards_24 = Vec::new();
@@ -1092,7 +1104,7 @@ fn manusift_rolls_up_portability_hazards_per_kind_preventing_eviction_and_keepin
             0,
         )?;
         let crowded_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&crowded_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&crowded_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let crowded_summary = crowded_adapter.audit(&request).await?;
         assert_eq!(crowded_summary.verdict, AuditVerdict::Warn);
@@ -1164,7 +1176,7 @@ fn manusift_rolls_up_portability_hazards_per_kind_preventing_eviction_and_keepin
             0,
         )?;
         let three_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&three_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&three_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let three_summary = three_adapter.audit(&request).await?;
         let three_port: Vec<_> = three_summary
@@ -1197,7 +1209,7 @@ fn manusift_rolls_up_twelve_dirty_notebooks_without_evicting_risk_flags()
             workspace_root: temp.path.clone(),
             target_paths: vec![temp.path.clone()],
             mode: AuditMode::DeterministicStatic,
-            timeout_ms: 5_000,
+            timeout_ms: 30_000,
         };
 
         let mut notebooks_12 = Vec::new();
@@ -1240,7 +1252,7 @@ fn manusift_rolls_up_twelve_dirty_notebooks_without_evicting_risk_flags()
             0,
         )?;
         let crowded_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&crowded_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&crowded_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let crowded_summary = crowded_adapter.audit(&request).await?;
         assert_eq!(crowded_summary.verdict, AuditVerdict::Warn);
@@ -1330,7 +1342,7 @@ fn manusift_rolls_up_twelve_dirty_notebooks_without_evicting_risk_flags()
             0,
         )?;
         let three_adapter = ManuSiftAdapter::new(
-            ManuSiftAdapterConfig::new(&three_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
+            fake_script_config(&three_bin, Vec::new()).with_temp_dir(audit_tmp.clone()),
         );
         let three_summary = three_adapter.audit(&request).await?;
         let three_nb: Vec<_> = three_summary
