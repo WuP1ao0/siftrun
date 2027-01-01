@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use siftrun_core::{
-    ArtifactRef, AuditMode, AuditRequest, AuditSummary, AuditVerdict, AuditorStatus, BoundedJson,
-    CancelToken, Clock, CommandExecutor, ControlAction, CoreError, DEFAULT_LOG_LIMIT,
+    ArtifactRef, AuditMode, AuditRequest, AuditSeverity, AuditSummary, AuditVerdict, AuditorStatus,
+    BoundedJson, CancelToken, Clock, CommandExecutor, ControlAction, CoreError, DEFAULT_LOG_LIMIT,
     DEFAULT_RECENT_LIMIT, ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination,
     ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord,
     ExperimentStatus, ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
@@ -240,13 +240,11 @@ struct CachedWorkspaceAudit {
     audit_dir: PathBuf,
     fingerprint: u64,
     outcome: PreExecAuditOutcome,
-    emitted_once: bool,
 }
 
 struct AuditEvaluation {
     outcome: PreExecAuditOutcome,
-    cache_hit: bool,
-    emitted_once: bool,
+    has_workspace_fingerprint: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -516,6 +514,7 @@ pub struct WorkerRuntime {
     active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
     id_counter: AtomicU64,
     audit_cache: Mutex<Option<CachedWorkspaceAudit>>,
+    last_emitted_audit_sig: Mutex<Option<(PathBuf, u64)>>,
     runtime_env_cache: Mutex<Option<RuntimeEnvSnapshot>>,
 }
 
@@ -548,6 +547,7 @@ impl WorkerRuntime {
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             id_counter: AtomicU64::new(1),
             audit_cache: Mutex::new(None),
+            last_emitted_audit_sig: Mutex::new(None),
             runtime_env_cache: Mutex::new(None),
         })
     }
@@ -807,17 +807,18 @@ impl WorkerRuntime {
             input.run_audit.unwrap_or(true)
         };
         let mut audit_unchanged = false;
+        let mut audit_rollback_sig: Option<(PathBuf, u64)> = None;
         let (audit_summary, audit_record_summary, degraded, blocked_by_audit_fail) = if run_audit {
             let evaluation = self.evaluate_pre_exec_audit_cached(&cwd_rel).await?;
+            let audit_dir = self.audit_target_dir(&cwd_rel);
             let outcome = evaluation.outcome;
-            let omit_summary = evaluation.cache_hit
-                && evaluation.emitted_once
-                && input.run_audit.is_none()
-                && !outcome.blocked_by_audit_fail
-                && matches!(
-                    outcome.summary.verdict,
-                    AuditVerdict::Pass | AuditVerdict::Warn
-                );
+            let (omit_summary, rollback_sig) = self.synchronize_emitted_audit_signature(
+                &audit_dir,
+                &outcome,
+                evaluation.has_workspace_fingerprint,
+                input.run_audit.is_none(),
+            );
+            audit_rollback_sig = rollback_sig;
             audit_unchanged = omit_summary;
             let full_summary = outcome.summary;
             let response_summary = if omit_summary {
@@ -835,7 +836,13 @@ impl WorkerRuntime {
             (None, None, false, false)
         };
 
-        let exp_id = self.allocate_experiment_id()?;
+        let exp_id = match self.allocate_experiment_id() {
+            Ok(exp_id) => exp_id,
+            Err(err) => {
+                self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+                return Err(err);
+            }
+        };
         let now_ms = self.clock.now_epoch_ms();
         let new_exp = NewExperiment {
             exp_id,
@@ -855,6 +862,7 @@ impl WorkerRuntime {
         let record = match self.store.create_experiment(&new_exp) {
             Ok(created) => created,
             Err(err) => {
+                self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
                 if let Some(ref key) = idempotency_key
                     && let Some(existing) = self
                         .store
@@ -868,9 +876,13 @@ impl WorkerRuntime {
             }
         };
 
-        if let Some(ref summary) = audit_record_summary {
-            self.store
-                .record_audit(&record.exp_id, summary, self.clock.now_epoch_ms())?;
+        if let Some(ref summary) = audit_record_summary
+            && let Err(err) =
+                self.store
+                    .record_audit(&record.exp_id, summary, self.clock.now_epoch_ms())
+        {
+            self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+            return Err(err);
         }
 
         if blocked_by_audit_fail {
@@ -1010,12 +1022,61 @@ impl WorkerRuntime {
         }
     }
 
+    fn synchronize_emitted_audit_signature(
+        &self,
+        audit_dir: &Path,
+        outcome: &PreExecAuditOutcome,
+        has_workspace_fingerprint: bool,
+        allow_omit_when_same: bool,
+    ) -> (bool, Option<(PathBuf, u64)>) {
+        let signature = audit_findings_signature(&outcome.summary);
+        let eligible_verdict = matches!(
+            outcome.summary.verdict,
+            AuditVerdict::Pass | AuditVerdict::Warn
+        ) && !outcome.blocked_by_audit_fail;
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        if eligible_verdict && has_workspace_fingerprint {
+            let expected = (audit_dir.to_path_buf(), signature);
+            let already_emitted = guard.as_ref() == Some(&expected);
+            if allow_omit_when_same && already_emitted {
+                return (true, Some(expected));
+            }
+            *guard = Some(expected.clone());
+            return (false, Some(expected));
+        }
+        if guard.as_ref().is_some_and(|(dir, _)| dir == audit_dir) {
+            *guard = None;
+        }
+        (false, None)
+    }
+
+    fn clear_last_emitted_audit_sig_for_dir(&self, audit_dir: &Path) {
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        if guard.as_ref().is_some_and(|(dir, _)| dir == audit_dir) {
+            *guard = None;
+        }
+    }
+
+    fn rollback_emitted_audit_signature(&self, expected: Option<&(PathBuf, u64)>) {
+        let Some((audit_dir, signature)) = expected else {
+            return;
+        };
+        let mut guard = lock_unpoisoned(&self.last_emitted_audit_sig);
+        if guard
+            .as_ref()
+            .is_some_and(|(dir, sig)| dir == audit_dir && sig == signature)
+        {
+            *guard = None;
+        }
+    }
+
     async fn evaluate_pre_exec_audit_cached(
         &self,
         cwd_rel: &str,
     ) -> Result<AuditEvaluation, CoreError> {
         let audit_dir = self.audit_target_dir(cwd_rel);
         let fingerprint = compute_workspace_source_fingerprint(&audit_dir);
+        let has_workspace_fingerprint = fingerprint.is_some();
         if let Some((fp_hash, _)) = fingerprint {
             let guard = lock_unpoisoned(&self.audit_cache);
             if let Some(cached) = guard.as_ref()
@@ -1024,12 +1085,19 @@ impl WorkerRuntime {
             {
                 return Ok(AuditEvaluation {
                     outcome: cached.outcome.clone(),
-                    cache_hit: true,
-                    emitted_once: cached.emitted_once,
+                    has_workspace_fingerprint,
                 });
             }
         }
-        let outcome = self.evaluate_pre_exec_audit(cwd_rel).await?;
+        let outcome = match self.evaluate_pre_exec_audit(cwd_rel).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if matches!(err, CoreError::AuditorUnavailable(_)) {
+                    self.clear_last_emitted_audit_sig_for_dir(&audit_dir);
+                }
+                return Err(err);
+            }
+        };
         if let Some((fp_hash, _)) = fingerprint
             && outcome.summary.verdict != AuditVerdict::Unavailable
         {
@@ -1038,13 +1106,11 @@ impl WorkerRuntime {
                 audit_dir,
                 fingerprint: fp_hash,
                 outcome: outcome.clone(),
-                emitted_once: true,
             });
         }
         Ok(AuditEvaluation {
             outcome,
-            cache_hit: false,
-            emitted_once: true,
+            has_workspace_fingerprint,
         })
     }
 
@@ -1158,7 +1224,11 @@ impl WorkerRuntime {
                 } else {
                     initial.clone()
                 };
-                let audit_summary = self.store.get_latest_audit(&exp_id)?;
+                let audit_summary = if wait_secs > 0 && !record.status.is_terminal() {
+                    None
+                } else {
+                    self.store.get_latest_audit(&exp_id)?
+                };
                 let attach_inline = wait_secs > 0 && record.status.is_terminal();
                 let mut outer = ExpControlData {
                     action: ControlAction::Status,
@@ -1348,11 +1418,20 @@ impl WorkerRuntime {
                     AuditVerdict::Fail | AuditVerdict::Unavailable
                 )
             });
+        let mut audit_rollback_sig: Option<(PathBuf, u64)> = None;
         let (audit_summary, degraded, blocked_by_audit_fail) = if should_reaudit {
             let evaluation = self
                 .evaluate_pre_exec_audit_cached(&original.cwd_rel)
                 .await?;
+            let audit_dir = self.audit_target_dir(&original.cwd_rel);
             let outcome = evaluation.outcome;
+            let (_, rollback_sig) = self.synchronize_emitted_audit_signature(
+                &audit_dir,
+                &outcome,
+                evaluation.has_workspace_fingerprint,
+                false,
+            );
+            audit_rollback_sig = rollback_sig;
             (
                 Some(outcome.summary),
                 outcome.degraded,
@@ -1362,7 +1441,13 @@ impl WorkerRuntime {
             (existing_audit, false, false)
         };
 
-        let new_exp_id = self.allocate_experiment_id()?;
+        let new_exp_id = match self.allocate_experiment_id() {
+            Ok(new_exp_id) => new_exp_id,
+            Err(err) => {
+                self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+                return Err(err);
+            }
+        };
         let new_exp = NewExperiment {
             exp_id: new_exp_id,
             workspace_id: original.workspace_id.clone(),
@@ -1377,10 +1462,20 @@ impl WorkerRuntime {
             parent_exp_id: Some(original.exp_id.clone()),
             created_at_ms: self.clock.now_epoch_ms(),
         };
-        let created = self.store.create_experiment(&new_exp)?;
-        if let Some(ref summary) = audit_summary {
-            self.store
-                .record_audit(&created.exp_id, summary, self.clock.now_epoch_ms())?;
+        let created = match self.store.create_experiment(&new_exp) {
+            Ok(created) => created,
+            Err(err) => {
+                self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+                return Err(err);
+            }
+        };
+        if let Some(ref summary) = audit_summary
+            && let Err(err) =
+                self.store
+                    .record_audit(&created.exp_id, summary, self.clock.now_epoch_ms())
+        {
+            self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+            return Err(err);
         }
 
         if blocked_by_audit_fail {
@@ -2549,6 +2644,59 @@ fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const AUDIT_SIGNATURE_FIELD_DELIMITER: u8 = 0xff;
+
+fn audit_severity_tag(severity: AuditSeverity) -> &'static str {
+    match severity {
+        AuditSeverity::Info => "info",
+        AuditSeverity::Warning => "warning",
+        AuditSeverity::Critical => "critical",
+    }
+}
+
+fn hash_audit_signature_field(hash: u64, bytes: &[u8]) -> u64 {
+    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let hash = fnv1a64_update(hash, &length.to_le_bytes());
+    let hash = fnv1a64_update(hash, bytes);
+    fnv1a64_update(hash, &[AUDIT_SIGNATURE_FIELD_DELIMITER])
+}
+
+pub(crate) fn audit_findings_signature(summary: &AuditSummary) -> u64 {
+    let mut findings: Vec<(&str, &str, &str)> = summary
+        .findings
+        .iter()
+        .map(|finding| {
+            (
+                finding.rule_id.as_str(),
+                audit_severity_tag(finding.severity),
+                finding.summary.as_str(),
+            )
+        })
+        .collect();
+    findings.sort_unstable();
+    let mut hash = FNV1A64_OFFSET_BASIS;
+    hash = hash_audit_signature_field(hash, summary.verdict.as_str().as_bytes());
+    hash = hash_audit_signature_field(hash, &summary.findings_total.to_le_bytes());
+    match summary.degraded_reason.as_deref() {
+        Some(reason) => {
+            hash = hash_audit_signature_field(hash, &[1]);
+            hash = hash_audit_signature_field(hash, reason.as_bytes());
+        }
+        None => {
+            hash = hash_audit_signature_field(hash, &[0]);
+        }
+    }
+    let finding_count = u64::try_from(findings.len()).unwrap_or(u64::MAX);
+    hash = hash_audit_signature_field(hash, &finding_count.to_le_bytes());
+    for (rule_id, severity_tag, finding_summary) in findings {
+        hash = hash_audit_signature_field(hash, rule_id.as_bytes());
+        hash = hash_audit_signature_field(hash, severity_tag.as_bytes());
+        hash = hash_audit_signature_field(hash, finding_summary.as_bytes());
     }
     hash
 }
