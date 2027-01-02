@@ -7,11 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use siftrun_core::{
     AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditFinding,
-    AuditSeverity, AuditSummary, AuditVerdict, CONFIG_SCHEMA_VERSION, ErrorCode, ExecTargetSpec,
-    ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric, LogStream,
-    MAX_ARTIFACT_EXCERPT_BYTES, MetricQuery, MetricSpecialValue, NewExperiment, NewLogChunk,
-    ReproBookmark, ReproBookmarkKind, RunLineage, SQLITE_SCHEMA_VERSION, StatusTransition,
-    WorkspaceId, WorkspaceRecord, sha256_hex,
+    AuditSeverity, AuditSummary, AuditVerdict, CONFIG_SCHEMA_VERSION, EarlyStopGuard, ErrorCode,
+    ExecTargetSpec, ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric, GpuPolicy,
+    GuardGoal, LogStream, MAX_ARTIFACT_EXCERPT_BYTES, MetricQuery, MetricSpecialValue,
+    NewExperiment, NewLogChunk, ReproBookmark, ReproBookmarkKind, RunLineage,
+    SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord, sha256_hex,
 };
 use siftrun_store::{SqliteExperimentStore, escape_fts5_query, extract_search_terms};
 
@@ -4817,5 +4817,358 @@ fn list_queued_experiments_query_plan_uses_partial_fifo_index() -> Result<(), Bo
         !combined.contains("TEMP B-TREE"),
         "expected index order without temp B-tree sort, got: {combined}"
     );
+    Ok(())
+}
+
+#[test]
+fn experiment_gpu_policy_crud_roundtrip_validation_not_found_and_corrupt_rows()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("gpu_policy_crud")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    let ws = sample_workspace("ws_gpu_policy")?;
+    store.ensure_workspace(&ws)?;
+    let exp = store.create_experiment(&sample_experiment(
+        "ws_gpu_policy",
+        "exp_gpu_01",
+        None,
+        1000,
+    )?)?;
+
+    assert_eq!(store.get_experiment_gpu_policy(&exp.exp_id)?, None);
+    store.set_experiment_gpu_policy(&exp.exp_id, None)?;
+    assert_eq!(store.get_experiment_gpu_policy(&exp.exp_id)?, None);
+
+    let variants = [
+        GpuPolicy::Auto,
+        GpuPolicy::None,
+        GpuPolicy::Pin { index: 2 },
+        GpuPolicy::MinVramMb { mb: 16384 },
+    ];
+    for policy in variants {
+        store.set_experiment_gpu_policy(&exp.exp_id, Some(&policy))?;
+        assert_eq!(store.get_experiment_gpu_policy(&exp.exp_id)?, Some(policy));
+    }
+
+    let invalid_policy = GpuPolicy::MinVramMb { mb: 0 };
+    assert_eq!(
+        store
+            .set_experiment_gpu_policy(&exp.exp_id, Some(&invalid_policy))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        store.get_experiment_gpu_policy(&exp.exp_id)?,
+        Some(GpuPolicy::MinVramMb { mb: 16384 })
+    );
+
+    let missing_id = ExperimentId::new("exp_gpu_missing")?;
+    assert_eq!(
+        store
+            .get_experiment_gpu_policy(&missing_id)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        store
+            .set_experiment_gpu_policy(&missing_id, Some(&GpuPolicy::Auto))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        store
+            .set_experiment_gpu_policy(&missing_id, None)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        store
+            .set_experiment_gpu_policy(&missing_id, Some(&invalid_policy))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    store.set_experiment_gpu_policy(&exp.exp_id, None)?;
+    assert_eq!(store.get_experiment_gpu_policy(&exp.exp_id)?, None);
+    drop(store);
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        let stored_null: Option<String> = raw.query_row(
+            "SELECT gpu_policy FROM experiments WHERE exp_id = 'exp_gpu_01';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_null, None);
+
+        raw.execute(
+            "UPDATE experiments SET gpu_policy = '{corrupt-gpu-policy' WHERE exp_id = 'exp_gpu_01';",
+            [],
+        )?;
+    }
+    {
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        let err = reopened
+            .get_experiment_gpu_policy(&exp.exp_id)
+            .err()
+            .ok_or("expected malformed gpu_policy JSON to return StorageFailure")?;
+        assert_eq!(err.code(), ErrorCode::StorageFailure);
+    }
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        raw.execute(
+            "UPDATE experiments SET gpu_policy = '{\"mode\":\"min_vram_mb\",\"mb\":0}' WHERE exp_id = 'exp_gpu_01';",
+            [],
+        )?;
+    }
+    {
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        let err = reopened
+            .get_experiment_gpu_policy(&exp.exp_id)
+            .err()
+            .ok_or("expected invalid stored gpu_policy to return StorageFailure")?;
+        assert_eq!(err.code(), ErrorCode::StorageFailure);
+    }
+    Ok(())
+}
+
+#[test]
+fn experiment_guard_crud_roundtrip_validation_not_found_and_corrupt_rows()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("guard_crud")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    let ws = sample_workspace("ws_guard")?;
+    store.ensure_workspace(&ws)?;
+    let exp =
+        store.create_experiment(&sample_experiment("ws_guard", "exp_guard_01", None, 1000)?)?;
+
+    assert_eq!(store.get_experiment_guard(&exp.exp_id)?, None);
+    store.set_experiment_guard(&exp.exp_id, None)?;
+    assert_eq!(store.get_experiment_guard(&exp.exp_id)?, None);
+
+    let min_guard = EarlyStopGuard {
+        target_metric: "val_loss".to_owned(),
+        goal: GuardGoal::Min,
+        threshold: 0.125,
+        patience_steps: 12,
+        plateau_epsilon: 5e-4,
+        nan_patience: 3,
+    };
+    store.set_experiment_guard(&exp.exp_id, Some(&min_guard))?;
+    assert_eq!(store.get_experiment_guard(&exp.exp_id)?, Some(min_guard));
+
+    let max_guard = EarlyStopGuard {
+        target_metric: "eval_f1".to_owned(),
+        goal: GuardGoal::Max,
+        threshold: 0.92,
+        patience_steps: 8,
+        plateau_epsilon: 1e-3,
+        nan_patience: 4,
+    };
+    store.set_experiment_guard(&exp.exp_id, Some(&max_guard))?;
+    assert_eq!(
+        store.get_experiment_guard(&exp.exp_id)?,
+        Some(max_guard.clone())
+    );
+
+    let invalid_guards = [
+        EarlyStopGuard {
+            target_metric: "   ".to_owned(),
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            target_metric: "loss\n".to_owned(),
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            threshold: f64::NAN,
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            threshold: f64::INFINITY,
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            plateau_epsilon: -1e-4,
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            plateau_epsilon: f64::NAN,
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            patience_steps: 0,
+            ..max_guard.clone()
+        },
+        EarlyStopGuard {
+            nan_patience: 0,
+            ..max_guard.clone()
+        },
+    ];
+    for invalid in &invalid_guards {
+        assert_eq!(
+            store
+                .set_experiment_guard(&exp.exp_id, Some(invalid))
+                .err()
+                .map(|err| err.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        assert_eq!(
+            store.get_experiment_guard(&exp.exp_id)?,
+            Some(max_guard.clone())
+        );
+    }
+
+    let missing_id = ExperimentId::new("exp_guard_missing")?;
+    assert_eq!(
+        store
+            .get_experiment_guard(&missing_id)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        store
+            .set_experiment_guard(&missing_id, Some(&max_guard))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        store
+            .set_experiment_guard(&missing_id, None)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        store
+            .set_experiment_guard(&missing_id, Some(&invalid_guards[0]))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    store.set_experiment_guard(&exp.exp_id, None)?;
+    assert_eq!(store.get_experiment_guard(&exp.exp_id)?, None);
+    drop(store);
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        let stored_null: Option<String> = raw.query_row(
+            "SELECT guard_json FROM experiments WHERE exp_id = 'exp_guard_01';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_null, None);
+
+        raw.execute(
+            "UPDATE experiments SET guard_json = '{corrupt-guard' WHERE exp_id = 'exp_guard_01';",
+            [],
+        )?;
+    }
+    {
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        let err = reopened
+            .get_experiment_guard(&exp.exp_id)
+            .err()
+            .ok_or("expected malformed guard_json to return StorageFailure")?;
+        assert_eq!(err.code(), ErrorCode::StorageFailure);
+    }
+
+    for invalid_json in [
+        "{\"target_metric\":\"   \",\"goal\":\"min\",\"threshold\":0.2}",
+        "{\"target_metric\":\"loss\",\"goal\":\"min\",\"threshold\":0.2,\"patience_steps\":0}",
+    ] {
+        {
+            let raw = Connection::open(&temp.db_path)?;
+            raw.execute(
+                "UPDATE experiments SET guard_json = ?1 WHERE exp_id = 'exp_guard_01';",
+                [invalid_json],
+            )?;
+        }
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        let err = reopened
+            .get_experiment_guard(&exp.exp_id)
+            .err()
+            .ok_or("expected invalid stored guard_json to return StorageFailure")?;
+        assert_eq!(err.code(), ErrorCode::StorageFailure);
+    }
+    Ok(())
+}
+
+#[test]
+fn experiment_gpu_policy_and_guard_persist_across_reopen_without_mutating_other_columns()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("policy_guard_reopen")?;
+    let exp_id = ExperimentId::new("exp_reopen_01")?;
+    let policy = GpuPolicy::Pin { index: 2 };
+    let guard = EarlyStopGuard {
+        target_metric: "total_loss".to_owned(),
+        goal: GuardGoal::Min,
+        threshold: 0.25,
+        patience_steps: 15,
+        plateau_epsilon: 1e-4,
+        nan_patience: 5,
+    };
+
+    let before = {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let ws = sample_workspace("ws_reopen_pg")?;
+        store.ensure_workspace(&ws)?;
+        let created = store.create_experiment(&sample_experiment(
+            "ws_reopen_pg",
+            "exp_reopen_01",
+            None,
+            1000,
+        )?)?;
+        let snapshot = store
+            .get_experiment(&created.exp_id)?
+            .ok_or("missing created experiment")?;
+
+        store.set_experiment_gpu_policy(&exp_id, Some(&policy))?;
+        assert_eq!(store.get_experiment_gpu_policy(&exp_id)?, Some(policy));
+        assert_eq!(store.get_experiment_guard(&exp_id)?, None);
+        assert_eq!(store.get_experiment(&exp_id)?, Some(snapshot.clone()));
+
+        store.set_experiment_guard(&exp_id, Some(&guard))?;
+        assert_eq!(store.get_experiment_gpu_policy(&exp_id)?, Some(policy));
+        assert_eq!(store.get_experiment_guard(&exp_id)?, Some(guard.clone()));
+        assert_eq!(store.get_experiment(&exp_id)?, Some(snapshot.clone()));
+        snapshot
+    };
+
+    {
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        assert_eq!(reopened.get_experiment_gpu_policy(&exp_id)?, Some(policy));
+        assert_eq!(reopened.get_experiment_guard(&exp_id)?, Some(guard.clone()));
+        assert_eq!(reopened.get_experiment(&exp_id)?, Some(before.clone()));
+
+        reopened.set_experiment_gpu_policy(&exp_id, None)?;
+        assert_eq!(reopened.get_experiment_gpu_policy(&exp_id)?, None);
+        assert_eq!(reopened.get_experiment_guard(&exp_id)?, Some(guard.clone()));
+        assert_eq!(reopened.get_experiment(&exp_id)?, Some(before.clone()));
+    }
+
+    {
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        assert_eq!(reopened.get_experiment_gpu_policy(&exp_id)?, None);
+        assert_eq!(reopened.get_experiment_guard(&exp_id)?, Some(guard));
+        assert_eq!(reopened.get_experiment(&exp_id)?, Some(before.clone()));
+
+        reopened.set_experiment_guard(&exp_id, None)?;
+    }
+
+    {
+        let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+        assert_eq!(reopened.get_experiment_gpu_policy(&exp_id)?, None);
+        assert_eq!(reopened.get_experiment_guard(&exp_id)?, None);
+        assert_eq!(reopened.get_experiment(&exp_id)?, Some(before));
+    }
     Ok(())
 }

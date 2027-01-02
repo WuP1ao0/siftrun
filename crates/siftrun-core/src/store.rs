@@ -5,6 +5,8 @@ use crate::audit::AuditSummary;
 use crate::constants::SQLITE_SCHEMA_VERSION;
 use crate::error::CoreError;
 use crate::exec::{ExecTargetSpec, LogStream};
+use crate::gpu::GpuPolicy;
+use crate::guard::EarlyStopGuard;
 use crate::ids::{ArtifactRef, ExperimentId, WorkspaceId};
 use crate::lineage::RunLineage;
 use crate::log::{CompressionStats, ExtractedMetric, MetricSpecialValue};
@@ -284,6 +286,36 @@ pub trait ExperimentStore: Send + Sync {
         _workspace_id: &WorkspaceId,
         _limit: u32,
     ) -> Result<Vec<ExperimentRecord>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn set_experiment_gpu_policy(
+        &self,
+        _exp_id: &ExperimentId,
+        _policy: Option<&GpuPolicy>,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn get_experiment_gpu_policy(
+        &self,
+        _exp_id: &ExperimentId,
+    ) -> Result<Option<GpuPolicy>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn set_experiment_guard(
+        &self,
+        _exp_id: &ExperimentId,
+        _guard: Option<&EarlyStopGuard>,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn get_experiment_guard(
+        &self,
+        _exp_id: &ExperimentId,
+    ) -> Result<Option<EarlyStopGuard>, CoreError> {
         Err(CoreError::StorageFailure("unsupported".to_owned()))
     }
 }

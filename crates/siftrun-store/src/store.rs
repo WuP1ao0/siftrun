@@ -8,11 +8,12 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use siftrun_core::{
     ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditSummary, CompressionStats, CoreError,
-    ExecTargetSpec, ExperimentBrief, ExperimentEventRecord, ExperimentId, ExperimentRecord,
-    ExperimentStatus, ExperimentStore, ExtractedMetric, LogChunkRecord, LogStream, MAX_LOG_LIMIT,
-    MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, ReproBookmark,
-    ReproBookmarkKind, RunLineage, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
-    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
+    EarlyStopGuard, ExecTargetSpec, ExperimentBrief, ExperimentEventRecord, ExperimentId,
+    ExperimentRecord, ExperimentStatus, ExperimentStore, ExtractedMetric, GpuPolicy,
+    LogChunkRecord, LogStream, MAX_LOG_LIMIT, MetricQuery, MetricRecord, MetricSpecialValue,
+    NewExperiment, NewLogChunk, ReproBookmark, ReproBookmarkKind, RunLineage, StatusCounts,
+    StatusTransition, WorkspaceId, WorkspaceRecord, validate_env_map, validate_experiment_name,
+    validate_relative_path, validate_timeout_secs,
 };
 
 use crate::error::{
@@ -1316,6 +1317,132 @@ impl ExperimentStore for SqliteExperimentStore {
             out.push(decode_experiment_record(row)?);
         }
         Ok(out)
+    }
+
+    fn set_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+        policy: Option<&GpuPolicy>,
+    ) -> Result<(), CoreError> {
+        let serialized = match policy {
+            Some(p) => {
+                p.validate()?;
+                Some(
+                    serde_json::to_string(p)
+                        .map_err(|err| json_err("serialize experiments.gpu_policy", err))?,
+                )
+            }
+            None => None,
+        };
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE experiments SET gpu_policy = ?1 WHERE exp_id = ?2;",
+                params![serialized.as_deref(), exp_id.as_str()],
+            )
+            .map_err(|err| sqlite_err("update experiment gpu_policy", err))?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn get_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<GpuPolicy>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_value: Option<Option<String>> = conn
+            .query_row(
+                "SELECT gpu_policy FROM experiments WHERE exp_id = ?1;",
+                params![exp_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query experiment gpu_policy", err))?;
+
+        let Some(raw_policy) = row_value else {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        };
+
+        match raw_policy {
+            None => Ok(None),
+            Some(raw) => {
+                let parsed: GpuPolicy = serde_json::from_str(&raw)
+                    .map_err(|err| json_err("deserialize experiments.gpu_policy", err))?;
+                parsed
+                    .validate()
+                    .map_err(|err| corrupted_row("experiments.gpu_policy", err.to_string()))?;
+                Ok(Some(parsed))
+            }
+        }
+    }
+
+    fn set_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+        guard: Option<&EarlyStopGuard>,
+    ) -> Result<(), CoreError> {
+        let serialized = match guard {
+            Some(g) => {
+                g.validate()?;
+                Some(
+                    serde_json::to_string(g)
+                        .map_err(|err| json_err("serialize experiments.guard_json", err))?,
+                )
+            }
+            None => None,
+        };
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE experiments SET guard_json = ?1 WHERE exp_id = ?2;",
+                params![serialized.as_deref(), exp_id.as_str()],
+            )
+            .map_err(|err| sqlite_err("update experiment guard_json", err))?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn get_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<EarlyStopGuard>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_value: Option<Option<String>> = conn
+            .query_row(
+                "SELECT guard_json FROM experiments WHERE exp_id = ?1;",
+                params![exp_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query experiment guard_json", err))?;
+
+        let Some(raw_guard) = row_value else {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        };
+
+        match raw_guard {
+            None => Ok(None),
+            Some(raw) => {
+                let parsed: EarlyStopGuard = serde_json::from_str(&raw)
+                    .map_err(|err| json_err("deserialize experiments.guard_json", err))?;
+                parsed
+                    .validate()
+                    .map_err(|err| corrupted_row("experiments.guard_json", err.to_string()))?;
+                Ok(Some(parsed))
+            }
+        }
     }
 }
 
