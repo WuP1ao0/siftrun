@@ -10,8 +10,8 @@ use siftrun_core::{
     AuditSeverity, AuditSummary, AuditVerdict, CONFIG_SCHEMA_VERSION, ErrorCode, ExecTargetSpec,
     ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric, LogStream,
     MAX_ARTIFACT_EXCERPT_BYTES, MetricQuery, MetricSpecialValue, NewExperiment, NewLogChunk,
-    ReproBookmark, ReproBookmarkKind, SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId,
-    WorkspaceRecord,
+    ReproBookmark, ReproBookmarkKind, RunLineage, SQLITE_SCHEMA_VERSION, StatusTransition,
+    WorkspaceId, WorkspaceRecord, sha256_hex,
 };
 use siftrun_store::{SqliteExperimentStore, escape_fts5_query, extract_search_terms};
 
@@ -4367,6 +4367,455 @@ fn run_artifacts_fts_query_plan_uses_virtual_table_index() -> Result<(), Box<dyn
     assert!(
         combined.contains("run_artifacts_fts") && combined.contains("VIRTUAL TABLE INDEX"),
         "expected run_artifacts_fts virtual table index plan, got: {combined}"
+    );
+    Ok(())
+}
+
+#[test]
+fn v3_schema_objects_columns_and_migration_history_exist_on_fresh_database()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("fresh_v3")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    assert_eq!(store.schema_version()?, 3);
+    assert_eq!(SQLITE_SCHEMA_VERSION, 3);
+    drop(store);
+
+    let raw = Connection::open(&temp.db_path)?;
+    raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let user_version: i64 = raw.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    assert_eq!(user_version, 3);
+
+    let versions: Vec<i64> = {
+        let mut stmt =
+            raw.prepare("SELECT version FROM schema_migrations ORDER BY version ASC;")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    assert_eq!(versions, vec![1, 2, 3]);
+
+    let run_lineage_table: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'run_lineage';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(run_lineage_table, 1);
+
+    let queued_index: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_experiments_workspace_queued_fifo';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(queued_index, 1);
+
+    let columns: Vec<String> = {
+        let mut stmt = raw.prepare("PRAGMA table_info(experiments);")?;
+        let rows = stmt.query_map([], |row| row.get(1))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    assert!(columns.iter().any(|col| col == "gpu_policy"));
+    assert!(columns.iter().any(|col| col == "guard_json"));
+
+    let integrity: String = raw.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+    assert_eq!(integrity, "ok");
+    let fk_violations: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check;",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fk_violations, 0);
+    Ok(())
+}
+
+#[test]
+fn run_lineage_insert_upsert_validation_not_found_and_corrupt_json() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("run_lineage_crud")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    let ws = sample_workspace("ws_lineage")?;
+    store.ensure_workspace(&ws)?;
+    let exp =
+        store.create_experiment(&sample_experiment("ws_lineage", "exp_lin_01", None, 1000)?)?;
+
+    assert_eq!(store.get_run_lineage(&exp.exp_id)?, None);
+
+    let missing_exp_id = ExperimentId::new("exp_lin_missing")?;
+    let invalid_missing = RunLineage {
+        exp_id: missing_exp_id.clone(),
+        git_head: None,
+        git_dirty: false,
+        dirty_diff_sha256: None,
+        diff_truncated: false,
+        command_fingerprint: "   ".to_owned(),
+        env_fingerprint: sha256_hex(b"env"),
+        hyperparams: BTreeMap::new(),
+        created_at_ms: 1100,
+    };
+    assert_eq!(
+        store
+            .record_run_lineage(&invalid_missing)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let bad_sha = RunLineage {
+        exp_id: exp.exp_id.clone(),
+        git_head: Some("2c44daa9927bc09cec68ef47fea6100911e58a65".to_owned()),
+        git_dirty: true,
+        dirty_diff_sha256: Some("not-hex".to_owned()),
+        diff_truncated: false,
+        command_fingerprint: sha256_hex(b"cmd"),
+        env_fingerprint: sha256_hex(b"env"),
+        hyperparams: BTreeMap::new(),
+        created_at_ms: 1100,
+    };
+    assert_eq!(
+        store
+            .record_run_lineage(&bad_sha)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let valid_missing = RunLineage {
+        exp_id: missing_exp_id,
+        git_head: None,
+        git_dirty: false,
+        dirty_diff_sha256: None,
+        diff_truncated: false,
+        command_fingerprint: sha256_hex(b"cmd"),
+        env_fingerprint: sha256_hex(b"env"),
+        hyperparams: BTreeMap::new(),
+        created_at_ms: 1100,
+    };
+    assert_eq!(
+        store
+            .record_run_lineage(&valid_missing)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+
+    let initial = RunLineage {
+        exp_id: exp.exp_id.clone(),
+        git_head: None,
+        git_dirty: false,
+        dirty_diff_sha256: None,
+        diff_truncated: false,
+        command_fingerprint: sha256_hex(b"cmd-initial"),
+        env_fingerprint: sha256_hex(b"env-initial"),
+        hyperparams: BTreeMap::new(),
+        created_at_ms: 1200,
+    };
+    store.record_run_lineage(&initial)?;
+    assert_eq!(store.get_run_lineage(&exp.exp_id)?, Some(initial));
+
+    let mut updated_params = BTreeMap::new();
+    updated_params.insert("seed".to_owned(), "42".to_owned());
+    updated_params.insert("batch_size".to_owned(), "64".to_owned());
+    updated_params.insert("lr".to_owned(), "3e-4".to_owned());
+    let updated = RunLineage {
+        exp_id: exp.exp_id.clone(),
+        git_head: Some("2c44daa9927bc09cec68ef47fea6100911e58a65".to_owned()),
+        git_dirty: true,
+        dirty_diff_sha256: Some(sha256_hex(b"dirty-diff-bytes")),
+        diff_truncated: true,
+        command_fingerprint: sha256_hex(b"cmd-updated"),
+        env_fingerprint: sha256_hex(b"env-updated"),
+        hyperparams: updated_params,
+        created_at_ms: 1500,
+    };
+    store.record_run_lineage(&updated)?;
+    assert_eq!(store.get_run_lineage(&exp.exp_id)?, Some(updated));
+    drop(store);
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        let count: i64 =
+            raw.query_row("SELECT COUNT(*) FROM run_lineage;", [], |row| row.get(0))?;
+        assert_eq!(count, 1);
+        let raw_json: String = raw.query_row(
+            "SELECT hyperparams_json FROM run_lineage WHERE exp_id = 'exp_lin_01';",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            raw_json,
+            "{\"batch_size\":\"64\",\"lr\":\"3e-4\",\"seed\":\"42\"}"
+        );
+        raw.execute(
+            "UPDATE run_lineage SET hyperparams_json = '{corrupt-json' WHERE exp_id = 'exp_lin_01';",
+            [],
+        )?;
+    }
+
+    let reopened = SqliteExperimentStore::open(&temp.db_path)?;
+    let corrupt_err = reopened
+        .get_run_lineage(&exp.exp_id)
+        .err()
+        .ok_or("expected corrupt hyperparams_json to fail with StorageFailure")?;
+    assert_eq!(corrupt_err.code(), ErrorCode::StorageFailure);
+    Ok(())
+}
+
+#[test]
+fn run_lineage_cascades_on_experiment_and_workspace_delete() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("run_lineage_cascade")?;
+    let (exp_keep_id, exp_drop_id) = {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let ws = sample_workspace("ws_lin_cascade")?;
+        store.ensure_workspace(&ws)?;
+        let exp_drop = store.create_experiment(&sample_experiment(
+            "ws_lin_cascade",
+            "exp_lin_drop",
+            None,
+            1000,
+        )?)?;
+        let exp_keep = store.create_experiment(&sample_experiment(
+            "ws_lin_cascade",
+            "exp_lin_keep",
+            None,
+            1001,
+        )?)?;
+        for exp_id in [&exp_drop.exp_id, &exp_keep.exp_id] {
+            store.record_run_lineage(&RunLineage {
+                exp_id: exp_id.clone(),
+                git_head: Some("2c44daa9927bc09cec68ef47fea6100911e58a65".to_owned()),
+                git_dirty: false,
+                dirty_diff_sha256: None,
+                diff_truncated: false,
+                command_fingerprint: sha256_hex(exp_id.as_str().as_bytes()),
+                env_fingerprint: sha256_hex(b"env"),
+                hyperparams: BTreeMap::new(),
+                created_at_ms: 1100,
+            })?;
+        }
+        (exp_keep.exp_id, exp_drop.exp_id)
+    };
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+        raw.execute(
+            "DELETE FROM experiments WHERE exp_id = ?1;",
+            [exp_drop_id.as_str()],
+        )?;
+        let remaining: i64 =
+            raw.query_row("SELECT COUNT(*) FROM run_lineage;", [], |row| row.get(0))?;
+        assert_eq!(remaining, 1);
+    }
+
+    {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        assert_eq!(store.get_run_lineage(&exp_drop_id)?, None);
+        assert!(store.get_run_lineage(&exp_keep_id)?.is_some());
+    }
+
+    {
+        let raw = Connection::open(&temp.db_path)?;
+        raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+        raw.execute(
+            "DELETE FROM workspaces WHERE workspace_id = 'ws_lin_cascade';",
+            [],
+        )?;
+        let remaining: i64 =
+            raw.query_row("SELECT COUNT(*) FROM run_lineage;", [], |row| row.get(0))?;
+        assert_eq!(remaining, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn list_queued_experiments_enforces_fifo_tie_break_status_filter_isolation_and_limit()
+-> Result<(), Box<dyn Error>> {
+    let store = SqliteExperimentStore::open_in_memory()?;
+    let ws_a = sample_workspace("ws_fifo_a")?;
+    let ws_b = sample_workspace("ws_fifo_b")?;
+    store.ensure_workspace(&ws_a)?;
+    store.ensure_workspace(&ws_b)?;
+
+    let exp_t2_b =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_b_tie", None, 2000)?)?;
+    let exp_t3 =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_c_late", None, 3000)?)?;
+    let exp_t1 =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_z_early", None, 1000)?)?;
+    let exp_t2_a =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_a_tie", None, 2000)?)?;
+
+    let exp_running =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_running", None, 900)?)?;
+    let exp_succeeded =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_succeeded", None, 910)?)?;
+    let exp_failed =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_failed", None, 920)?)?;
+    let exp_cancelled =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_cancelled", None, 930)?)?;
+    let exp_timed_out =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_timed_out", None, 940)?)?;
+    let exp_orphaned =
+        store.create_experiment(&sample_experiment("ws_fifo_a", "exp_orphaned", None, 950)?)?;
+
+    for id in [
+        &exp_running.exp_id,
+        &exp_succeeded.exp_id,
+        &exp_failed.exp_id,
+        &exp_timed_out.exp_id,
+        &exp_orphaned.exp_id,
+    ] {
+        store.transition_status(&StatusTransition {
+            exp_id: id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "started".to_owned(),
+            exit_code: None,
+            os_pid: Some(1234),
+            now_ms: 4000,
+        })?;
+    }
+    store.transition_status(&StatusTransition {
+        exp_id: exp_succeeded.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Succeeded,
+        reason: "ok".to_owned(),
+        exit_code: Some(0),
+        os_pid: None,
+        now_ms: 4100,
+    })?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_failed.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Failed,
+        reason: "err".to_owned(),
+        exit_code: Some(1),
+        os_pid: None,
+        now_ms: 4100,
+    })?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_cancelled.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Cancelled,
+        reason: "cancel".to_owned(),
+        exit_code: None,
+        os_pid: None,
+        now_ms: 4100,
+    })?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_timed_out.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::TimedOut,
+        reason: "timeout".to_owned(),
+        exit_code: None,
+        os_pid: None,
+        now_ms: 4100,
+    })?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_orphaned.exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: ExperimentStatus::Orphaned,
+        reason: "orphan".to_owned(),
+        exit_code: None,
+        os_pid: None,
+        now_ms: 4100,
+    })?;
+
+    let exp_ws_b =
+        store.create_experiment(&sample_experiment("ws_fifo_b", "exp_ws_b_q1", None, 500)?)?;
+
+    assert!(
+        store
+            .list_queued_experiments(&ws_a.workspace_id, 0)?
+            .is_empty()
+    );
+
+    let all_a = store.list_queued_experiments(&ws_a.workspace_id, 10)?;
+    assert_eq!(
+        all_a
+            .iter()
+            .map(|row| row.exp_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["exp_z_early", "exp_a_tie", "exp_b_tie", "exp_c_late"]
+    );
+    assert_eq!(all_a[0], exp_t1);
+    assert_eq!(all_a[1], exp_t2_a);
+    assert_eq!(all_a[2], exp_t2_b);
+    assert_eq!(all_a[3], exp_t3);
+
+    let limited = store.list_queued_experiments(&ws_a.workspace_id, 2)?;
+    assert_eq!(
+        limited
+            .iter()
+            .map(|row| row.exp_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["exp_z_early", "exp_a_tie"]
+    );
+
+    let all_b = store.list_queued_experiments(&ws_b.workspace_id, 10)?;
+    assert_eq!(all_b, vec![exp_ws_b]);
+
+    store.transition_status(&StatusTransition {
+        exp_id: exp_t1.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "dequeued".to_owned(),
+        exit_code: None,
+        os_pid: Some(5555),
+        now_ms: 5000,
+    })?;
+    let after_dequeue = store.list_queued_experiments(&ws_a.workspace_id, 10)?;
+    assert_eq!(
+        after_dequeue
+            .iter()
+            .map(|row| row.exp_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["exp_a_tie", "exp_b_tie", "exp_c_late"]
+    );
+    Ok(())
+}
+
+#[test]
+fn list_queued_experiments_query_plan_uses_partial_fifo_index() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("queued_fifo_plan")?;
+    {
+        let store = SqliteExperimentStore::open(&temp.db_path)?;
+        let ws = sample_workspace("ws_fifo_plan")?;
+        store.ensure_workspace(&ws)?;
+        store.create_experiment(&sample_experiment("ws_fifo_plan", "exp_q1", None, 1000)?)?;
+    }
+
+    let raw = Connection::open(&temp.db_path)?;
+    raw.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let sql = "\
+        EXPLAIN QUERY PLAN \
+        SELECT exp_id, workspace_id, name, idempotency_key, command_json, cwd_rel, env_json, \
+               target_spec_json, timeout_secs, status, exit_code, os_pid, attempt_number, \
+               parent_exp_id, recovery_count, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms \
+        FROM experiments \
+        WHERE workspace_id = ?1 AND status = 'queued' \
+        ORDER BY created_at_ms ASC, exp_id ASC \
+        LIMIT ?2;";
+    let mut stmt = raw.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params!["ws_fifo_plan", 10i64])?;
+    let mut details = Vec::new();
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(3)?;
+        details.push(detail);
+    }
+    let combined = details.join(" | ");
+    assert!(
+        combined.contains("idx_experiments_workspace_queued_fifo"),
+        "expected partial FIFO index in query plan, got: {combined}"
+    );
+    assert!(
+        !combined.contains("TEMP B-TREE"),
+        "expected index order without temp B-tree sort, got: {combined}"
     );
     Ok(())
 }

@@ -11,7 +11,7 @@ use siftrun_core::{
     ExecTargetSpec, ExperimentBrief, ExperimentEventRecord, ExperimentId, ExperimentRecord,
     ExperimentStatus, ExperimentStore, ExtractedMetric, LogChunkRecord, LogStream, MAX_LOG_LIMIT,
     MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, ReproBookmark,
-    ReproBookmarkKind, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
+    ReproBookmarkKind, RunLineage, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
     validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
 };
 
@@ -43,6 +43,9 @@ const ARTIFACT_ENTRY_COLUMNS: &str = "\
     a.path_rel, a.change_kind, a.size_bytes, a.sha256, a.mtime_ms, a.is_text, a.text_excerpt";
 const REPRO_BOOKMARK_COLUMNS: &str = "\
     workspace_id, exp_id, kind, bookmark_key, note, payload_json, created_at_ms, updated_at_ms";
+const RUN_LINEAGE_COLUMNS: &str = "\
+    exp_id, git_head, git_dirty, dirty_diff_sha256, diff_truncated, \
+    command_fingerprint, env_fingerprint, hyperparams_json, created_at_ms";
 
 const LATEST_SERIES_AND_ANOMALIES_SQL: &str = "\
     SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
@@ -1202,6 +1205,118 @@ impl ExperimentStore for SqliteExperimentStore {
         }
         Ok(out)
     }
+
+    fn record_run_lineage(&self, lineage: &RunLineage) -> Result<(), CoreError> {
+        lineage.validate()?;
+        let hyperparams_json = serde_json::to_string(&lineage.hyperparams)
+            .map_err(|err| json_err("serialize run_lineage.hyperparams", err))?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin record_run_lineage transaction", err))?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM experiments WHERE exp_id = ?1;",
+                params![lineage.exp_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query experiment existence for run_lineage", err))?;
+        if exists.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {}",
+                lineage.exp_id
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO run_lineage ( \
+                 exp_id, git_head, git_dirty, dirty_diff_sha256, diff_truncated, \
+                 command_fingerprint, env_fingerprint, hyperparams_json, created_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(exp_id) DO UPDATE SET \
+                 git_head = excluded.git_head, \
+                 git_dirty = excluded.git_dirty, \
+                 dirty_diff_sha256 = excluded.dirty_diff_sha256, \
+                 diff_truncated = excluded.diff_truncated, \
+                 command_fingerprint = excluded.command_fingerprint, \
+                 env_fingerprint = excluded.env_fingerprint, \
+                 hyperparams_json = excluded.hyperparams_json, \
+                 created_at_ms = excluded.created_at_ms;",
+            params![
+                lineage.exp_id.as_str(),
+                lineage.git_head.as_deref(),
+                i64::from(lineage.git_dirty),
+                lineage.dirty_diff_sha256.as_deref(),
+                i64::from(lineage.diff_truncated),
+                lineage.command_fingerprint.as_str(),
+                lineage.env_fingerprint.as_str(),
+                hyperparams_json.as_str(),
+                lineage.created_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("upsert run_lineage", err))?;
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit record_run_lineage transaction", err))?;
+        Ok(())
+    }
+
+    fn get_run_lineage(&self, exp_id: &ExperimentId) -> Result<Option<RunLineage>, CoreError> {
+        let sql = format!(
+            "SELECT {RUN_LINEAGE_COLUMNS} \
+             FROM run_lineage \
+             WHERE exp_id = ?1;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare get_run_lineage", err))?;
+        let mut rows = stmt
+            .query(params![exp_id.as_str()])
+            .map_err(|err| sqlite_err("query get_run_lineage", err))?;
+        match rows
+            .next()
+            .map_err(|err| sqlite_err("fetch get_run_lineage", err))?
+        {
+            Some(row) => Ok(Some(decode_run_lineage(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_queued_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {EXPERIMENT_COLUMNS} \
+             FROM experiments \
+             WHERE workspace_id = ?1 AND status = 'queued' \
+             ORDER BY created_at_ms ASC, exp_id ASC \
+             LIMIT ?2;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_queued_experiments", err))?;
+        let mut rows = stmt
+            .query(params![workspace_id.as_str(), u32_to_i64(limit)])
+            .map_err(|err| sqlite_err("query list_queued_experiments", err))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_queued_experiments", err))?
+        {
+            out.push(decode_experiment_record(row)?);
+        }
+        Ok(out)
+    }
 }
 
 struct ArtifactSearchRow {
@@ -1427,6 +1542,53 @@ fn decode_repro_bookmark(row: &Row<'_>) -> Result<ReproBookmark, CoreError> {
         payload_json,
         created_at_ms,
         updated_at_ms,
+    })
+}
+
+fn decode_run_lineage(row: &Row<'_>) -> Result<RunLineage, CoreError> {
+    let exp_id_raw: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode run_lineage.exp_id", err))?;
+    let git_head: Option<String> = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode run_lineage.git_head", err))?;
+    let git_dirty_raw: i64 = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode run_lineage.git_dirty", err))?;
+    let dirty_diff_sha256: Option<String> = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode run_lineage.dirty_diff_sha256", err))?;
+    let diff_truncated_raw: i64 = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode run_lineage.diff_truncated", err))?;
+    let command_fingerprint: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode run_lineage.command_fingerprint", err))?;
+    let env_fingerprint: String = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode run_lineage.env_fingerprint", err))?;
+    let hyperparams_json: String = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode run_lineage.hyperparams_json", err))?;
+    let created_at_ms: i64 = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode run_lineage.created_at_ms", err))?;
+
+    let exp_id = ExperimentId::new(exp_id_raw)
+        .map_err(|err| corrupted_row("run_lineage.exp_id", err.to_string()))?;
+    let hyperparams: BTreeMap<String, String> = serde_json::from_str(&hyperparams_json)
+        .map_err(|err| json_err("deserialize run_lineage.hyperparams_json", err))?;
+
+    Ok(RunLineage {
+        exp_id,
+        git_head,
+        git_dirty: git_dirty_raw != 0,
+        dirty_diff_sha256,
+        diff_truncated: diff_truncated_raw != 0,
+        command_fingerprint,
+        env_fingerprint,
+        hyperparams,
+        created_at_ms,
     })
 }
 
