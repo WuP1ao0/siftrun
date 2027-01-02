@@ -6,12 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use siftrun_core::{
-    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditFinding,
-    AuditSeverity, AuditSummary, AuditVerdict, CONFIG_SCHEMA_VERSION, EarlyStopGuard, ErrorCode,
-    ExecTargetSpec, ExperimentId, ExperimentStatus, ExperimentStore, ExtractedMetric, GpuPolicy,
-    GuardGoal, LogStream, MAX_ARTIFACT_EXCERPT_BYTES, MetricQuery, MetricSpecialValue,
-    NewExperiment, NewLogChunk, ReproBookmark, ReproBookmarkKind, RunLineage,
-    SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId, WorkspaceRecord, sha256_hex,
+    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactChangeKind, ArtifactEntry, ArtifactRef, AssetCacheRecord,
+    AuditFinding, AuditSeverity, AuditSummary, AuditVerdict, CONFIG_SCHEMA_VERSION,
+    ContainerRuntime, EarlyStopGuard, ErrorCode, ExecTargetSpec, ExperimentId, ExperimentStatus,
+    ExperimentStore, ExtractedMetric, GpuPolicy, GuardGoal, LogStream, MAX_ARTIFACT_EXCERPT_BYTES,
+    MetricQuery, MetricSpecialValue, NewExperiment, NewLogChunk, PaperChunkKind, PaperChunkRecord,
+    PaperClaimRecord, PaperClaimStatus, PaperDocRecord, PaperSourceKind, ReproBookmark,
+    ReproBookmarkKind, RunLineage, SQLITE_SCHEMA_VERSION, StatusTransition, WorkspaceId,
+    WorkspaceRecord, sha256_hex,
 };
 use siftrun_store::{SqliteExperimentStore, escape_fts5_query, extract_search_terms};
 
@@ -4372,18 +4374,18 @@ fn run_artifacts_fts_query_plan_uses_virtual_table_index() -> Result<(), Box<dyn
 }
 
 #[test]
-fn v3_schema_objects_columns_and_migration_history_exist_on_fresh_database()
+fn v4_schema_objects_columns_and_migration_history_exist_on_fresh_database()
 -> Result<(), Box<dyn Error>> {
-    let temp = TempDbGuard::new("fresh_v3")?;
+    let temp = TempDbGuard::new("fresh_v4")?;
     let store = SqliteExperimentStore::open(&temp.db_path)?;
-    assert_eq!(store.schema_version()?, 3);
-    assert_eq!(SQLITE_SCHEMA_VERSION, 3);
+    assert_eq!(store.schema_version()?, 4);
+    assert_eq!(SQLITE_SCHEMA_VERSION, 4);
     drop(store);
 
     let raw = Connection::open(&temp.db_path)?;
     raw.execute_batch("PRAGMA foreign_keys = ON;")?;
     let user_version: i64 = raw.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    assert_eq!(user_version, 3);
+    assert_eq!(user_version, 4);
 
     let versions: Vec<i64> = {
         let mut stmt =
@@ -4395,21 +4397,50 @@ fn v3_schema_objects_columns_and_migration_history_exist_on_fresh_database()
         }
         out
     };
-    assert_eq!(versions, vec![1, 2, 3]);
+    assert_eq!(versions, vec![1, 2, 3, 4]);
 
-    let run_lineage_table: i64 = raw.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'run_lineage';",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(run_lineage_table, 1);
+    for table in [
+        "run_lineage",
+        "asset_cache",
+        "paper_docs",
+        "paper_chunks",
+        "paper_chunks_fts",
+        "paper_claims",
+    ] {
+        let count: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+            [table],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1, "expected table {table} in v4 schema");
+    }
 
-    let queued_index: i64 = raw.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_experiments_workspace_queued_fifo';",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(queued_index, 1);
+    for index in [
+        "idx_experiments_idempotency",
+        "idx_experiments_workspace_status",
+        "idx_experiments_workspace_queued_fifo",
+        "idx_asset_cache_sha256",
+        "idx_asset_cache_last_used",
+        "idx_paper_docs_workspace",
+        "idx_paper_chunks_doc_kind_ordinal",
+        "idx_paper_claims_doc_status",
+    ] {
+        let count: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1;",
+            [index],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1, "expected index {index} in v4 schema");
+    }
+
+    for trigger in ["paper_chunks_ai", "paper_chunks_ad", "paper_chunks_au"] {
+        let count: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1;",
+            [trigger],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1, "expected trigger {trigger} in v4 schema");
+    }
 
     let columns: Vec<String> = {
         let mut stmt = raw.prepare("PRAGMA table_info(experiments);")?;
@@ -4423,6 +4454,26 @@ fn v3_schema_objects_columns_and_migration_history_exist_on_fresh_database()
     assert!(columns.iter().any(|col| col == "gpu_policy"));
     assert!(columns.iter().any(|col| col == "guard_json"));
 
+    let plan_details: Vec<String> = {
+        let mut stmt = raw.prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT exp_id FROM experiments \
+             WHERE workspace_id = 'ws_any' AND status = 'queued' \
+             ORDER BY created_at_ms ASC, exp_id ASC LIMIT 10;",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(3))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    let combined_plan = plan_details.join(" | ");
+    assert!(
+        combined_plan.contains("idx_experiments_workspace_queued_fifo"),
+        "expected idx_experiments_workspace_queued_fifo in plan, got: {combined_plan}"
+    );
+
     let integrity: String = raw.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
     assert_eq!(integrity, "ok");
     let fk_violations: i64 = raw.query_row(
@@ -4431,6 +4482,7 @@ fn v3_schema_objects_columns_and_migration_history_exist_on_fresh_database()
         |row| row.get(0),
     )?;
     assert_eq!(fk_violations, 0);
+    raw.execute_batch("INSERT INTO paper_chunks_fts(paper_chunks_fts) VALUES('integrity-check');")?;
     Ok(())
 }
 
@@ -5173,5 +5225,731 @@ fn experiment_gpu_policy_and_guard_persist_across_reopen_without_mutating_other_
         assert_eq!(reopened.get_experiment_guard(&exp_id)?, None);
         assert_eq!(reopened.get_experiment(&exp_id)?, Some(before));
     }
+    Ok(())
+}
+
+#[test]
+fn asset_cache_upsert_get_update_and_validation_rules() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("asset_cache_crud")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+
+    assert_eq!(store.get_asset_cache("asset_missing")?, None);
+
+    let initial = AssetCacheRecord {
+        asset_id: "asset_bert_base".to_owned(),
+        source_url: "https://huggingface.co/bert/model.safetensors".to_owned(),
+        sha256: sha256_hex(b"bert-v1"),
+        size_bytes: 42_000,
+        cache_path: ".siftrun/cache/asset_bert_base".to_owned(),
+        created_at_ms: 1_700_000_001_000,
+        last_used_at_ms: 1_700_000_001_000,
+    };
+    store.upsert_asset_cache(&initial)?;
+    assert_eq!(
+        store.get_asset_cache("asset_bert_base")?,
+        Some(initial.clone())
+    );
+
+    let updated = AssetCacheRecord {
+        asset_id: "asset_bert_base".to_owned(),
+        source_url: "https://huggingface.co/bert/model-v2.safetensors".to_owned(),
+        sha256: sha256_hex(b"bert-v2"),
+        size_bytes: 84_000,
+        cache_path: ".siftrun/cache/asset_bert_base_v2".to_owned(),
+        created_at_ms: 9_999_999_999_999,
+        last_used_at_ms: 1_700_000_005_000,
+    };
+    store.upsert_asset_cache(&updated)?;
+
+    let fetched = store
+        .get_asset_cache("asset_bert_base")?
+        .ok_or("expected updated asset_cache row")?;
+    assert_eq!(fetched.source_url, updated.source_url);
+    assert_eq!(fetched.sha256, updated.sha256);
+    assert_eq!(fetched.size_bytes, 84_000);
+    assert_eq!(fetched.cache_path, updated.cache_path);
+    assert_eq!(fetched.created_at_ms, initial.created_at_ms);
+    assert_eq!(fetched.last_used_at_ms, 1_700_000_005_000);
+
+    let zero_and_max = [
+        AssetCacheRecord {
+            asset_id: "asset_zero".to_owned(),
+            size_bytes: 0,
+            ..initial.clone()
+        },
+        AssetCacheRecord {
+            asset_id: "asset_max_i64".to_owned(),
+            size_bytes: i64::MAX as u64,
+            ..initial.clone()
+        },
+    ];
+    for record in &zero_and_max {
+        store.upsert_asset_cache(record)?;
+        assert_eq!(
+            store.get_asset_cache(&record.asset_id)?,
+            Some(record.clone())
+        );
+    }
+
+    let invalid_records = [
+        AssetCacheRecord {
+            asset_id: "   ".to_owned(),
+            ..initial.clone()
+        },
+        AssetCacheRecord {
+            source_url: "".to_owned(),
+            ..initial.clone()
+        },
+        AssetCacheRecord {
+            sha256: " \t ".to_owned(),
+            ..initial.clone()
+        },
+        AssetCacheRecord {
+            cache_path: "".to_owned(),
+            ..initial.clone()
+        },
+        AssetCacheRecord {
+            asset_id: "asset_overflow".to_owned(),
+            size_bytes: u64::MAX,
+            ..initial.clone()
+        },
+        AssetCacheRecord {
+            asset_id: "asset_overflow_edge".to_owned(),
+            size_bytes: (i64::MAX as u64) + 1,
+            ..initial
+        },
+    ];
+    for bad in &invalid_records {
+        assert_eq!(
+            store.upsert_asset_cache(bad).err().map(|err| err.code()),
+            Some(ErrorCode::InvalidInput),
+            "expected InvalidInput for invalid asset_cache record: {bad:?}"
+        );
+    }
+    assert_eq!(store.get_asset_cache("asset_overflow")?, None);
+    Ok(())
+}
+
+#[test]
+fn paper_docs_chunks_claims_crud_isolation_reimport_and_validation() -> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("paper_crud")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+
+    let ws_a = sample_workspace("ws_paper_a")?;
+    let ws_b = sample_workspace("ws_paper_b")?;
+    store.ensure_workspace(&ws_a)?;
+    store.ensure_workspace(&ws_b)?;
+
+    let doc_a = PaperDocRecord {
+        doc_id: "paper_alpha".to_owned(),
+        workspace_id: ws_a.workspace_id.clone(),
+        source_kind: PaperSourceKind::LocalTex,
+        source_ref: "papers/alpha.tex".to_owned(),
+        title: Some("Alpha Optimization".to_owned()),
+        source_sha256: sha256_hex(b"alpha-v1"),
+        chunk_count: 99,
+        claim_count: 99,
+        imported_at_ms: 2000,
+    };
+    let chunks_a = vec![
+        PaperChunkRecord {
+            chunk_id: "alpha_sec_2".to_owned(),
+            doc_id: "paper_alpha".to_owned(),
+            kind: PaperChunkKind::Section,
+            ordinal: 1,
+            label: Some("sec:method".to_owned()),
+            title: "Method".to_owned(),
+            content: "Legacy obsolete_token_v1 gradient scheme".to_owned(),
+            source_file: Some("alpha.tex".to_owned()),
+            line_start: Some(30),
+        },
+        PaperChunkRecord {
+            chunk_id: "alpha_sec_1".to_owned(),
+            doc_id: "paper_alpha".to_owned(),
+            kind: PaperChunkKind::Section,
+            ordinal: 0,
+            label: Some("sec:intro".to_owned()),
+            title: "Introduction".to_owned(),
+            content: "We study optimization stability.".to_owned(),
+            source_file: Some("alpha.tex".to_owned()),
+            line_start: Some(10),
+        },
+        PaperChunkRecord {
+            chunk_id: "alpha_tab_1".to_owned(),
+            doc_id: "paper_alpha".to_owned(),
+            kind: PaperChunkKind::Table,
+            ordinal: 1,
+            label: Some("tab:main".to_owned()),
+            title: "Main Results".to_owned(),
+            content: "Ours achieves 94.1 accuracy".to_owned(),
+            source_file: Some("alpha.tex".to_owned()),
+            line_start: Some(90),
+        },
+    ];
+    let claims_a = vec![
+        PaperClaimRecord {
+            claim_id: "claim_z".to_owned(),
+            doc_id: "paper_alpha".to_owned(),
+            table_id: "tab:2".to_owned(),
+            method_label: "Baseline".to_owned(),
+            metric_name: "loss".to_owned(),
+            goal: GuardGoal::Min,
+            expected_value: 0.41,
+            tolerance: Some(0.02),
+            unit: None,
+            dataset: Some("WikiText".to_owned()),
+            status: PaperClaimStatus::Unverified,
+        },
+        PaperClaimRecord {
+            claim_id: "claim_a".to_owned(),
+            doc_id: "paper_alpha".to_owned(),
+            table_id: "tab:1".to_owned(),
+            method_label: "Ours".to_owned(),
+            metric_name: "acc".to_owned(),
+            goal: GuardGoal::Max,
+            expected_value: 94.1,
+            tolerance: Some(0.0),
+            unit: Some("%".to_owned()),
+            dataset: Some("ImageNet".to_owned()),
+            status: PaperClaimStatus::Unverified,
+        },
+    ];
+
+    let missing_ws_doc = PaperDocRecord {
+        workspace_id: WorkspaceId::new("ws_missing_paper")?,
+        ..doc_a.clone()
+    };
+    assert_eq!(
+        store
+            .replace_paper_doc_and_contents(&missing_ws_doc, &chunks_a, &claims_a)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+
+    store.replace_paper_doc_and_contents(&doc_a, &chunks_a, &claims_a)?;
+
+    let stored_a = store
+        .get_paper_doc(&ws_a.workspace_id, "paper_alpha")?
+        .ok_or("expected paper_alpha in ws_a")?;
+    assert_eq!(stored_a.chunk_count, 3);
+    assert_eq!(stored_a.claim_count, 2);
+    assert_eq!(
+        store.get_paper_doc(&ws_b.workspace_id, "paper_alpha")?,
+        None
+    );
+
+    let doc_a2 = PaperDocRecord {
+        doc_id: "paper_beta".to_owned(),
+        workspace_id: ws_a.workspace_id.clone(),
+        source_kind: PaperSourceKind::LocalTarGz,
+        source_ref: "papers/beta.tar.gz".to_owned(),
+        title: None,
+        source_sha256: sha256_hex(b"beta"),
+        chunk_count: 0,
+        claim_count: 0,
+        imported_at_ms: 2000,
+    };
+    let doc_a3 = PaperDocRecord {
+        doc_id: "paper_gamma".to_owned(),
+        workspace_id: ws_a.workspace_id.clone(),
+        source_kind: PaperSourceKind::Arxiv,
+        source_ref: "2401.12345".to_owned(),
+        title: Some("Gamma".to_owned()),
+        source_sha256: sha256_hex(b"gamma"),
+        chunk_count: 0,
+        claim_count: 0,
+        imported_at_ms: 3000,
+    };
+    store.replace_paper_doc_and_contents(&doc_a2, &[], &[])?;
+    store.replace_paper_doc_and_contents(&doc_a3, &[], &[])?;
+
+    let listed_docs = store.list_paper_docs(&ws_a.workspace_id)?;
+    assert_eq!(
+        listed_docs
+            .iter()
+            .map(|d| d.doc_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["paper_gamma", "paper_alpha", "paper_beta"]
+    );
+    assert!(store.list_paper_docs(&ws_b.workspace_id)?.is_empty());
+
+    let cross_ws_attempt = PaperDocRecord {
+        workspace_id: ws_b.workspace_id.clone(),
+        ..doc_a.clone()
+    };
+    let cross_err = store
+        .replace_paper_doc_and_contents(&cross_ws_attempt, &[], &[])
+        .err()
+        .ok_or("expected cross-workspace overwrite rejection")?;
+    assert_eq!(cross_err.code(), ErrorCode::InvalidInput);
+    assert!(cross_err.to_string().contains("another workspace"));
+    assert_eq!(store.list_paper_chunks("paper_alpha", None, 10)?.len(), 3);
+
+    assert!(store.list_paper_chunks("paper_alpha", None, 0)?.is_empty());
+    let all_chunks = store.list_paper_chunks("paper_alpha", None, 10)?;
+    assert_eq!(
+        all_chunks
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha_sec_1", "alpha_sec_2", "alpha_tab_1"]
+    );
+    let only_tables = store.list_paper_chunks("paper_alpha", Some(PaperChunkKind::Table), 10)?;
+    assert_eq!(only_tables.len(), 1);
+    assert_eq!(only_tables[0].chunk_id, "alpha_tab_1");
+
+    assert!(store.list_paper_claims("paper_alpha", 0)?.is_empty());
+    let listed_claims = store.list_paper_claims("paper_alpha", 10)?;
+    assert_eq!(
+        listed_claims
+            .iter()
+            .map(|c| c.claim_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claim_a", "claim_z"]
+    );
+
+    store.update_paper_claim_status("claim_a", PaperClaimStatus::Verified)?;
+    store.update_paper_claim_status("claim_z", PaperClaimStatus::Failed)?;
+    let updated_claims = store.list_paper_claims("paper_alpha", 10)?;
+    assert_eq!(updated_claims[0].status, PaperClaimStatus::Verified);
+    assert_eq!(updated_claims[1].status, PaperClaimStatus::Failed);
+    assert_eq!(
+        store
+            .update_paper_claim_status("claim_missing", PaperClaimStatus::Verified)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+
+    let bad_chunk_doc = vec![PaperChunkRecord {
+        doc_id: "other_doc".to_owned(),
+        ..chunks_a[0].clone()
+    }];
+    assert_eq!(
+        store
+            .replace_paper_doc_and_contents(&doc_a, &bad_chunk_doc, &[])
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad_claim = vec![PaperClaimRecord {
+            expected_value: bad_val,
+            ..claims_a[0].clone()
+        }];
+        assert_eq!(
+            store
+                .replace_paper_doc_and_contents(&doc_a, &[], &bad_claim)
+                .err()
+                .map(|err| err.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
+    for bad_tol in [Some(-0.01), Some(f64::NAN), Some(f64::INFINITY)] {
+        let bad_claim = vec![PaperClaimRecord {
+            tolerance: bad_tol,
+            ..claims_a[0].clone()
+        }];
+        assert_eq!(
+            store
+                .replace_paper_doc_and_contents(&doc_a, &[], &bad_claim)
+                .err()
+                .map(|err| err.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
+
+    assert_eq!(
+        store
+            .search_paper_chunks_fts("paper_alpha", "obsolete_token_v1", 10)?
+            .len(),
+        1
+    );
+
+    let reimport_doc = PaperDocRecord {
+        title: Some("Alpha Optimization v2".to_owned()),
+        source_sha256: sha256_hex(b"alpha-v2"),
+        imported_at_ms: 4000,
+        ..doc_a
+    };
+    let reimport_chunks = vec![PaperChunkRecord {
+        chunk_id: "alpha_v2_chunk".to_owned(),
+        doc_id: "paper_alpha".to_owned(),
+        kind: PaperChunkKind::Section,
+        ordinal: 0,
+        label: Some("sec:v2".to_owned()),
+        title: "Updated Method".to_owned(),
+        content: "Fresh replacement_token_v2 description".to_owned(),
+        source_file: Some("alpha.tex".to_owned()),
+        line_start: Some(12),
+    }];
+    let reimport_claims = vec![PaperClaimRecord {
+        claim_id: "claim_v2".to_owned(),
+        doc_id: "paper_alpha".to_owned(),
+        table_id: "tab:v2".to_owned(),
+        method_label: "OursV2".to_owned(),
+        metric_name: "f1".to_owned(),
+        goal: GuardGoal::Max,
+        expected_value: 0.96,
+        tolerance: Some(0.01),
+        unit: None,
+        dataset: None,
+        status: PaperClaimStatus::Unverified,
+    }];
+    store.replace_paper_doc_and_contents(&reimport_doc, &reimport_chunks, &reimport_claims)?;
+
+    let reloaded_doc = store
+        .get_paper_doc(&ws_a.workspace_id, "paper_alpha")?
+        .ok_or("expected re-imported paper_alpha")?;
+    assert_eq!(reloaded_doc.chunk_count, 1);
+    assert_eq!(reloaded_doc.claim_count, 1);
+    assert_eq!(reloaded_doc.title.as_deref(), Some("Alpha Optimization v2"));
+    assert_eq!(
+        store.list_paper_chunks("paper_alpha", None, 10)?,
+        reimport_chunks
+    );
+    assert_eq!(store.list_paper_claims("paper_alpha", 10)?, reimport_claims);
+    assert!(
+        store
+            .search_paper_chunks_fts("paper_alpha", "obsolete_token_v1", 10)?
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_paper_chunks_fts("paper_alpha", "replacement_token_v2", 10)?
+            .len(),
+        1
+    );
+    drop(store);
+
+    let raw = Connection::open(&temp.db_path)?;
+    raw.execute_batch("INSERT INTO paper_chunks_fts(paper_chunks_fts) VALUES('integrity-check');")?;
+    let orphan_hits: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM paper_chunks_fts WHERE paper_chunks_fts MATCH '\"obsolete_token_v1\"';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(orphan_hits, 0);
+    Ok(())
+}
+
+#[test]
+fn paper_chunks_fts_search_phrases_latex_symbols_fallback_and_doc_isolation()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDbGuard::new("paper_fts_search")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    let ws = sample_workspace("ws_paper_fts")?;
+    store.ensure_workspace(&ws)?;
+
+    let doc1 = PaperDocRecord {
+        doc_id: "doc_primary".to_owned(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: PaperSourceKind::LocalTex,
+        source_ref: "papers/primary.tex".to_owned(),
+        title: Some("Primary Paper".to_owned()),
+        source_sha256: sha256_hex(b"primary"),
+        chunk_count: 6,
+        claim_count: 0,
+        imported_at_ms: 1000,
+    };
+    let doc1_chunks = vec![
+        PaperChunkRecord {
+            chunk_id: "p1_decoy_hyphen".to_owned(),
+            doc_id: "doc_primary".to_owned(),
+            kind: PaperChunkKind::Section,
+            ordinal: 0,
+            label: None,
+            title: "Stability Notes".to_owned(),
+            content: "We enable gradient-clipping during warmup.".to_owned(),
+            source_file: None,
+            line_start: None,
+        },
+        PaperChunkRecord {
+            chunk_id: "p1_exact_phrase".to_owned(),
+            doc_id: "doc_primary".to_owned(),
+            kind: PaperChunkKind::Section,
+            ordinal: 1,
+            label: None,
+            title: "Training Recipe".to_owned(),
+            content: "Adaptive gradient clipping stabilizes late epochs.".to_owned(),
+            source_file: None,
+            line_start: None,
+        },
+        PaperChunkRecord {
+            chunk_id: "p1_latex_decoy".to_owned(),
+            doc_id: "doc_primary".to_owned(),
+            kind: PaperChunkKind::Section,
+            ordinal: 2,
+            label: None,
+            title: "Notation".to_owned(),
+            content: "Plain prose mentions mathcal L without macro syntax.".to_owned(),
+            source_file: None,
+            line_start: None,
+        },
+        PaperChunkRecord {
+            chunk_id: "p1_latex_exact".to_owned(),
+            doc_id: "doc_primary".to_owned(),
+            kind: PaperChunkKind::Equation,
+            ordinal: 3,
+            label: Some("eq:obj".to_owned()),
+            title: "Loss Objective".to_owned(),
+            content: r"We minimize \mathcal{L} <= \tau across batches.".to_owned(),
+            source_file: None,
+            line_start: Some(55),
+        },
+        PaperChunkRecord {
+            chunk_id: "p1_latex_fused".to_owned(),
+            doc_id: "doc_primary".to_owned(),
+            kind: PaperChunkKind::Equation,
+            ordinal: 4,
+            label: Some("eq:obj1".to_owned()),
+            title: "Auxiliary Term".to_owned(),
+            content: r"Auxiliary loss \mathcal{L}1 uses GradientClippingLayer.".to_owned(),
+            source_file: None,
+            line_start: Some(61),
+        },
+        PaperChunkRecord {
+            chunk_id: "p1_unicode".to_owned(),
+            doc_id: "doc_primary".to_owned(),
+            kind: PaperChunkKind::Section,
+            ordinal: 5,
+            label: None,
+            title: "注意力机制".to_owned(),
+            content: "Benchmark Übung on sparse kernels.".to_owned(),
+            source_file: None,
+            line_start: None,
+        },
+    ];
+    store.replace_paper_doc_and_contents(&doc1, &doc1_chunks, &[])?;
+
+    let doc2 = PaperDocRecord {
+        doc_id: "doc_other".to_owned(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: PaperSourceKind::LocalTex,
+        source_ref: "papers/other.tex".to_owned(),
+        title: Some("Other Paper".to_owned()),
+        source_sha256: sha256_hex(b"other"),
+        chunk_count: 1,
+        claim_count: 0,
+        imported_at_ms: 1100,
+    };
+    let doc2_chunks = vec![PaperChunkRecord {
+        chunk_id: "p2_isolated".to_owned(),
+        doc_id: "doc_other".to_owned(),
+        kind: PaperChunkKind::Equation,
+        ordinal: 0,
+        label: None,
+        title: "Cross Doc".to_owned(),
+        content: r"gradient clipping and \mathcal{L} <= 0 in doc_other".to_owned(),
+        source_file: None,
+        line_start: None,
+    }];
+    store.replace_paper_doc_and_contents(&doc2, &doc2_chunks, &[])?;
+
+    assert!(
+        store
+            .search_paper_chunks_fts("doc_primary", "", 10)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_paper_chunks_fts("doc_primary", "   \t\n ", 10)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_paper_chunks_fts("doc_primary", "gradient", 0)?
+            .is_empty()
+    );
+
+    let phrase_hits = store.search_paper_chunks_fts("doc_primary", "\"gradient clipping\"", 10)?;
+    assert_eq!(
+        phrase_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1_exact_phrase"]
+    );
+
+    let multi_term_hits =
+        store.search_paper_chunks_fts("doc_primary", "Training stabilizes", 10)?;
+    assert_eq!(
+        multi_term_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1_exact_phrase"]
+    );
+
+    let latex_hits = store.search_paper_chunks_fts("doc_primary", r"\mathcal{L}", 10)?;
+    assert_eq!(
+        latex_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1_latex_exact", "p1_latex_fused"]
+    );
+
+    let camel_hits = store.search_paper_chunks_fts("doc_primary", "ClippingLayer", 10)?;
+    assert_eq!(
+        camel_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1_latex_fused"]
+    );
+
+    let punct_hits = store.search_paper_chunks_fts("doc_primary", "<=", 10)?;
+    assert_eq!(
+        punct_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1_latex_exact"]
+    );
+
+    let unicode_hits = store.search_paper_chunks_fts("doc_primary", "注意力 übung", 10)?;
+    assert_eq!(
+        unicode_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1_unicode"]
+    );
+
+    let other_hits = store.search_paper_chunks_fts("doc_other", r"\mathcal{L}", 10)?;
+    assert_eq!(
+        other_hits
+            .iter()
+            .map(|c| c.chunk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p2_isolated"]
+    );
+    drop(store);
+
+    let raw = Connection::open(&temp.db_path)?;
+    let mut stmt = raw.prepare(
+        "EXPLAIN QUERY PLAN \
+         SELECT pc.chunk_id \
+         FROM paper_chunks_fts \
+         INNER JOIN paper_chunks pc ON pc.row_id = paper_chunks_fts.rowid \
+         WHERE paper_chunks_fts MATCH ?1 AND pc.doc_id = ?2 \
+         ORDER BY bm25(paper_chunks_fts), pc.ordinal ASC, pc.chunk_id ASC;",
+    )?;
+    let mut rows = stmt.query(rusqlite::params!["\"gradient\"", "doc_primary"])?;
+    let mut details = Vec::new();
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(3)?;
+        details.push(detail);
+    }
+    let combined = details.join(" | ");
+    assert!(
+        combined.contains("paper_chunks_fts") && combined.contains("VIRTUAL TABLE INDEX"),
+        "expected paper_chunks_fts virtual table index plan, got: {combined}"
+    );
+    Ok(())
+}
+
+#[test]
+fn create_and_get_experiment_round_trips_slurm_and_container_targets() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDbGuard::new("slurm_container_targets")?;
+    let store = SqliteExperimentStore::open(&temp.db_path)?;
+    let ws = sample_workspace("ws_targets")?;
+    store.ensure_workspace(&ws)?;
+
+    let slurm_target = ExecTargetSpec::Slurm {
+        profile: "h100_cluster".to_owned(),
+        gpus: Some(4),
+        time_limit_mins: Some(240),
+    };
+    let mut slurm_exp = sample_experiment("ws_targets", "exp_slurm_01", Some("k_slurm"), 1000)?;
+    slurm_exp.target = slurm_target.clone();
+    let created_slurm = store.create_experiment(&slurm_exp)?;
+    assert_eq!(created_slurm.target, slurm_target);
+    assert_eq!(
+        store.get_experiment(&created_slurm.exp_id)?,
+        Some(created_slurm.clone())
+    );
+
+    let docker_target = ExecTargetSpec::Container {
+        runtime: ContainerRuntime::Docker,
+        image: "nvcr.io/nvidia/pytorch:24.07-py3".to_owned(),
+        mounts: vec!["data/train".to_owned(), "checkpoints".to_owned()],
+        allow_network: true,
+        cpus: Some(8),
+    };
+    let mut docker_exp =
+        sample_experiment("ws_targets", "exp_container_docker", Some("k_docker"), 1100)?;
+    docker_exp.target = docker_target.clone();
+    let created_docker = store.create_experiment(&docker_exp)?;
+    assert_eq!(created_docker.target, docker_target);
+    assert_eq!(
+        store.get_experiment(&created_docker.exp_id)?,
+        Some(created_docker.clone())
+    );
+
+    let apptainer_target = ExecTargetSpec::Container {
+        runtime: ContainerRuntime::Apptainer,
+        image: "images/cuda12.sif".to_owned(),
+        mounts: Vec::new(),
+        allow_network: false,
+        cpus: None,
+    };
+    let mut apptainer_exp = sample_experiment("ws_targets", "exp_container_apptainer", None, 1200)?;
+    apptainer_exp.target = apptainer_target.clone();
+    let created_apptainer = store.create_experiment(&apptainer_exp)?;
+    assert_eq!(created_apptainer.target, apptainer_target);
+    assert_eq!(
+        store.get_experiment(&created_apptainer.exp_id)?,
+        Some(created_apptainer)
+    );
+
+    let mut invalid_slurm = sample_experiment("ws_targets", "exp_bad_slurm", None, 1300)?;
+    invalid_slurm.target = ExecTargetSpec::Slurm {
+        profile: "h100".to_owned(),
+        gpus: Some(0),
+        time_limit_mins: None,
+    };
+    assert_eq!(
+        store
+            .create_experiment(&invalid_slurm)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let mut invalid_container = sample_experiment("ws_targets", "exp_bad_container", None, 1400)?;
+    invalid_container.target = ExecTargetSpec::Container {
+        runtime: ContainerRuntime::Docker,
+        image: "ubuntu:22.04".to_owned(),
+        mounts: vec!["../escape".to_owned()],
+        allow_network: false,
+        cpus: Some(2),
+    };
+    assert_eq!(
+        store
+            .create_experiment(&invalid_container)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::PathTraversalDenied)
+    );
+    drop(store);
+
+    let raw = Connection::open(&temp.db_path)?;
+    let slurm_kind: String = raw.query_row(
+        "SELECT target_kind FROM experiments WHERE exp_id = 'exp_slurm_01';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(slurm_kind, "slurm");
+    let container_kind: String = raw.query_row(
+        "SELECT target_kind FROM experiments WHERE exp_id = 'exp_container_docker';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(container_kind, "container");
     Ok(())
 }
