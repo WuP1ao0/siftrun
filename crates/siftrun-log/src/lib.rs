@@ -3,6 +3,7 @@ mod compact;
 mod diagnostic;
 pub mod external_runs;
 mod metrics;
+pub mod missing_module;
 
 use siftrun_core::{LogProcessor, LogStream, ProcessedLogChunk};
 
@@ -17,6 +18,10 @@ pub use crate::external_runs::{
     read_wandb_offline_dir,
 };
 pub use crate::metrics::extract_metrics;
+pub use crate::missing_module::{
+    MAX_MISSING_MODULE_FINDINGS, MissingModuleFinding, extract_missing_modules,
+    is_python_stdlib_module, is_safe_pip_package_name, map_python_module_to_pypi,
+};
 
 pub const CRATE_NAME: &str = "siftrun-log";
 
