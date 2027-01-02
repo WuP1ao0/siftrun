@@ -28,7 +28,7 @@ use crate::brief::build_repro_brief;
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
-use crate::snapshot::{self, MAX_WORKSPACE_TREE_ENTRIES, SnapshotPhase, WorkspaceSnapshot};
+use crate::snapshot::{self, MAX_PERSISTED_ARTIFACTS, SnapshotPhase, WorkspaceSnapshot};
 use crate::summary::{
     SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES, SUMMARY_METRIC_SCAN_LIMIT,
     SummaryAssemblyInput, assemble_summary, chunks_to_matching_line_views, merge_summary_chunks,
@@ -743,7 +743,7 @@ impl WorkerRuntime {
         let store = Arc::clone(&self.store);
         let root = self.config.workspace_root.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let limit = u32::try_from(MAX_WORKSPACE_TREE_ENTRIES).unwrap_or(u32::MAX);
+            let limit = u32::try_from(MAX_PERSISTED_ARTIFACTS).unwrap_or(u32::MAX);
             if let Some(exp_id) = latest_exp_id
                 && let Ok(entries) = store.list_run_artifacts(&exp_id, limit)
                 && !entries.is_empty()
@@ -2587,7 +2587,7 @@ async fn finalize_artifact_capture(
         Ok(delta) => delta,
         Err(_) => return,
     };
-    if delta.entries.is_empty() && !delta.walk_truncated {
+    if delta.entries.is_empty() && !delta.walk_truncated && delta.omitted_entries == 0 {
         return;
     }
     let mut guard = lock_unpoisoned(artifact_deltas);

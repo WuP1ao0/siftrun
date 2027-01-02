@@ -17,6 +17,7 @@ use siftrun_mcp::server::MAX_SERVER_INSTRUCTIONS_BYTES;
 use siftrun_store::SqliteExperimentStore;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+static RUNTIME_ENV_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct TempWorkspace {
     path: PathBuf,
@@ -1482,8 +1483,12 @@ fn mcp_stdio_workspace_status_runtime_env_probe_and_cache() -> Result<(), Box<dy
             .is_none_or(Value::is_null)
     );
 
-    let (first_env, first_err) =
-        client.call_tool("workspace_status", json!({ "include_runtime_env": true }))?;
+    let (first_env, first_err) = {
+        let _probe_guard = RUNTIME_ENV_PROBE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        client.call_tool("workspace_status", json!({ "include_runtime_env": true }))?
+    };
     assert!(!first_err);
     let first_snapshot = first_env["data"]
         .get("runtime_env")
@@ -1940,5 +1945,210 @@ fn mcp_stdio_compaction_restart_repro_brief_stage3_r3_e2e() -> Result<(), Box<dy
     assert!(fresh_exit.success());
     assert_eq!(fresh_lines, 3);
     assert!(fresh_max_bytes > 0 && fresh_max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_artifacts_rollup_r3_delta_and_turn1_workspace_budget_e2e() -> Result<(), Box<dyn Error>>
+{
+    let ws = TempWorkspace::new("artifacts_rollup_r3_e2e")?;
+    let python = find_python_binary().ok_or("python interpreter not found")?;
+    for subdir in ["configs", "src", "data", "scripts", "checkpoints"] {
+        std::fs::create_dir_all(ws.path().join(subdir))?;
+    }
+    let train_script = concat!(
+        "import pathlib\n",
+        "img_dir = pathlib.Path('exps/moons/images')\n",
+        "img_dir.mkdir(parents=True, exist_ok=True)\n",
+        "for idx in range(200):\n",
+        "    (img_dir / f'{idx:04d}.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + f'f{idx:04d}'.encode())\n",
+        "pathlib.Path('exps/moons/model.pth').write_bytes(b'\\x00\\x01\\x02model-weights\\xff\\xfe')\n",
+        "pathlib.Path('exps/moons/frames.npy').write_bytes(b'\\x93NUMPY\\x01\\x00frames-data')\n",
+    );
+    std::fs::write(ws.path().join("train.py"), train_script)?;
+    std::fs::write(ws.path().join("eval.py"), b"print('eval')\n")?;
+    std::fs::write(ws.path().join("README.md"), b"# Diffusion Repo\n")?;
+    std::fs::write(
+        ws.path().join("pyproject.toml"),
+        b"[project]\nname = 'diffusion'\n",
+    )?;
+    std::fs::write(ws.path().join("metrics.json"), b"{\"loss\": 0.2}\n")?;
+    std::fs::write(ws.path().join("checkpoints/model.pth"), [0u8, 1, 2, 3])?;
+    for idx in 0..4usize {
+        std::fs::write(
+            ws.path().join(format!("configs/exp_{idx:02}.yaml")),
+            b"lr: 0.001\n",
+        )?;
+    }
+    for idx in 0..6usize {
+        std::fs::write(
+            ws.path().join(format!("src/layer_{idx:02}.py")),
+            b"def forward(x):\n    return x\n",
+        )?;
+    }
+    for idx in 0..10usize {
+        std::fs::write(
+            ws.path().join(format!("data/sample_{idx:02}.csv")),
+            b"x,y\n0.1,0.2\n",
+        )?;
+    }
+    for idx in 0..4usize {
+        std::fs::write(
+            ws.path().join(format!("scripts/job_{idx:02}.sh")),
+            b"#!/bin/sh\necho run\n",
+        )?;
+    }
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let (turn1_env, turn1_err) = {
+        let _probe_guard = RUNTIME_ENV_PROBE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        client.call_tool(
+            "workspace_status",
+            json!({
+                "include_runtime_env": true,
+                "include_artifacts_tree": true,
+                "include_repro_brief": true
+            }),
+        )?
+    };
+    assert!(!turn1_err, "turn1 workspace_status failed: {turn1_env}");
+    assert_eq!(turn1_env["status"], json!("ok"));
+    assert_eq!(
+        turn1_env["truncated"],
+        json!(false),
+        "turn1 workspace_status unexpectedly truncated: {turn1_env}"
+    );
+    let turn1_bytes = serde_json::to_string(&turn1_env)?.len();
+    assert!(
+        turn1_bytes <= MAX_ENVELOPE_BYTES,
+        "turn1 workspace_status exceeded 4096B: {turn1_bytes}B"
+    );
+    let turn1_tree = turn1_env["data"]["artifacts_tree"]
+        .as_array()
+        .ok_or("turn1 workspace_status missing artifacts_tree")?;
+    assert!(!turn1_tree.is_empty() && turn1_tree.len() <= 16);
+    for entry in turn1_tree {
+        assert!(entry.get("text_excerpt").is_none());
+        assert!(entry.get("sha256").is_none());
+        assert!(entry.get("mtime_ms").is_none());
+    }
+    let turn1_paths: Vec<&str> = turn1_tree
+        .iter()
+        .filter_map(|entry| entry["path_rel"].as_str())
+        .collect();
+    assert!(turn1_paths.contains(&"checkpoints/model.pth"));
+    assert!(turn1_paths.contains(&"metrics.json"));
+    assert!(turn1_paths.contains(&"data/*.csv [10 files]"));
+    assert!(turn1_paths.contains(&"src/*.py [6 files]"));
+
+    let (submit_env, submit_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "r3_rollup_e2e",
+            "command": [python.as_str(), "train.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 30
+        }),
+    )?;
+    assert!(!submit_err, "r3 rollup exp_submit failed: {submit_env}");
+    assert_eq!(submit_env["status"], json!("ok"));
+    assert_eq!(submit_env["truncated"], json!(false));
+    assert_eq!(submit_env["data"]["status"], json!("succeeded"));
+    let exp_id = submit_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp_id")?
+        .to_owned();
+    let delta_val = &submit_env["data"]["artifact_delta"];
+    assert!(
+        delta_val.is_object(),
+        "missing artifact_delta in {submit_env}"
+    );
+    let delta_bytes = serde_json::to_string(delta_val)?.len();
+    assert!(
+        delta_bytes < 650,
+        "r3 inline artifact_delta exceeded 650B: {delta_bytes}B ({delta_val})"
+    );
+    assert_eq!(delta_val["omitted_entries"], json!(0));
+    assert_eq!(delta_val["walk_truncated"], json!(false));
+    let delta_entries = delta_val["entries"]
+        .as_array()
+        .ok_or("missing artifact_delta entries")?;
+    assert_eq!(delta_entries.len(), 3);
+    let png_rollup = delta_entries
+        .iter()
+        .find(|entry| entry["path_rel"] == json!("exps/moons/images/*.png [200 files]"))
+        .ok_or("missing exps/moons/images/*.png [200 files]")?;
+    assert_eq!(png_rollup["change_kind"], json!("created"));
+    assert_eq!(png_rollup["size_bytes"], json!(200 * 13));
+    assert_eq!(png_rollup["is_text"], json!(false));
+    assert!(png_rollup.get("sha256").is_none());
+    assert!(png_rollup.get("mtime_ms").is_none());
+    assert!(png_rollup.get("text_excerpt").is_none());
+    for individual in ["exps/moons/frames.npy", "exps/moons/model.pth"] {
+        let entry = delta_entries
+            .iter()
+            .find(|candidate| candidate["path_rel"] == json!(individual))
+            .ok_or_else(|| format!("missing individual entry {individual}"))?;
+        let sha = entry["sha256"]
+            .as_str()
+            .ok_or_else(|| format!("missing sha256 on {individual}"))?;
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(entry.get("text_excerpt").is_none());
+    }
+
+    let (persisted_env, persisted_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "artifacts",
+            "limit": 100
+        }),
+    )?;
+    assert!(!persisted_err, "artifacts query failed: {persisted_env}");
+    let persisted_artifacts = persisted_env["data"]["artifacts"]
+        .as_array()
+        .ok_or("missing persisted artifacts array")?;
+    assert!(
+        persisted_artifacts
+            .iter()
+            .any(|entry| entry["path_rel"] == json!("exps/moons/images/0000.png"))
+    );
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert_eq!(line_count, 4);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let store = SqliteExperimentStore::open(&db_path)?;
+    let sqlite_rows = store.list_run_artifacts(&ExperimentId::new(&exp_id)?, 512)?;
+    assert_eq!(sqlite_rows.len(), 202);
+    assert!(
+        sqlite_rows
+            .iter()
+            .any(|entry| entry.path_rel == "exps/moons/images/0000.png")
+    );
+    assert!(
+        sqlite_rows
+            .iter()
+            .any(|entry| entry.path_rel == "exps/moons/images/0199.png")
+    );
+    assert!(
+        sqlite_rows
+            .iter()
+            .any(|entry| entry.path_rel == "exps/moons/model.pth")
+    );
+    assert!(
+        sqlite_rows
+            .iter()
+            .any(|entry| entry.path_rel == "exps/moons/frames.npy")
+    );
     Ok(())
 }

@@ -15783,7 +15783,7 @@ fn snapshot_walk_truncates_at_20000_entry_cap() -> Result<(), Box<dyn Error>> {
 #[test]
 fn snapshot_walk_exact_limit_is_not_truncated_for_tree_walk() -> Result<(), Box<dyn Error>> {
     let temp = TempWorkspace::new("snapshot_exact_limit_tree")?;
-    let limit = crate::snapshot::MAX_WORKSPACE_TREE_ENTRIES;
+    let limit = crate::snapshot::MAX_WORKSPACE_TREE_WALK_ENTRIES;
     for idx in 0..limit {
         std::fs::write(temp.path.join(format!("t{idx:03}.txt")), b"x")?;
     }
@@ -15792,7 +15792,15 @@ fn snapshot_walk_exact_limit_is_not_truncated_for_tree_walk() -> Result<(), Box<
     assert!(!exact.walk_truncated);
     assert_eq!(exact.entries.len(), limit);
     let tree = crate::snapshot::walk_workspace_tree(&temp.path);
-    assert_eq!(tree.len(), limit);
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].path_rel, format!("*.txt [{limit} files]"));
+    assert_eq!(tree[0].change_kind, ArtifactChangeKind::Present);
+    assert_eq!(tree[0].size_bytes, u64::try_from(limit).unwrap_or(0));
+    assert_eq!(tree[0].sha256, None);
+    assert_eq!(tree[0].mtime_ms, None);
+    assert!(!tree[0].is_text);
+    assert_eq!(tree[0].text_excerpt, None);
+    assert!(tree[0].validate().is_ok());
     std::fs::write(temp.path.join("t_extra.txt"), b"x")?;
     let over = crate::snapshot::walk_workspace_with_limit(&temp.path, &spec, limit);
     assert!(over.walk_truncated);
@@ -16494,12 +16502,56 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
             .ok_or("missing persisted tree data")?
             .artifacts_tree
             .ok_or("missing persisted tree")?;
-        assert_eq!(persisted_tree.len(), 40);
-        assert!(
-            persisted_tree
-                .iter()
-                .all(|entry| entry.text_excerpt.is_none())
+        assert_eq!(persisted_tree.len(), 1);
+        assert_eq!(persisted_tree[0].path_rel, "runs/tree/*.txt [60 files]");
+        assert_eq!(persisted_tree[0].change_kind, ArtifactChangeKind::Created);
+        assert!(persisted_tree[0].validate().is_ok());
+        assert!(persisted_tree.iter().all(|entry| {
+            entry.text_excerpt.is_none() && entry.sha256.is_none() && entry.mtime_ms.is_none()
+        }));
+
+        let exp_ckpts = ExperimentId::new("exp_tree_persisted_ckpts")?;
+        seed_store_workspace_experiment(&store, &ws, &exp_ckpts, 3_000)?;
+        let ckpt_entries: Vec<ArtifactEntry> = (0..20usize)
+            .map(|idx| {
+                let mut entry = phase_a_artifact(
+                    &format!("runs/ckpts/ckpt_{idx:02}.pt"),
+                    ArtifactChangeKind::Created,
+                    false,
+                    None,
+                );
+                entry.sha256 = Some(siftrun_core::sha256_hex(format!("ckpt-{idx}").as_bytes()));
+                entry.mtime_ms = Some(1_700_003_700_000);
+                entry
+            })
+            .collect();
+        store.record_run_artifacts(&exp_ckpts, &ckpt_entries, 3_000)?;
+        let capped_env = runtime
+            .workspace_status(
+                RequestId::new("req_tree_persisted_ckpts")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: Some(true),
+                    include_repro_brief: None,
+                },
+            )
+            .await;
+        let capped_tree = capped_env
+            .data
+            .ok_or("missing capped tree data")?
+            .artifacts_tree
+            .ok_or("missing capped tree")?;
+        assert_eq!(
+            capped_tree.len(),
+            crate::snapshot::MAX_WORKSPACE_TREE_ENTRIES
         );
+        assert!(capped_tree.iter().all(|entry| {
+            entry.text_excerpt.is_none()
+                && entry.sha256.is_none()
+                && entry.mtime_ms.is_none()
+                && entry.validate().is_ok()
+        }));
         assert!(!temp.path.join(".siftrun").exists());
         Ok::<(), Box<dyn Error>>(())
     })?
@@ -18180,4 +18232,449 @@ fn repro_brief_deduplicates_artifact_paths_across_priority_buckets() -> Result<(
         assert!(matches[0].is_checkpoint);
     }
     Ok(())
+}
+
+#[test]
+fn snapshot_rollup_r3_200_pngs_compacts_inline_delta_under_650b_and_persists_losslessly()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("snapshot_rollup_r3_200")?;
+        std::fs::write(temp.path.join("train.py"), b"print('diffusion')\n")?;
+        let mut create = Vec::with_capacity(202);
+        let mut expected_png_bytes = 0u64;
+        for idx in 0..200usize {
+            let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
+            payload.extend_from_slice(format!("frame_{idx:04}").as_bytes());
+            expected_png_bytes =
+                expected_png_bytes.saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+            create.push((format!("exps/moons/images/{idx:04}.png"), payload));
+        }
+        let model_bytes = vec![0u8, 1, 2, 3, 4, 5, 6, 7, 255, 254];
+        let frames_bytes = b"\x93NUMPY\x01\x00frames_payload_bytes".to_vec();
+        create.push(("exps/moons/model.pth".to_owned(), model_bytes.clone()));
+        create.push(("exps/moons/frames.npy".to_owned(), frames_bytes.clone()));
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(SnapshotSideEffectExecutor {
+            create,
+            delete: Vec::new(),
+        });
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_005_000_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let mut input = sample_submit_input("r3_diffusion_run", None);
+        input.run_audit = Some(false);
+        input.wait_secs = Some(30);
+        let submit_env = runtime
+            .submit_experiment(RequestId::new("req_r3_rollup_submit")?, input)
+            .await;
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let submit_data = submit_env.data.ok_or("missing r3 submit data")?;
+        assert_eq!(submit_data.status, ExperimentStatus::Succeeded);
+        let exp_id = submit_data.exp_id.clone();
+        let delta = submit_data
+            .artifact_delta
+            .ok_or("missing r3 artifact_delta")?;
+        assert!(delta.validate().is_ok());
+        assert!(!delta.walk_truncated);
+        assert_eq!(delta.omitted_entries, 0);
+        assert_eq!(delta.entries.len(), 3);
+        for entry in &delta.entries {
+            assert!(entry.validate().is_ok());
+            assert_eq!(entry.text_excerpt, None);
+        }
+        let frames_entry = delta
+            .entries
+            .iter()
+            .find(|entry| entry.path_rel == "exps/moons/frames.npy")
+            .ok_or("missing exps/moons/frames.npy")?;
+        assert_eq!(
+            frames_entry.sha256.as_deref(),
+            Some(siftrun_core::sha256_hex(&frames_bytes).as_str())
+        );
+        let model_entry = delta
+            .entries
+            .iter()
+            .find(|entry| entry.path_rel == "exps/moons/model.pth")
+            .ok_or("missing exps/moons/model.pth")?;
+        assert_eq!(
+            model_entry.sha256.as_deref(),
+            Some(siftrun_core::sha256_hex(&model_bytes).as_str())
+        );
+        let rollup_entry = delta
+            .entries
+            .iter()
+            .find(|entry| entry.path_rel == "exps/moons/images/*.png [200 files]")
+            .ok_or("missing rolled-up png entry")?;
+        assert_eq!(rollup_entry.change_kind, ArtifactChangeKind::Created);
+        assert_eq!(rollup_entry.size_bytes, expected_png_bytes);
+        assert_eq!(rollup_entry.sha256, None);
+        assert_eq!(rollup_entry.mtime_ms, None);
+        assert!(!rollup_entry.is_text);
+        assert_eq!(rollup_entry.text_excerpt, None);
+        let delta_json = serde_json::to_string(&delta)?;
+        assert!(
+            delta_json.len() < 650,
+            "rolled-up r3 ArtifactDelta exceeded 650B: {}B ({delta_json})",
+            delta_json.len()
+        );
+
+        let persisted = store.list_run_artifacts(&exp_id, 512)?;
+        assert_eq!(persisted.len(), 202);
+        assert!(
+            persisted
+                .iter()
+                .any(|entry| entry.path_rel == "exps/moons/images/0000.png")
+        );
+        assert!(
+            persisted
+                .iter()
+                .any(|entry| entry.path_rel == "exps/moons/images/0199.png")
+        );
+        assert!(
+            persisted
+                .iter()
+                .any(|entry| entry.path_rel == "exps/moons/model.pth")
+        );
+        assert!(
+            persisted
+                .iter()
+                .any(|entry| entry.path_rel == "exps/moons/frames.npy")
+        );
+
+        let tree_env = runtime
+            .workspace_status(
+                RequestId::new("req_r3_rollup_tree")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: Some(true),
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        let tree = tree_env
+            .data
+            .ok_or("missing r3 tree data")?
+            .artifacts_tree
+            .ok_or("missing r3 artifacts_tree")?;
+        assert_eq!(tree.len(), 3);
+        assert!(
+            tree.iter()
+                .any(|entry| entry.path_rel == "exps/moons/images/*.png [200 files]")
+        );
+        assert!(tree.iter().all(|entry| {
+            entry.sha256.is_none()
+                && entry.mtime_ms.is_none()
+                && entry.text_excerpt.is_none()
+                && entry.validate().is_ok()
+        }));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn compact_artifact_entries_rollup_edge_cases_and_validation() -> Result<(), Box<dyn Error>> {
+    let make_entry = |path_rel: &str, kind: ArtifactChangeKind, size_bytes: u64| ArtifactEntry {
+        path_rel: path_rel.to_owned(),
+        change_kind: kind,
+        size_bytes,
+        sha256: Some(siftrun_core::sha256_hex(path_rel.as_bytes())),
+        mtime_ms: Some(1_700_005_100_000),
+        is_text: path_rel.ends_with(".json") || path_rel.ends_with(".txt"),
+        text_excerpt: None,
+    };
+
+    let three_siblings = vec![
+        make_entry("imgs/0.png", ArtifactChangeKind::Created, 10),
+        make_entry("imgs/1.png", ArtifactChangeKind::Created, 20),
+        make_entry("imgs/2.png", ArtifactChangeKind::Created, 30),
+    ];
+    let (kept_three, omitted_three) =
+        crate::snapshot::compact_artifact_entries_for_envelope(three_siblings, 24);
+    assert_eq!(omitted_three, 0);
+    assert_eq!(kept_three.len(), 3);
+    assert!(kept_three.iter().all(|entry| entry.validate().is_ok()));
+
+    let deleted_temps = vec![
+        make_entry("tmp/a.tmp", ArtifactChangeKind::Deleted, 100),
+        make_entry("tmp/b.tmp", ArtifactChangeKind::Deleted, 200),
+        make_entry("tmp/c.tmp", ArtifactChangeKind::Deleted, 300),
+        make_entry("tmp/d.tmp", ArtifactChangeKind::Deleted, 400),
+    ];
+    let (rolled_deleted, omitted_deleted) =
+        crate::snapshot::compact_artifact_entries_for_envelope(deleted_temps, 24);
+    assert_eq!(omitted_deleted, 0);
+    assert_eq!(rolled_deleted.len(), 1);
+    assert_eq!(rolled_deleted[0].path_rel, "tmp/*.tmp [4 files]");
+    assert_eq!(rolled_deleted[0].change_kind, ArtifactChangeKind::Deleted);
+    assert_eq!(rolled_deleted[0].size_bytes, 1_000);
+    assert_eq!(rolled_deleted[0].sha256, None);
+    assert_eq!(rolled_deleted[0].mtime_ms, None);
+    assert!(!rolled_deleted[0].is_text);
+    assert_eq!(rolled_deleted[0].text_excerpt, None);
+    assert!(rolled_deleted[0].validate().is_ok());
+
+    let mut protected = Vec::new();
+    for idx in 1..=5usize {
+        protected.push(make_entry(
+            &format!("ckpts/ckpt_{idx:02}.pt"),
+            ArtifactChangeKind::Created,
+            500,
+        ));
+    }
+    for name in [
+        "ckpts/checkpoint_a.tar",
+        "ckpts/checkpoint_b.tar",
+        "ckpts/checkpoint_c.tar",
+        "ckpts/checkpoint_d.tar",
+    ] {
+        protected.push(make_entry(name, ArtifactChangeKind::Created, 600));
+    }
+    for name in [
+        "runs/metrics.json",
+        "runs/eval.json",
+        "runs/results.json",
+        "runs/summary.json",
+        "runs/report.json",
+    ] {
+        protected.push(make_entry(name, ArtifactChangeKind::Created, 128));
+    }
+    for idx in 1..=4usize {
+        protected.push(make_entry(
+            &format!("runs/cfg_{idx}.json"),
+            ArtifactChangeKind::Created,
+            64,
+        ));
+    }
+    let (kept_protected, omitted_protected) =
+        crate::snapshot::compact_artifact_entries_for_envelope(protected, 24);
+    assert_eq!(omitted_protected, 0);
+    assert_eq!(kept_protected.len(), 15);
+    assert!(kept_protected.iter().all(|entry| entry.validate().is_ok()));
+    for idx in 1..=5usize {
+        assert!(
+            kept_protected
+                .iter()
+                .any(|entry| entry.path_rel == format!("ckpts/ckpt_{idx:02}.pt"))
+        );
+    }
+    for name in [
+        "runs/metrics.json",
+        "runs/eval.json",
+        "runs/results.json",
+        "runs/summary.json",
+        "runs/report.json",
+        "runs/*.json [4 files]",
+    ] {
+        assert!(
+            kept_protected.iter().any(|entry| entry.path_rel == name),
+            "missing expected entry {name}"
+        );
+    }
+
+    let root_and_extensionless = vec![
+        make_entry("a.png", ArtifactChangeKind::Created, 10),
+        make_entry("b.png", ArtifactChangeKind::Created, 20),
+        make_entry("c.png", ArtifactChangeKind::Created, 30),
+        make_entry("d.PNG", ArtifactChangeKind::Created, 40),
+        make_entry("raw/f1", ArtifactChangeKind::Modified, 5),
+        make_entry("raw/f2", ArtifactChangeKind::Modified, 6),
+        make_entry("raw/f3", ArtifactChangeKind::Modified, 7),
+        make_entry("raw/f4", ArtifactChangeKind::Modified, 8),
+        make_entry(".gitignore", ArtifactChangeKind::Present, u64::MAX - 5),
+        make_entry(".env", ArtifactChangeKind::Present, 10),
+        make_entry("LICENSE", ArtifactChangeKind::Present, 20),
+        make_entry("Makefile", ArtifactChangeKind::Present, 30),
+    ];
+    let (rolled_misc, omitted_misc) =
+        crate::snapshot::compact_artifact_entries_for_envelope(root_and_extensionless, 24);
+    assert_eq!(omitted_misc, 0);
+    assert_eq!(rolled_misc.len(), 3);
+    assert!(rolled_misc.iter().all(|entry| entry.validate().is_ok()));
+    let root_extless = rolled_misc
+        .iter()
+        .find(|entry| entry.path_rel == "* [4 files]")
+        .ok_or("missing root extensionless rollup")?;
+    assert_eq!(root_extless.size_bytes, u64::MAX);
+    assert_eq!(root_extless.change_kind, ArtifactChangeKind::Present);
+    let root_png = rolled_misc
+        .iter()
+        .find(|entry| entry.path_rel == "*.png [4 files]")
+        .ok_or("missing root png rollup")?;
+    assert_eq!(root_png.size_bytes, 100);
+    let nested_extless = rolled_misc
+        .iter()
+        .find(|entry| entry.path_rel == "raw/* [4 files]")
+        .ok_or("missing nested extensionless rollup")?;
+    assert_eq!(nested_extless.size_bytes, 26);
+
+    let mut overflow_inputs = Vec::new();
+    for idx in 0..20usize {
+        overflow_inputs.push(make_entry(
+            &format!("dir_{idx:02}/item.txt"),
+            ArtifactChangeKind::Created,
+            10,
+        ));
+    }
+    for idx in 0..6usize {
+        overflow_inputs.push(make_entry(
+            &format!("bulk/p{idx:02}.png"),
+            ArtifactChangeKind::Created,
+            10,
+        ));
+    }
+    overflow_inputs.push(make_entry(
+        "z/metrics.json",
+        ArtifactChangeKind::Created,
+        50,
+    ));
+    overflow_inputs.push(make_entry("z/model.pt", ArtifactChangeKind::Created, 500));
+    let mut reversed_inputs = overflow_inputs.clone();
+    reversed_inputs.reverse();
+    let (capped_a, extra_a) =
+        crate::snapshot::compact_artifact_entries_for_envelope(overflow_inputs, 16);
+    let (capped_b, extra_b) =
+        crate::snapshot::compact_artifact_entries_for_envelope(reversed_inputs, 16);
+    assert_eq!(capped_a, capped_b);
+    assert_eq!(extra_a, extra_b);
+    assert_eq!(capped_a.len(), 16);
+    assert_eq!(extra_a, 7);
+    assert!(
+        capped_a
+            .iter()
+            .any(|entry| entry.path_rel == "z/metrics.json")
+    );
+    assert!(capped_a.iter().any(|entry| entry.path_rel == "z/model.pt"));
+    assert!(capped_a.iter().all(|entry| entry.validate().is_ok()));
+
+    let temp_cap = TempWorkspace::new("snapshot_delta_custom_limit")?;
+    for idx in 0..10usize {
+        std::fs::write(temp_cap.path.join(format!("ckpt_{idx:02}.pt")), [1u8, 2, 3])?;
+    }
+    let pre = crate::snapshot::WorkspaceSnapshot::default();
+    let post = crate::snapshot::walk_workspace(
+        &temp_cap.path,
+        &siftrun_core::CaptureArtifactsSpec::default(),
+    );
+    let exp_id = ExperimentId::new("exp_custom_inline_limit")?;
+    let spec = siftrun_core::CaptureArtifactsSpec {
+        globs: Vec::new(),
+        max_entries: Some(6),
+    };
+    let limit = crate::snapshot::inline_delta_limit(&spec);
+    assert_eq!(limit, 6);
+    let computed =
+        crate::snapshot::compute_artifact_delta(&temp_cap.path, &exp_id, &pre, &post, limit);
+    assert_eq!(computed.delta.entries.len(), 6);
+    assert_eq!(computed.delta.omitted_entries, 4);
+    assert_eq!(computed.persisted_entries.len(), 10);
+    assert!(computed.delta.validate().is_ok());
+    Ok(())
+}
+
+#[test]
+fn workspace_status_turn1_30_file_ml_repo_fits_4096b_without_truncation()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("workspace_turn1_30_files")?;
+        for subdir in ["configs", "src", "data", "scripts", "checkpoints"] {
+            std::fs::create_dir_all(temp.path.join(subdir))?;
+        }
+        std::fs::write(temp.path.join("train.py"), b"print('train')\n")?;
+        std::fs::write(temp.path.join("eval.py"), b"print('eval')\n")?;
+        std::fs::write(temp.path.join("README.md"), b"# ML Repo\n")?;
+        std::fs::write(temp.path.join("pyproject.toml"), b"[project]\nname='ml'\n")?;
+        std::fs::write(temp.path.join("metrics.json"), b"{\"loss\": 0.1}\n")?;
+        std::fs::write(temp.path.join("checkpoints/model.pth"), [0u8, 1, 2, 3])?;
+        for idx in 0..4usize {
+            std::fs::write(
+                temp.path.join(format!("configs/exp_{idx:02}.yaml")),
+                b"lr: 0.001\n",
+            )?;
+        }
+        for idx in 0..6usize {
+            std::fs::write(
+                temp.path.join(format!("src/module_{idx:02}.py")),
+                b"def step():\n    return 1\n",
+            )?;
+        }
+        for idx in 0..10usize {
+            std::fs::write(
+                temp.path.join(format!("data/shard_{idx:02}.csv")),
+                b"x,y\n1,2\n",
+            )?;
+        }
+        for idx in 0..4usize {
+            std::fs::write(
+                temp.path.join(format!("scripts/run_{idx:02}.sh")),
+                b"#!/bin/sh\necho ok\n",
+            )?;
+        }
+
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9500)));
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(NoopPaperAuditor),
+            Arc::new(FakeClock::new(1_700_005_200_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let bounded = runtime
+            .workspace_status_json(
+                RequestId::new("req_turn1_30_files")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: Some(true),
+                    include_artifacts_tree: Some(true),
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        assert!(
+            bounded.len() <= MAX_ENVELOPE_BYTES,
+            "Turn 1 workspace_status exceeded 4096B: {}B",
+            bounded.len()
+        );
+        let parsed: ResponseEnvelope<WorkspaceStatusData> = serde_json::from_str(bounded.as_str())?;
+        assert_eq!(parsed.status, EnvelopeStatus::Ok);
+        assert!(
+            !parsed.truncated,
+            "Turn 1 workspace_status unexpectedly truncated ({}B): {}",
+            bounded.len(),
+            bounded.as_str()
+        );
+        let data = parsed.data.ok_or("missing turn1 data")?;
+        assert!(data.runtime_env.is_some());
+        assert!(data.repro_brief.is_some());
+        let tree = data.artifacts_tree.ok_or("missing turn1 artifacts_tree")?;
+        assert!(!tree.is_empty() && tree.len() <= crate::snapshot::MAX_WORKSPACE_TREE_ENTRIES);
+        assert!(
+            tree.iter()
+                .any(|entry| entry.path_rel == "checkpoints/model.pth")
+        );
+        assert!(tree.iter().any(|entry| entry.path_rel == "metrics.json"));
+        assert!(
+            tree.iter()
+                .any(|entry| entry.path_rel == "data/*.csv [10 files]")
+        );
+        assert!(
+            tree.iter()
+                .any(|entry| entry.path_rel == "src/*.py [6 files]")
+        );
+        assert!(tree.iter().all(|entry| {
+            entry.sha256.is_none()
+                && entry.mtime_ms.is_none()
+                && entry.text_excerpt.is_none()
+                && entry.validate().is_ok()
+        }));
+        assert!(!temp.path.join(".siftrun").exists());
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }
