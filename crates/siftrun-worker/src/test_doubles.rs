@@ -9,14 +9,15 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use siftrun_core::{
-    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactEntry, AuditFinding, AuditRequest, AuditSeverity,
-    AuditSummary, AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError,
-    EarlyStopGuard, ExecOutcome, ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief,
-    ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
-    ExtractedMetric, GpuPolicy, LogChunkRecord, LogProcessor, LogStream, LogStreamSink,
-    MAX_LOG_LIMIT, MetricQuery, MetricRecord, NewExperiment, NewLogChunk, PaperAuditor,
-    ProcessedLogChunk, ReproBookmark, RunLineage, StatusCounts, StatusTransition, WorkspaceId,
-    WorkspaceRecord,
+    AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactEntry, AssetCacheRecord, AuditFinding, AuditRequest,
+    AuditSeverity, AuditSummary, AuditVerdict, CancelToken, Clock, CommandExecutor,
+    CompressionStats, CoreError, EarlyStopGuard, ExecOutcome, ExecRequest, ExecTargetKind,
+    ExecTermination, ExperimentBrief, ExperimentEventRecord, ExperimentId, ExperimentRecord,
+    ExperimentStatus, ExperimentStore, ExtractedMetric, GpuPolicy, LogChunkRecord, LogProcessor,
+    LogStream, LogStreamSink, MAX_LOG_LIMIT, MetricQuery, MetricRecord, NewExperiment, NewLogChunk,
+    PaperAuditor, PaperChunkKind, PaperChunkRecord, PaperClaimRecord, PaperClaimStatus,
+    PaperDocRecord, ProcessedLogChunk, ReproBookmark, RunLineage, StatusCounts, StatusTransition,
+    WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::AsyncReadExt;
 
@@ -39,6 +40,69 @@ fn chunk_matches_structured_term(lower: &str, term: &ParsedSearchTerm) -> bool {
     } else {
         line_matches_parsed_term(lower, term)
     }
+}
+
+fn extract_paper_symbol_fallback_terms(query: &str) -> Vec<String> {
+    let sanitized: String = query.chars().filter(|&ch| ch != '\0').collect();
+    let mut terms = Vec::new();
+    for raw in sanitized.split_whitespace() {
+        let unquoted = raw.trim_matches('\x22');
+        if !unquoted.is_empty() && !terms.iter().any(|existing| existing == unquoted) {
+            terms.push(unquoted.to_owned());
+        }
+    }
+    terms
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let Some((&first, rest)) = needle.as_bytes().split_first() else {
+        return true;
+    };
+    let needle_len = rest.len() + 1;
+    let haystack_bytes = haystack.as_bytes();
+    if needle_len > haystack_bytes.len() {
+        return false;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    let first_upper = first.to_ascii_uppercase();
+    haystack_bytes.windows(needle_len).any(|window| {
+        window.split_first().is_some_and(|(&head, tail)| {
+            (head == first_lower || head == first_upper) && tail.eq_ignore_ascii_case(rest)
+        })
+    })
+}
+
+fn paper_chunk_matches_terms(title: &str, content: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let has_unicode = terms.iter().any(|term| !term.is_ascii());
+    let (title_lower, content_lower) = if has_unicode {
+        (Some(title.to_lowercase()), Some(content.to_lowercase()))
+    } else {
+        (None, None)
+    };
+    for term in terms {
+        if term.is_ascii() {
+            if !contains_ignore_ascii_case(title, term)
+                && !contains_ignore_ascii_case(content, term)
+            {
+                return false;
+            }
+        } else {
+            let lowered = term.to_lowercase();
+            let in_title = title_lower
+                .as_deref()
+                .is_some_and(|hay| hay.contains(&lowered));
+            let in_content = content_lower
+                .as_deref()
+                .is_some_and(|hay| hay.contains(&lowered));
+            if !in_title && !in_content {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn lock_guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -427,6 +491,10 @@ struct StoreState {
     run_lineages: BTreeMap<ExperimentId, RunLineage>,
     experiment_guards: HashMap<ExperimentId, EarlyStopGuard>,
     gpu_policies: HashMap<ExperimentId, GpuPolicy>,
+    asset_cache: HashMap<String, AssetCacheRecord>,
+    paper_docs: HashMap<String, PaperDocRecord>,
+    paper_chunks: HashMap<String, Vec<PaperChunkRecord>>,
+    paper_claims: HashMap<String, Vec<PaperClaimRecord>>,
 }
 
 pub(crate) struct InMemoryStore {
@@ -1286,6 +1354,372 @@ impl ExperimentStore for InMemoryStore {
         }
         Ok(guard.gpu_policies.get(exp_id).copied())
     }
+
+    fn upsert_asset_cache(&self, record: &AssetCacheRecord) -> Result<(), CoreError> {
+        if record.asset_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "asset_cache.asset_id must not be empty".to_owned(),
+            ));
+        }
+        if record.source_url.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "asset_cache.source_url must not be empty".to_owned(),
+            ));
+        }
+        if record.sha256.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "asset_cache.sha256 must not be empty".to_owned(),
+            ));
+        }
+        if record.cache_path.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "asset_cache.cache_path must not be empty".to_owned(),
+            ));
+        }
+        let _ = i64::try_from(record.size_bytes).map_err(|_| {
+            CoreError::InvalidInput(format!(
+                "asset_cache.size_bytes exceeds i64 range: {}",
+                record.size_bytes
+            ))
+        })?;
+        let mut guard = lock_guard(&self.state);
+        if let Some(existing) = guard.asset_cache.get_mut(&record.asset_id) {
+            existing.source_url = record.source_url.clone();
+            existing.sha256 = record.sha256.clone();
+            existing.size_bytes = record.size_bytes;
+            existing.cache_path = record.cache_path.clone();
+            existing.last_used_at_ms = record.last_used_at_ms;
+        } else {
+            guard
+                .asset_cache
+                .insert(record.asset_id.clone(), record.clone());
+        }
+        Ok(())
+    }
+
+    fn get_asset_cache(&self, asset_id: &str) -> Result<Option<AssetCacheRecord>, CoreError> {
+        if asset_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let guard = lock_guard(&self.state);
+        Ok(guard.asset_cache.get(asset_id).cloned())
+    }
+
+    fn replace_paper_doc_and_contents(
+        &self,
+        doc: &PaperDocRecord,
+        chunks: &[PaperChunkRecord],
+        claims: &[PaperClaimRecord],
+    ) -> Result<(), CoreError> {
+        if doc.doc_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper_docs.doc_id must not be empty".to_owned(),
+            ));
+        }
+        if doc.source_ref.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper_docs.source_ref must not be empty".to_owned(),
+            ));
+        }
+        if doc.source_sha256.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper_docs.source_sha256 must not be empty".to_owned(),
+            ));
+        }
+        let chunk_count = u32::try_from(chunks.len()).map_err(|_| {
+            CoreError::InvalidInput(format!(
+                "paper_chunks count {} exceeds u32 range",
+                chunks.len()
+            ))
+        })?;
+        let claim_count = u32::try_from(claims.len()).map_err(|_| {
+            CoreError::InvalidInput(format!(
+                "paper_claims count {} exceeds u32 range",
+                claims.len()
+            ))
+        })?;
+
+        for chunk in chunks {
+            if chunk.chunk_id.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "paper_chunks.chunk_id must not be empty".to_owned(),
+                ));
+            }
+            if chunk.doc_id != doc.doc_id {
+                return Err(CoreError::InvalidInput(format!(
+                    "paper_chunks.doc_id '{}' does not match doc_id '{}'",
+                    chunk.doc_id, doc.doc_id
+                )));
+            }
+        }
+
+        for claim in claims {
+            if claim.claim_id.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "paper_claims.claim_id must not be empty".to_owned(),
+                ));
+            }
+            if claim.doc_id != doc.doc_id {
+                return Err(CoreError::InvalidInput(format!(
+                    "paper_claims.doc_id '{}' does not match doc_id '{}'",
+                    claim.doc_id, doc.doc_id
+                )));
+            }
+            if claim.table_id.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "paper_claims.table_id must not be empty".to_owned(),
+                ));
+            }
+            if claim.method_label.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "paper_claims.method_label must not be empty".to_owned(),
+                ));
+            }
+            if claim.metric_name.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "paper_claims.metric_name must not be empty".to_owned(),
+                ));
+            }
+            if !claim.expected_value.is_finite() {
+                return Err(CoreError::InvalidInput(format!(
+                    "paper_claims.expected_value must be finite for claim '{}'",
+                    claim.claim_id
+                )));
+            }
+            if let Some(tol) = claim.tolerance
+                && (!tol.is_finite() || tol < 0.0)
+            {
+                return Err(CoreError::InvalidInput(format!(
+                    "paper_claims.tolerance must be non-negative and finite for claim '{}'",
+                    claim.claim_id
+                )));
+            }
+        }
+
+        let mut guard = lock_guard(&self.state);
+        if !guard.workspaces.contains_key(&doc.workspace_id) {
+            return Err(CoreError::NotFound(format!(
+                "workspace not found: {}",
+                doc.workspace_id
+            )));
+        }
+        if let Some(existing) = guard.paper_docs.get(&doc.doc_id)
+            && existing.workspace_id != doc.workspace_id
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "paper doc '{}' belongs to another workspace",
+                doc.doc_id
+            )));
+        }
+
+        let mut chunk_ids = HashSet::with_capacity(chunks.len());
+        for chunk in chunks {
+            if !chunk_ids.insert(chunk.chunk_id.as_str()) {
+                return Err(CoreError::StorageFailure(format!(
+                    "duplicate paper_chunks.chunk_id: {}",
+                    chunk.chunk_id
+                )));
+            }
+        }
+
+        let mut claim_ids = HashSet::with_capacity(claims.len());
+        let mut claim_tuples = HashSet::with_capacity(claims.len());
+        for claim in claims {
+            if !claim_ids.insert(claim.claim_id.as_str()) {
+                return Err(CoreError::StorageFailure(format!(
+                    "duplicate paper_claims.claim_id: {}",
+                    claim.claim_id
+                )));
+            }
+            if !claim_tuples.insert((
+                claim.table_id.as_str(),
+                claim.method_label.as_str(),
+                claim.metric_name.as_str(),
+            )) {
+                return Err(CoreError::StorageFailure(format!(
+                    "duplicate paper_claims unique tuple ({}, {}, {}, {})",
+                    doc.doc_id, claim.table_id, claim.method_label, claim.metric_name
+                )));
+            }
+        }
+
+        for (other_doc_id, other_chunks) in &guard.paper_chunks {
+            if other_doc_id == &doc.doc_id {
+                continue;
+            }
+            for other in other_chunks {
+                if chunk_ids.contains(other.chunk_id.as_str()) {
+                    return Err(CoreError::StorageFailure(format!(
+                        "paper_chunks.chunk_id '{}' already belongs to doc '{other_doc_id}'",
+                        other.chunk_id
+                    )));
+                }
+            }
+        }
+        for (other_doc_id, other_claims) in &guard.paper_claims {
+            if other_doc_id == &doc.doc_id {
+                continue;
+            }
+            for other in other_claims {
+                if claim_ids.contains(other.claim_id.as_str()) {
+                    return Err(CoreError::StorageFailure(format!(
+                        "paper_claims.claim_id '{}' already belongs to doc '{other_doc_id}'",
+                        other.claim_id
+                    )));
+                }
+            }
+        }
+
+        let mut stored_doc = doc.clone();
+        stored_doc.chunk_count = chunk_count;
+        stored_doc.claim_count = claim_count;
+        guard.paper_docs.insert(doc.doc_id.clone(), stored_doc);
+        guard
+            .paper_chunks
+            .insert(doc.doc_id.clone(), chunks.to_vec());
+        guard
+            .paper_claims
+            .insert(doc.doc_id.clone(), claims.to_vec());
+        Ok(())
+    }
+
+    fn get_paper_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+    ) -> Result<Option<PaperDocRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        Ok(guard
+            .paper_docs
+            .get(doc_id)
+            .filter(|doc| &doc.workspace_id == workspace_id)
+            .cloned())
+    }
+
+    fn list_paper_docs(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PaperDocRecord>, CoreError> {
+        let guard = lock_guard(&self.state);
+        let mut docs: Vec<PaperDocRecord> = guard
+            .paper_docs
+            .values()
+            .filter(|doc| &doc.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        docs.sort_by(|left, right| {
+            right
+                .imported_at_ms
+                .cmp(&left.imported_at_ms)
+                .then_with(|| left.doc_id.cmp(&right.doc_id))
+        });
+        Ok(docs)
+    }
+
+    fn list_paper_chunks(
+        &self,
+        doc_id: &str,
+        kind: Option<PaperChunkKind>,
+        limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = lock_guard(&self.state);
+        let mut items: Vec<PaperChunkRecord> = guard
+            .paper_chunks
+            .get(doc_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|chunk| kind.is_none_or(|k| chunk.kind == k))
+            .collect();
+        items.sort_by(|left, right| {
+            left.ordinal
+                .cmp(&right.ordinal)
+                .then_with(|| left.chunk_id.cmp(&right.chunk_id))
+        });
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    fn search_paper_chunks_fts(
+        &self,
+        doc_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let parsed_terms: Vec<String> = parse_structured_search_terms(query)
+            .into_iter()
+            .map(|term| term.text)
+            .collect();
+        let terms = if parsed_terms.is_empty() {
+            extract_paper_symbol_fallback_terms(query)
+        } else {
+            parsed_terms
+        };
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = lock_guard(&self.state);
+        let mut matches: Vec<PaperChunkRecord> = guard
+            .paper_chunks
+            .get(doc_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|chunk| paper_chunk_matches_terms(&chunk.title, &chunk.content, &terms))
+            .collect();
+        matches.sort_by(|left, right| {
+            left.ordinal
+                .cmp(&right.ordinal)
+                .then_with(|| left.chunk_id.cmp(&right.chunk_id))
+        });
+        matches.truncate(limit);
+        Ok(matches)
+    }
+
+    fn list_paper_claims(
+        &self,
+        doc_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperClaimRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = lock_guard(&self.state);
+        let mut items: Vec<PaperClaimRecord> =
+            guard.paper_claims.get(doc_id).cloned().unwrap_or_default();
+        items.sort_by(|left, right| {
+            left.table_id
+                .cmp(&right.table_id)
+                .then_with(|| left.method_label.cmp(&right.method_label))
+                .then_with(|| left.metric_name.cmp(&right.metric_name))
+                .then_with(|| left.claim_id.cmp(&right.claim_id))
+        });
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    fn update_paper_claim_status(
+        &self,
+        claim_id: &str,
+        status: PaperClaimStatus,
+    ) -> Result<(), CoreError> {
+        let mut guard = lock_guard(&self.state);
+        for claims in guard.paper_claims.values_mut() {
+            if let Some(claim) = claims.iter_mut().find(|c| c.claim_id == claim_id) {
+                claim.status = status;
+                return Ok(());
+            }
+        }
+        Err(CoreError::NotFound(format!(
+            "paper claim not found: {claim_id}"
+        )))
+    }
 }
 
 #[derive(Clone)]
@@ -2097,6 +2531,73 @@ impl ExperimentStore for ObservingTerminalStore {
     ) -> Result<Option<GpuPolicy>, CoreError> {
         self.inner.get_experiment_gpu_policy(exp_id)
     }
+
+    fn upsert_asset_cache(&self, record: &AssetCacheRecord) -> Result<(), CoreError> {
+        self.inner.upsert_asset_cache(record)
+    }
+
+    fn get_asset_cache(&self, asset_id: &str) -> Result<Option<AssetCacheRecord>, CoreError> {
+        self.inner.get_asset_cache(asset_id)
+    }
+
+    fn replace_paper_doc_and_contents(
+        &self,
+        doc: &PaperDocRecord,
+        chunks: &[PaperChunkRecord],
+        claims: &[PaperClaimRecord],
+    ) -> Result<(), CoreError> {
+        self.inner
+            .replace_paper_doc_and_contents(doc, chunks, claims)
+    }
+
+    fn get_paper_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+    ) -> Result<Option<PaperDocRecord>, CoreError> {
+        self.inner.get_paper_doc(workspace_id, doc_id)
+    }
+
+    fn list_paper_docs(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PaperDocRecord>, CoreError> {
+        self.inner.list_paper_docs(workspace_id)
+    }
+
+    fn list_paper_chunks(
+        &self,
+        doc_id: &str,
+        kind: Option<PaperChunkKind>,
+        limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        self.inner.list_paper_chunks(doc_id, kind, limit)
+    }
+
+    fn search_paper_chunks_fts(
+        &self,
+        doc_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        self.inner.search_paper_chunks_fts(doc_id, query, limit)
+    }
+
+    fn list_paper_claims(
+        &self,
+        doc_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperClaimRecord>, CoreError> {
+        self.inner.list_paper_claims(doc_id, limit)
+    }
+
+    fn update_paper_claim_status(
+        &self,
+        claim_id: &str,
+        status: PaperClaimStatus,
+    ) -> Result<(), CoreError> {
+        self.inner.update_paper_claim_status(claim_id, status)
+    }
 }
 
 pub(crate) struct UncoordMetricLogProcessor;
@@ -2503,6 +3004,529 @@ mod gpu_policy_double_tests {
                 .err()
                 .map(|e| e.code()),
             Some(ErrorCode::InvalidInput)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod phase_c_store_double_tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use siftrun_core::{
+        AssetCacheRecord, CONFIG_SCHEMA_VERSION, ErrorCode, ExperimentStore, GuardGoal,
+        PaperChunkKind, PaperChunkRecord, PaperClaimRecord, PaperClaimStatus, PaperDocRecord,
+        PaperSourceKind, WorkspaceId, WorkspaceRecord, sha256_hex,
+    };
+
+    use super::{InMemoryStore, ObservingTerminalStore};
+
+    fn make_workspace(id: &str) -> Result<WorkspaceRecord, Box<dyn Error>> {
+        Ok(WorkspaceRecord {
+            workspace_id: WorkspaceId::new(id)?,
+            root_path: format!("/workspaces/{id}"),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        })
+    }
+
+    fn make_doc(ws_id: &WorkspaceId, doc_id: &str, imported_at_ms: i64) -> PaperDocRecord {
+        PaperDocRecord {
+            doc_id: doc_id.to_owned(),
+            workspace_id: ws_id.clone(),
+            source_kind: PaperSourceKind::LocalTex,
+            source_ref: format!("papers/{doc_id}.tex"),
+            title: Some(format!("Paper {doc_id}")),
+            source_sha256: sha256_hex(doc_id.as_bytes()),
+            chunk_count: 99,
+            claim_count: 99,
+            imported_at_ms,
+        }
+    }
+
+    fn make_chunk(
+        doc_id: &str,
+        chunk_id: &str,
+        kind: PaperChunkKind,
+        ordinal: u32,
+        title: &str,
+        content: &str,
+    ) -> PaperChunkRecord {
+        PaperChunkRecord {
+            chunk_id: chunk_id.to_owned(),
+            doc_id: doc_id.to_owned(),
+            kind,
+            ordinal,
+            label: Some(format!("lbl:{chunk_id}")),
+            title: title.to_owned(),
+            content: content.to_owned(),
+            source_file: Some("main.tex".to_owned()),
+            line_start: Some(ordinal + 1),
+        }
+    }
+
+    fn make_claim(
+        doc_id: &str,
+        claim_id: &str,
+        table_id: &str,
+        method_label: &str,
+        metric_name: &str,
+        expected_value: f64,
+        tolerance: Option<f64>,
+    ) -> PaperClaimRecord {
+        PaperClaimRecord {
+            claim_id: claim_id.to_owned(),
+            doc_id: doc_id.to_owned(),
+            table_id: table_id.to_owned(),
+            method_label: method_label.to_owned(),
+            metric_name: metric_name.to_owned(),
+            goal: GuardGoal::Max,
+            expected_value,
+            tolerance,
+            unit: Some("%".to_owned()),
+            dataset: Some("ImageNet".to_owned()),
+            status: PaperClaimStatus::Unverified,
+        }
+    }
+
+    #[test]
+    fn phase_c_asset_cache_upsert_preserves_created_at_and_validates_inputs()
+    -> Result<(), Box<dyn Error>> {
+        let base = Arc::new(InMemoryStore::new());
+        let observing = ObservingTerminalStore::new(Arc::clone(&base), PathBuf::from("."));
+
+        assert_eq!(observing.get_asset_cache("asset_01")?, None);
+        let initial = AssetCacheRecord {
+            asset_id: "asset_01".to_owned(),
+            source_url: "https://example.com/v1.bin".to_owned(),
+            sha256: sha256_hex(b"v1"),
+            size_bytes: 128,
+            cache_path: ".siftrun/cache/v1.bin".to_owned(),
+            created_at_ms: 1_000,
+            last_used_at_ms: 1_000,
+        };
+        observing.upsert_asset_cache(&initial)?;
+        assert_eq!(
+            observing.get_asset_cache("asset_01")?,
+            Some(initial.clone())
+        );
+        assert_eq!(base.get_asset_cache("asset_01")?, Some(initial.clone()));
+
+        let updated = AssetCacheRecord {
+            asset_id: "asset_01".to_owned(),
+            source_url: "https://example.com/v2.bin".to_owned(),
+            sha256: sha256_hex(b"v2"),
+            size_bytes: 256,
+            cache_path: ".siftrun/cache/v2.bin".to_owned(),
+            created_at_ms: 9_999,
+            last_used_at_ms: 2_500,
+        };
+        observing.upsert_asset_cache(&updated)?;
+        let fetched = observing
+            .get_asset_cache("asset_01")?
+            .ok_or("expected updated asset")?;
+        assert_eq!(fetched.created_at_ms, 1_000);
+        assert_eq!(fetched.last_used_at_ms, 2_500);
+        assert_eq!(fetched.source_url, "https://example.com/v2.bin");
+        assert_eq!(fetched.size_bytes, 256);
+
+        let invalid_cases = [
+            AssetCacheRecord {
+                asset_id: "   ".to_owned(),
+                ..initial.clone()
+            },
+            AssetCacheRecord {
+                source_url: String::new(),
+                ..initial.clone()
+            },
+            AssetCacheRecord {
+                sha256: String::new(),
+                ..initial.clone()
+            },
+            AssetCacheRecord {
+                cache_path: String::new(),
+                ..initial.clone()
+            },
+            AssetCacheRecord {
+                size_bytes: (i64::MAX as u64) + 1,
+                ..initial
+            },
+        ];
+        for invalid in invalid_cases {
+            assert_eq!(
+                observing
+                    .upsert_asset_cache(&invalid)
+                    .err()
+                    .map(|e| e.code()),
+                Some(ErrorCode::InvalidInput)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase_c_paper_store_isolation_idempotent_replace_search_and_claims_parity()
+    -> Result<(), Box<dyn Error>> {
+        let base = Arc::new(InMemoryStore::new());
+        let observing = ObservingTerminalStore::new(Arc::clone(&base), PathBuf::from("."));
+
+        let ws_a = make_workspace("ws_paper_a")?;
+        let ws_b = make_workspace("ws_paper_b")?;
+        let ws_missing = WorkspaceId::new("ws_missing")?;
+        observing.ensure_workspace(&ws_a)?;
+        observing.ensure_workspace(&ws_b)?;
+
+        let doc_missing_ws = make_doc(&ws_missing, "doc_missing", 10);
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_missing_ws, &[], &[])
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+
+        let doc_a1 = make_doc(&ws_a.workspace_id, "doc_a1", 200);
+        let chunks_v1 = vec![
+            make_chunk(
+                "doc_a1",
+                "ch_b",
+                PaperChunkKind::Equation,
+                2,
+                "Objective",
+                r"We optimize \mathcal{L}_{ce} + \lambda R(\theta).",
+            ),
+            make_chunk(
+                "doc_a1",
+                "ch_a",
+                PaperChunkKind::Section,
+                1,
+                "Introduction",
+                "Transformer attention baseline overview.",
+            ),
+            make_chunk(
+                "doc_a1",
+                "ch_stale",
+                PaperChunkKind::Table,
+                3,
+                "Old Table",
+                "Deprecated numbers that must vanish after replace.",
+            ),
+        ];
+        let claims_v1 = vec![
+            make_claim("doc_a1", "cl_2", "tab2", "Ours", "acc", 92.5, Some(0.5)),
+            make_claim("doc_a1", "cl_1", "tab1", "Base", "loss", 0.42, None),
+            make_claim("doc_a1", "cl_stale", "tab9", "Old", "f1", 50.0, Some(0.0)),
+        ];
+        observing.replace_paper_doc_and_contents(&doc_a1, &chunks_v1, &claims_v1)?;
+
+        let fetched_a1 = observing
+            .get_paper_doc(&ws_a.workspace_id, "doc_a1")?
+            .ok_or("expected doc_a1 in ws_a")?;
+        assert_eq!(fetched_a1.chunk_count, 3);
+        assert_eq!(fetched_a1.claim_count, 3);
+        assert_eq!(observing.get_paper_doc(&ws_b.workspace_id, "doc_a1")?, None);
+        assert!(observing.list_paper_docs(&ws_b.workspace_id)?.is_empty());
+
+        let cross_ws_overwrite = make_doc(&ws_b.workspace_id, "doc_a1", 999);
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&cross_ws_overwrite, &[], &[])
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        assert_eq!(
+            observing
+                .get_paper_doc(&ws_a.workspace_id, "doc_a1")?
+                .map(|d| d.imported_at_ms),
+            Some(200)
+        );
+
+        let chunks_v2 = vec![
+            make_chunk(
+                "doc_a1",
+                "ch_2b",
+                PaperChunkKind::Equation,
+                2,
+                "Regularized Loss",
+                r"Final objective minimizes \mathcal{L}_{total} with cosine schedule.",
+            ),
+            make_chunk(
+                "doc_a1",
+                "ch_2a",
+                PaperChunkKind::Equation,
+                2,
+                "Primary Loss",
+                r"Base term \mathcal{L}_{ce} over mini-batches.",
+            ),
+            make_chunk(
+                "doc_a1",
+                "ch_1",
+                PaperChunkKind::Section,
+                1,
+                "Method",
+                "Warmup learning rate and weight decay.",
+            ),
+        ];
+        let claims_v2 = vec![
+            make_claim("doc_a1", "cl_b", "tab1", "Ours", "f1", 88.1, Some(0.2)),
+            make_claim("doc_a1", "cl_a", "tab1", "Ours", "acc", 93.4, Some(0.1)),
+            make_claim("doc_a1", "cl_0", "tab1", "Base", "acc", 90.0, None),
+        ];
+        observing.replace_paper_doc_and_contents(&doc_a1, &chunks_v2, &claims_v2)?;
+
+        let doc_a2 = make_doc(&ws_a.workspace_id, "doc_a2", 300);
+        let doc_a0 = make_doc(&ws_a.workspace_id, "doc_a0", 200);
+        observing.replace_paper_doc_and_contents(
+            &doc_a2,
+            &[make_chunk(
+                "doc_a2",
+                "ch_other",
+                PaperChunkKind::Equation,
+                1,
+                "Other Paper",
+                r"Other \mathcal{L}_{ce} must stay scoped to doc_a2.",
+            )],
+            &[],
+        )?;
+        observing.replace_paper_doc_and_contents(&doc_a0, &[], &[])?;
+
+        let listed_docs = observing.list_paper_docs(&ws_a.workspace_id)?;
+        assert_eq!(
+            listed_docs
+                .iter()
+                .map(|d| d.doc_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["doc_a2", "doc_a0", "doc_a1"]
+        );
+
+        assert!(observing.list_paper_chunks("doc_a1", None, 0)?.is_empty());
+        let all_a1_chunks = observing.list_paper_chunks("doc_a1", None, 10)?;
+        assert_eq!(
+            all_a1_chunks
+                .iter()
+                .map(|c| c.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ch_1", "ch_2a", "ch_2b"]
+        );
+        let eq_chunks =
+            observing.list_paper_chunks("doc_a1", Some(PaperChunkKind::Equation), 10)?;
+        assert_eq!(
+            eq_chunks
+                .iter()
+                .map(|c| c.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ch_2a", "ch_2b"]
+        );
+        assert_eq!(observing.list_paper_chunks("doc_a1", None, 2)?.len(), 2);
+
+        assert!(
+            observing
+                .search_paper_chunks_fts("doc_a1", r"\mathcal{L}", 0)?
+                .is_empty()
+        );
+        assert!(
+            observing
+                .search_paper_chunks_fts("doc_a1", "   \t  ", 10)?
+                .is_empty()
+        );
+        let latex_hits = observing.search_paper_chunks_fts("doc_a1", r"\mathcal{L}", 10)?;
+        assert_eq!(
+            latex_hits
+                .iter()
+                .map(|c| c.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ch_2a", "ch_2b"]
+        );
+        let case_insensitive_latex_hits =
+            observing.search_paper_chunks_fts("doc_a1", r"\MATHCAL{l}_{total}", 10)?;
+        assert_eq!(
+            case_insensitive_latex_hits
+                .iter()
+                .map(|c| c.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ch_2b"]
+        );
+        let cross_field_hits =
+            observing.search_paper_chunks_fts("doc_a1", "regularized cosine", 10)?;
+        assert_eq!(
+            cross_field_hits
+                .iter()
+                .map(|c| c.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ch_2b"]
+        );
+        assert!(
+            observing
+                .search_paper_chunks_fts("doc_a1", "Deprecated", 10)?
+                .is_empty()
+        );
+
+        assert!(observing.list_paper_claims("doc_a1", 0)?.is_empty());
+        let claims = observing.list_paper_claims("doc_a1", 10)?;
+        assert_eq!(
+            claims
+                .iter()
+                .map(|c| c.claim_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cl_0", "cl_a", "cl_b"]
+        );
+        assert_eq!(observing.list_paper_claims("doc_a1", 2)?.len(), 2);
+
+        observing.update_paper_claim_status("cl_a", PaperClaimStatus::Verified)?;
+        let updated_claims = base.list_paper_claims("doc_a1", 10)?;
+        assert_eq!(updated_claims[1].status, PaperClaimStatus::Verified);
+        assert_eq!(
+            observing
+                .update_paper_claim_status("cl_stale", PaperClaimStatus::Failed)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+        assert_eq!(
+            observing
+                .update_paper_claim_status("cl_nonexistent", PaperClaimStatus::Verified)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+
+        let mismatch_chunk =
+            make_chunk("doc_wrong", "ch_bad", PaperChunkKind::Section, 1, "T", "C");
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_a1, &[mismatch_chunk], &[])
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        let nan_claim = make_claim("doc_a1", "cl_nan", "tab1", "Ours", "acc", f64::NAN, None);
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_a1, &[], &[nan_claim])
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        let neg_tol_claim = make_claim("doc_a1", "cl_neg", "tab1", "Ours", "acc", 0.9, Some(-0.01));
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_a1, &[], &[neg_tol_claim])
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+
+        let dup_tuple_claims = vec![
+            make_claim("doc_a1", "cl_dup_1", "tab1", "Ours", "acc", 91.0, None),
+            make_claim("doc_a1", "cl_dup_2", "tab1", "Ours", "acc", 92.0, None),
+        ];
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_a1, &[], &dup_tuple_claims)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::StorageFailure)
+        );
+
+        let dup_claim_id = vec![
+            make_claim("doc_a1", "cl_same", "tab1", "Ours", "acc", 91.0, None),
+            make_claim("doc_a1", "cl_same", "tab1", "Ours", "f1", 89.0, None),
+        ];
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_a1, &[], &dup_claim_id)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::StorageFailure)
+        );
+
+        let dup_chunk_id = vec![
+            make_chunk("doc_a1", "ch_same", PaperChunkKind::Section, 1, "A", "x"),
+            make_chunk("doc_a1", "ch_same", PaperChunkKind::Section, 2, "B", "y"),
+        ];
+        assert_eq!(
+            observing
+                .replace_paper_doc_and_contents(&doc_a1, &dup_chunk_id, &[])
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::StorageFailure)
+        );
+
+        assert_eq!(observing.list_paper_claims("doc_a1", 10)?.len(), 3);
+        assert_eq!(observing.list_paper_chunks("doc_a1", None, 10)?.len(), 3);
+        assert_eq!(
+            observing
+                .get_paper_doc(&ws_a.workspace_id, "doc_a1")?
+                .map(|d| (d.chunk_count, d.claim_count)),
+            Some((3, 3))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phase_c_paper_search_symbol_and_latex_parity_matches_sqlite() -> Result<(), Box<dyn Error>> {
+        let base = Arc::new(InMemoryStore::new());
+        let observing = ObservingTerminalStore::new(Arc::clone(&base), PathBuf::from("."));
+        let ws = make_workspace("ws_paper_sym")?;
+        observing.ensure_workspace(&ws)?;
+
+        let doc = make_doc(&ws.workspace_id, "doc_sym", 500);
+        let chunks = vec![
+            make_chunk(
+                "doc_sym",
+                "ch_metrics",
+                PaperChunkKind::Table,
+                1,
+                "Benchmark Results",
+                "Model size +/- 0.5 and >= 95.4% accuracy with foo-bar schedule.",
+            ),
+            make_chunk(
+                "doc_sym",
+                "ch_math",
+                PaperChunkKind::Equation,
+                2,
+                "Loss Objective",
+                r"Minimize \mathcal{L}_{ce} + \lambda L_2 regularization.",
+            ),
+        ];
+        observing.replace_paper_doc_and_contents(&doc, &chunks, &[])?;
+
+        for (query, expected_ids) in [
+            ("+/-", vec!["ch_metrics"]),
+            (">=", vec!["ch_metrics"]),
+            ("%", vec!["ch_metrics"]),
+            ("+/- >=", vec!["ch_metrics"]),
+            ("95.4%", vec!["ch_metrics"]),
+            ("foo-bar", vec!["ch_metrics"]),
+            ("FOO-BAR", vec!["ch_metrics"]),
+            (r"\mathcal{L}", vec!["ch_math"]),
+            ("L_2", vec!["ch_math"]),
+            ("l_2", vec!["ch_math"]),
+        ] {
+            let hits = observing.search_paper_chunks_fts("doc_sym", query, 10)?;
+            let ids: Vec<&str> = hits.iter().map(|c| c.chunk_id.as_str()).collect();
+            assert_eq!(
+                ids, expected_ids,
+                "unexpected search hits for query {query:?}"
+            );
+        }
+
+        for blank in ["", "   \t\n", "\0", "\"\""] {
+            assert!(
+                observing
+                    .search_paper_chunks_fts("doc_sym", blank, 10)?
+                    .is_empty(),
+                "expected empty result for query {blank:?}"
+            );
+        }
+        assert!(
+            observing
+                .search_paper_chunks_fts("doc_other", "+/-", 10)?
+                .is_empty()
         );
         Ok(())
     }
