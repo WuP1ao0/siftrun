@@ -13,7 +13,7 @@ use siftrun_core::{
     ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
     ExtractedMetric, LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MAX_LOG_LIMIT,
     MetricQuery, MetricRecord, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
-    ReproBookmark, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
+    ReproBookmark, RunLineage, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
 };
 
 const MAX_PHASE_A_ITEM_LIMIT: u32 = 512;
@@ -420,6 +420,7 @@ struct StoreState {
     next_artifact_id: i64,
     bookmarks: Vec<StoredReproBookmark>,
     next_bookmark_id: i64,
+    run_lineages: BTreeMap<ExperimentId, RunLineage>,
 }
 
 pub(crate) struct InMemoryStore {
@@ -1156,6 +1157,52 @@ impl ExperimentStore for InMemoryStore {
             .into_iter()
             .map(|stored| stored.bookmark.clone())
             .collect())
+    }
+
+    fn record_run_lineage(&self, lineage: &RunLineage) -> Result<(), CoreError> {
+        lineage.validate()?;
+        let mut guard = lock_guard(&self.state);
+        if !guard.experiments.contains_key(&lineage.exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {}",
+                lineage.exp_id
+            )));
+        }
+        guard
+            .run_lineages
+            .insert(lineage.exp_id.clone(), lineage.clone());
+        Ok(())
+    }
+
+    fn get_run_lineage(&self, exp_id: &ExperimentId) -> Result<Option<RunLineage>, CoreError> {
+        let guard = lock_guard(&self.state);
+        Ok(guard.run_lineages.get(exp_id).cloned())
+    }
+
+    fn list_queued_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = lock_guard(&self.state);
+        let mut items: Vec<ExperimentRecord> = guard
+            .experiments
+            .values()
+            .filter(|rec| {
+                &rec.workspace_id == workspace_id && rec.status == ExperimentStatus::Queued
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.exp_id.cmp(&right.exp_id))
+        });
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(items)
     }
 }
 
@@ -1921,6 +1968,22 @@ impl ExperimentStore for ObservingTerminalStore {
 
     fn workspace_counts(&self, workspace_id: &WorkspaceId) -> Result<StatusCounts, CoreError> {
         self.inner.workspace_counts(workspace_id)
+    }
+
+    fn record_run_lineage(&self, lineage: &RunLineage) -> Result<(), CoreError> {
+        self.inner.record_run_lineage(lineage)
+    }
+
+    fn get_run_lineage(&self, exp_id: &ExperimentId) -> Result<Option<RunLineage>, CoreError> {
+        self.inner.get_run_lineage(exp_id)
+    }
+
+    fn list_queued_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentRecord>, CoreError> {
+        self.inner.list_queued_experiments(workspace_id, limit)
     }
 }
 
