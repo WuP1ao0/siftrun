@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use siftrun_core::{
     ArtifactChangeKind, BriefArtifact, BriefFailure, BriefRun, CoreError, ExperimentBrief,
-    ExperimentStatus, ExperimentStore, MAX_LOG_LIMIT, MetricQuery, MetricRecord, ReproBrief,
-    WorkspaceId, shrink_repro_brief_to_budget,
+    ExperimentId, ExperimentStatus, ExperimentStore, MAX_LOG_LIMIT, MetricQuery, MetricRecord,
+    ReproBrief, WorkspaceId, shrink_repro_brief_to_budget,
 };
+
+use crate::guard_driver::is_guard_failure_reason;
 
 const BRIEF_EXPERIMENT_SCAN_LIMIT: u32 = 64;
 const BRIEF_ARTIFACT_SCAN_LIMIT: u32 = 32;
@@ -240,10 +242,12 @@ fn select_open_failures(
     }
     let mut failures = Vec::with_capacity(BRIEF_MAX_OPEN_FAILURES);
     for experiment in experiments {
-        if !matches!(
+        let is_standard_failure = matches!(
             experiment.status,
             ExperimentStatus::Failed | ExperimentStatus::TimedOut | ExperimentStatus::Orphaned
-        ) {
+        );
+        let is_cancelled = experiment.status == ExperimentStatus::Cancelled;
+        if !is_standard_failure && !is_cancelled {
             continue;
         }
         if latest_succeeded_ts
@@ -252,7 +256,15 @@ fn select_open_failures(
         {
             continue;
         }
-        let reason_code = failure_reason_code(store, experiment)?;
+        let reason_code = if is_standard_failure {
+            failure_reason_code(store, experiment)?
+        } else {
+            let Some(guard_reason) = guard_failure_reason_for_cancelled(store, &experiment.exp_id)?
+            else {
+                continue;
+            };
+            guard_reason
+        };
         failures.push(BriefFailure {
             exp_id: experiment.exp_id.clone(),
             name: experiment.name.clone(),
@@ -263,6 +275,20 @@ fn select_open_failures(
         }
     }
     Ok(failures)
+}
+
+fn guard_failure_reason_for_cancelled(
+    store: &dyn ExperimentStore,
+    exp_id: &ExperimentId,
+) -> Result<Option<String>, CoreError> {
+    let events = store.list_experiment_events(exp_id)?;
+    for event in events.iter().rev() {
+        let reason = event.reason.trim();
+        if is_guard_failure_reason(reason) {
+            return Ok(Some(reason.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn failure_reason_code(

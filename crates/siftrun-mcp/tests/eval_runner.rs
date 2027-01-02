@@ -162,6 +162,7 @@ fn evaluate_ground_truth(
             artifact_ref: Some(ArtifactRef::new(format!("eval/{}.raw.log", case.case_id))?),
             artifacts: Vec::new(),
             compare: None,
+            guard_verdict: None,
         };
         let bounded = ResponseEnvelope::ok(
             "log_and_metrics",

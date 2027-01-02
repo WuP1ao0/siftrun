@@ -87,6 +87,9 @@ impl SiftrunMcpServer {
                 if let Err(err) = validate_wait_secs(input.wait_secs) {
                     return Ok(bounded_error_response(TOOL_EXP_SUBMIT, request_id, err));
                 }
+                if let Err(err) = input.validate() {
+                    return Ok(bounded_error_response(TOOL_EXP_SUBMIT, request_id, err));
+                }
                 let envelope = self.runtime.submit_experiment(request_id, input).await;
                 Ok(envelope_to_call_response(envelope))
             }

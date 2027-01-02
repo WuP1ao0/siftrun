@@ -221,6 +221,7 @@ fn sample_submit_input(name: &str) -> ExpSubmitInput {
         idempotency_key: None,
         wait_secs: None,
         capture_artifacts: None,
+        guard: None,
     }
 }
 

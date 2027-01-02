@@ -898,6 +898,7 @@ mod tests {
                 }],
                 artifact_ref: Some(artifact_ref.clone()),
             }),
+            guard_verdict: None,
         };
 
         let s1 = data.shrink_step().ok_or("step 1 external_runs")?;

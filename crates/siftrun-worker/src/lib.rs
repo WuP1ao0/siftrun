@@ -5,6 +5,7 @@ pub mod config;
 mod dedup;
 mod framing;
 pub mod gpu_lease;
+mod guard_driver;
 pub mod lineage;
 pub mod runtime;
 pub mod snapshot;

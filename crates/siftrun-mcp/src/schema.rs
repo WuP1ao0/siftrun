@@ -6,9 +6,10 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use siftrun_core::{
-    CaptureArtifactsSpec, ControlAction, CoreError, ExecTargetSpec, ExpControlInput,
-    ExpSubmitInput, ExperimentId, LogAndMetricsInput, LogQueryMode, LogStream,
-    WorkspaceStatusInput,
+    CaptureArtifactsSpec, ControlAction, CoreError, DEFAULT_GUARD_NAN_PATIENCE,
+    DEFAULT_GUARD_PATIENCE_STEPS, DEFAULT_GUARD_PLATEAU_EPSILON, EarlyStopGuard, ExecTargetSpec,
+    ExpControlInput, ExpSubmitInput, ExperimentId, GuardGoal, LogAndMetricsInput, LogQueryMode,
+    LogStream, WorkspaceStatusInput,
 };
 
 use crate::McpAppError;
@@ -17,23 +18,21 @@ pub const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 pub const TOOL_EXP_SUBMIT: &str = "exp_submit";
 pub const TOOL_EXP_CONTROL: &str = "exp_control";
 pub const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
-pub const MAX_TOOLS_LIST_BYTES: usize = 4900;
+pub const MAX_TOOLS_LIST_BYTES: usize = 5200;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
     #[serde(default)]
-    #[schemars(description = "Recent runs (default 5, 1..=20).")]
+    #[schemars(description = "Recent runs (1..=20, def 5).")]
     pub recent_limit: Option<u32>,
     #[serde(default)]
-    #[schemars(
-        description = "Include cached Python/PyTorch/CUDA env snapshot once (default false)."
-    )]
+    #[schemars(description = "Include cached Python/PyTorch/CUDA env snapshot once.")]
     pub include_runtime_env: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Include bounded artifact tree (default false).")]
+    #[schemars(description = "Include artifact tree.")]
     pub include_artifacts_tree: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Include <=800B compaction brief (default false).")]
+    #[schemars(description = "Include <=800B compaction brief.")]
     pub include_repro_brief: Option<bool>,
 }
 
@@ -52,10 +51,10 @@ impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
 #[schemars(inline)]
 pub struct CaptureArtifactsArgs {
     #[serde(default)]
-    #[schemars(description = "Glob filters (default all files).")]
+    #[schemars(description = "Glob filters.")]
     pub globs: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Max inline entries (1..=20000).")]
+    #[schemars(description = "Max entries (1..=20000).")]
     pub max_entries: Option<u32>,
 }
 
@@ -68,6 +67,58 @@ impl From<CaptureArtifactsArgs> for CaptureArtifactsSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum GuardGoalArgs {
+    Min,
+    Max,
+}
+
+impl From<GuardGoalArgs> for GuardGoal {
+    fn from(args: GuardGoalArgs) -> Self {
+        match args {
+            GuardGoalArgs::Min => Self::Min,
+            GuardGoalArgs::Max => Self::Max,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct EarlyStopGuardArgs {
+    #[schemars(description = "Metric name to monitor.")]
+    pub target_metric: String,
+    #[schemars(description = "Goal: min or max.")]
+    pub goal: GuardGoalArgs,
+    #[schemars(description = "Target threshold value.")]
+    pub threshold: f64,
+    #[serde(default)]
+    #[schemars(description = "Plateau steps (def 10).")]
+    pub patience_steps: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Min plateau delta (def 1e-4).")]
+    pub plateau_epsilon: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "NaN/Inf streak cap (def 5).")]
+    pub nan_patience: Option<u32>,
+}
+
+impl From<EarlyStopGuardArgs> for EarlyStopGuard {
+    fn from(args: EarlyStopGuardArgs) -> Self {
+        Self {
+            target_metric: args.target_metric,
+            goal: args.goal.into(),
+            threshold: args.threshold,
+            patience_steps: args.patience_steps.unwrap_or(DEFAULT_GUARD_PATIENCE_STEPS),
+            plateau_epsilon: args
+                .plateau_epsilon
+                .unwrap_or(DEFAULT_GUARD_PLATEAU_EPSILON),
+            nan_patience: args.nan_patience.unwrap_or(DEFAULT_GUARD_NAN_PATIENCE),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[schemars(inline)]
@@ -75,7 +126,7 @@ pub enum ExecTargetSpecArgs {
     #[default]
     Local,
     Ssh {
-        #[schemars(description = "siftrun.toml SSH profile.")]
+        #[schemars(description = "SSH profile name.")]
         profile: String,
     },
 }
@@ -91,34 +142,37 @@ impl From<ExecTargetSpecArgs> for ExecTargetSpec {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExpSubmitArgs {
-    #[schemars(description = "Run name (1..=128 chars).")]
+    #[schemars(description = "Run name (1..=128).")]
     pub name: String,
     #[schemars(description = "Argv array (no shell).")]
     pub command: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Relative cwd under workspace.")]
+    #[schemars(description = "Relative cwd.")]
     pub cwd_rel: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Extra env (<=32, <=1024B ea).")]
+    #[schemars(description = "Extra env (<=32, <=1KB ea).")]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     #[schemars(description = "Target (default local) or ssh profile.")]
     pub target: ExecTargetSpecArgs,
     #[serde(default)]
-    #[schemars(description = "Timeout sec (def 1800, 1..=86400).")]
+    #[schemars(description = "Timeout sec (1..=86400).")]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
-    #[schemars(description = "Pre-submit audit (default true).")]
+    #[schemars(description = "Pre-submit audit.")]
     pub run_audit: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Dedup key for existing run.")]
+    #[schemars(description = "Dedup key.")]
     pub idempotency_key: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Bounded wait sec (0..=60; wait_secs<=45 safe) for inline summary.")]
+    #[schemars(description = "Wait sec (0..=60, wait_secs<=45 safe) inline summary.")]
     pub wait_secs: Option<u64>,
     #[serde(default)]
-    #[schemars(description = "Artifact capture spec (globs/max_entries).")]
+    #[schemars(description = "Artifact capture spec.")]
     pub capture_artifacts: Option<CaptureArtifactsArgs>,
+    #[serde(default)]
+    #[schemars(description = "Early-stop guard config.")]
+    pub guard: Option<EarlyStopGuardArgs>,
 }
 
 impl From<ExpSubmitArgs> for ExpSubmitInput {
@@ -134,6 +188,7 @@ impl From<ExpSubmitArgs> for ExpSubmitInput {
             idempotency_key: args.idempotency_key,
             wait_secs: args.wait_secs,
             capture_artifacts: args.capture_artifacts.map(Into::into),
+            guard: args.guard.map(Into::into),
         }
     }
 }
@@ -171,7 +226,7 @@ pub struct ExpControlArgs {
     pub reason: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Wait sec (0..=60; wait_secs<=45 safe) on status/retry; terminal/cancel inline summary."
+        description = "Wait sec (0..=60, wait_secs<=45 safe); terminal/cancel inline summary."
     )]
     pub wait_secs: Option<u64>,
 }
@@ -254,13 +309,13 @@ pub struct LogAndMetricsArgs {
     #[schemars(description = "Opaque next_cursor.")]
     pub cursor: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Max items (default 20, max 100).")]
+    #[schemars(description = "Max items (def 20, max 100).")]
     pub limit: Option<u32>,
     #[serde(default)]
-    #[schemars(description = "Peer exp IDs to compare (2..=8 total).")]
+    #[schemars(description = "Peer exp IDs (2..=8 total).")]
     pub compare_exp_ids: Option<Vec<String>>,
     #[serde(default)]
-    #[schemars(description = "Rel paths to tfevents/wandb runs (<=4).")]
+    #[schemars(description = "Rel tfevents/wandb paths (<=4).")]
     pub external_runs: Option<Vec<String>>,
 }
 
@@ -300,7 +355,7 @@ pub fn compact_tool_schema(schema: &mut JsonObject) {
     }
     if matches!(
         schema.get("format").and_then(serde_json::Value::as_str),
-        Some("uint32" | "uint64")
+        Some("uint32" | "uint64" | "double")
     ) {
         schema.remove("format");
     }
@@ -350,7 +405,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let workspace_status_tool = Tool::new(
         TOOL_WORKSPACE_STATUS,
-        "Workspace health, schema versions, run counts, auditor status, recent runs; include_runtime_env/include_artifacts_tree optional.",
+        "Workspace health, counts, auditor, recent runs; include_runtime_env/artifacts_tree/repro_brief opt.",
         workspace_status_schema,
     )
     .with_annotations(
@@ -363,7 +418,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_submit_tool = Tool::new(
         TOOL_EXP_SUBMIT,
-        "Submit local/SSH run; wait_secs<=45 for inline summary; unchanged audits omitted.",
+        "Submit local/SSH run; wait_secs<=45 inline summary; optional guard.",
         exp_submit_schema,
     )
     .with_annotations(
@@ -376,7 +431,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_control_tool = Tool::new(
         TOOL_EXP_CONTROL,
-        "Status, cancel, retry (wait_secs<=45; unchanged audits omitted), recover orphans.",
+        "Status/cancel/retry (wait_secs<=45), recover orphans.",
         exp_control_schema,
     )
     .with_annotations(
@@ -389,7 +444,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let log_and_metrics_tool = Tool::new(
         TOOL_LOG_AND_METRICS,
-        "Query logs/metrics/artifacts/compare (<=4KB). Use mode=\"summary\" first for tracebacks + latest metrics.",
+        "Query logs/metrics/artifacts/compare (<=4KB); start with mode=\"summary\".",
         log_and_metrics_schema,
     )
     .with_annotations(
@@ -671,6 +726,37 @@ mod tests {
                 .and_then(Value::as_array)
                 .is_some_and(|types| types.contains(&json!("integer")))
         );
+        let guard_prop = &exp_submit.input_schema["properties"]["guard"];
+        let guard_desc = guard_prop
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("guard missing description")?;
+        assert!(guard_desc.len() <= 35);
+        let guard_props = guard_prop
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or("guard missing inline properties")?;
+        for field_name in [
+            "target_metric",
+            "goal",
+            "threshold",
+            "patience_steps",
+            "plateau_epsilon",
+            "nan_patience",
+        ] {
+            let prop = guard_props
+                .get(field_name)
+                .ok_or_else(|| format!("guard missing property {field_name}"))?;
+            let desc = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("guard.{field_name} missing description"))?;
+            assert!(
+                desc.len() <= 35,
+                "guard.{field_name} description exceeded 35 chars: {desc}"
+            );
+        }
+        assert_eq!(guard_props["goal"]["enum"], json!(["min", "max"]));
         let submit_required = exp_submit
             .input_schema
             .get("required")
@@ -680,10 +766,11 @@ mod tests {
         assert!(submit_required.contains(&json!("command")));
         assert!(!submit_required.contains(&json!("target")));
         assert!(!submit_required.contains(&json!("wait_secs")));
+        assert!(!submit_required.contains(&json!("guard")));
         assert_eq!(submit_required.len(), 2);
 
         let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
-        assert_eq!(serialized.len(), 4605);
+        assert_eq!(serialized.len(), 4921);
         assert!(
             serialized.len() <= MAX_TOOLS_LIST_BYTES,
             "tools/list serialized bytes {} exceeded limit {}",
@@ -841,6 +928,7 @@ mod tests {
                 globs: vec![String::new()],
                 max_entries: None,
             }),
+            guard: None,
         });
         assert!(invalid_capture_input.validate().is_err());
         let invalid_capture_zero = ExpSubmitInput::from(ExpSubmitArgs {
@@ -857,6 +945,7 @@ mod tests {
                 globs: Vec::new(),
                 max_entries: Some(0),
             }),
+            guard: None,
         });
         assert!(invalid_capture_zero.validate().is_err());
 
@@ -902,6 +991,67 @@ mod tests {
         let local_input = ExpSubmitInput::from(submit_with_wait);
         assert!(matches!(local_input.target, ExecTargetSpec::Local));
         assert_eq!(local_input.wait_secs, Some(15));
+        assert!(local_input.guard.is_none());
+
+        let submit_with_guard: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "train_guard",
+            "command": ["python", "train.py"],
+            "guard": {
+                "target_metric": "total_loss",
+                "goal": "min",
+                "threshold": 0.25
+            }
+        }))?;
+        let guard_input = ExpSubmitInput::from(submit_with_guard);
+        guard_input.validate()?;
+        let guard = guard_input.guard.ok_or("missing converted guard")?;
+        assert_eq!(guard.target_metric, "total_loss");
+        assert_eq!(guard.goal, GuardGoal::Min);
+        assert!((guard.threshold - 0.25).abs() < f64::EPSILON);
+        assert_eq!(guard.patience_steps, DEFAULT_GUARD_PATIENCE_STEPS);
+        assert!((guard.plateau_epsilon - DEFAULT_GUARD_PLATEAU_EPSILON).abs() < f64::EPSILON);
+        assert_eq!(guard.nan_patience, DEFAULT_GUARD_NAN_PATIENCE);
+
+        let submit_custom_guard: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "train_guard_max",
+            "command": ["python", "train.py"],
+            "guard": {
+                "target_metric": "val_acc",
+                "goal": "max",
+                "threshold": 0.92,
+                "patience_steps": 6,
+                "plateau_epsilon": 0.001,
+                "nan_patience": 3
+            }
+        }))?;
+        let custom_input = ExpSubmitInput::from(submit_custom_guard);
+        custom_input.validate()?;
+        let custom_guard = custom_input.guard.ok_or("missing custom guard")?;
+        assert_eq!(custom_guard.goal, GuardGoal::Max);
+        assert_eq!(custom_guard.patience_steps, 6);
+        assert_eq!(custom_guard.nan_patience, 3);
+
+        let invalid_goal = serde_json::from_value::<ExpSubmitArgs>(json!({
+            "name": "bad_goal",
+            "command": ["python", "train.py"],
+            "guard": {
+                "target_metric": "loss",
+                "goal": "avg",
+                "threshold": 0.1
+            }
+        }));
+        assert!(invalid_goal.is_err());
+
+        let invalid_guard_args: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "bad_guard",
+            "command": ["python", "train.py"],
+            "guard": {
+                "target_metric": "   ",
+                "goal": "min",
+                "threshold": 0.1
+            }
+        }))?;
+        assert!(ExpSubmitInput::from(invalid_guard_args).validate().is_err());
 
         let control: ExpControlArgs = serde_json::from_value(json!({
             "action": "recover_orphans"
