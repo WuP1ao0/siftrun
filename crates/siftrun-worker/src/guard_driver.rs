@@ -317,6 +317,7 @@ mod tests {
             patience_steps: 10,
             plateau_epsilon: 1e-4,
             nan_patience: 5,
+            min_warmup_steps: None,
         };
         let mut evaluator = StreamingGuardEvaluator::new(guard);
         let chunk1 = vec![ExtractedMetric::from_f64(

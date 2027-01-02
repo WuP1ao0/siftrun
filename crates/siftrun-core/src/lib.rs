@@ -13,6 +13,7 @@ pub mod hash;
 pub mod ids;
 pub mod lineage;
 pub mod log;
+pub mod paper;
 pub mod status;
 pub mod store;
 pub mod tools;
@@ -29,16 +30,19 @@ pub use brief::{
     BriefArtifact, BriefClaim, BriefFailure, BriefRun, ReproBrief, shrink_repro_brief_to_budget,
 };
 pub use clock::{Clock, SystemClock};
-pub use config::{SshProfileConfig, WorkspaceConfig};
+pub use config::{SlurmProfileConfig, SshProfileConfig, WorkspaceConfig};
 pub use constants::{
-    AUDIT_SUMMARY_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION, DEFAULT_LOG_LIMIT, DEFAULT_RECENT_LIMIT,
-    DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, GPU_LEASE_TTL_MS, MAX_ARTIFACT_DELTA_ENTRIES,
-    MAX_ARTIFACT_EXCERPT_BYTES, MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE, MAX_ENV_ENTRIES,
-    MAX_ENV_ENTRY_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES, MAX_EXTERNAL_RUN_BYTES,
-    MAX_GIT_OUTPUT_BYTES, MAX_GPU_PROBE_BYTES, MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS_COUNT,
-    MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN, MAX_REASON_LEN, MAX_RECENT_LIMIT,
-    MAX_REPRO_BRIEF_BYTES, MAX_SNAPSHOT_FILE_BYTES, MAX_TIMEOUT_SECS, MAX_WAIT_SECS,
-    MAX_WORKSPACE_WALK_DEPTH, MAX_WORKSPACE_WALK_ENTRIES, SAFE_RPC_WAIT_SECS,
+    AUDIT_SUMMARY_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION, DEFAULT_BOOTSTRAP_TIMEOUT_SECS,
+    DEFAULT_LOG_LIMIT, DEFAULT_PREFETCH_TIMEOUT_SECS, DEFAULT_RECENT_LIMIT, DEFAULT_TIMEOUT_SECS,
+    ENVELOPE_VERSION, GPU_LEASE_TTL_MS, MAX_ARTIFACT_DELTA_ENTRIES, MAX_ARTIFACT_EXCERPT_BYTES,
+    MAX_ARTIFACT_REF_LEN, MAX_ASSET_COPY_BYTES, MAX_AUDIT_FINDINGS_INLINE, MAX_CONTAINER_MOUNTS,
+    MAX_ENV_ENTRIES, MAX_ENV_ENTRY_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES,
+    MAX_EXTERNAL_RUN_BYTES, MAX_GIT_OUTPUT_BYTES, MAX_GPU_PROBE_BYTES, MAX_HYPERPARAM_VALUE_BYTES,
+    MAX_HYPERPARAMS_COUNT, MAX_ID_LEN, MAX_INSTALL_STDOUT_BYTES, MAX_LOG_LIMIT, MAX_NAME_LEN,
+    MAX_PAPER_ARCHIVE_BYTES, MAX_PAPER_CHUNK_EXCERPT_BYTES, MAX_PAPER_CLAIMS_PER_DOC,
+    MAX_PAPER_INPUT_DEPTH, MAX_PAPER_SECTION_BYTES, MAX_REASON_LEN, MAX_RECENT_LIMIT,
+    MAX_REPRO_BRIEF_BYTES, MAX_SLURM_EXTRA_ARGS, MAX_SNAPSHOT_FILE_BYTES, MAX_TIMEOUT_SECS,
+    MAX_WAIT_SECS, MAX_WORKSPACE_WALK_DEPTH, MAX_WORKSPACE_WALK_ENTRIES, SAFE_RPC_WAIT_SECS,
     SQLITE_SCHEMA_VERSION,
 };
 pub use envelope::{
@@ -47,8 +51,8 @@ pub use envelope::{
 };
 pub use error::{CoreError, ErrorCode, StructuredError};
 pub use exec::{
-    CancelFuture, CancelToken, CommandExecutor, ExecOutcome, ExecRequest, ExecTargetKind,
-    ExecTargetSpec, ExecTermination, LogStream, LogStreamSink,
+    CancelFuture, CancelToken, CommandExecutor, ContainerRuntime, ExecOutcome, ExecRequest,
+    ExecTargetKind, ExecTargetSpec, ExecTermination, LogStream, LogStreamSink,
 };
 pub use gpu::{
     GpuDevice, GpuInventory, GpuLeaseView, GpuPolicy, GpuProbe, QueueSnapshot, QueuedRunView,
@@ -56,7 +60,7 @@ pub use gpu::{
 pub use guard::{
     DEFAULT_GUARD_NAN_PATIENCE, DEFAULT_GUARD_PATIENCE_STEPS, DEFAULT_GUARD_PLATEAU_EPSILON,
     EarlyStopGuard, GUARD_PLATEAU_MIN_WARMUP_STEPS, GuardDecision, GuardGoal, GuardState,
-    GuardTrigger, GuardVerdict, evaluate_guard,
+    GuardTrigger, GuardVerdict, evaluate_guard, is_reserved_guard_reason,
 };
 pub use hash::{
     Sha256, canonical_command_fingerprint, canonical_env_fingerprint, crc32c, extract_hyperparams,
@@ -74,6 +78,13 @@ pub use lineage::{
 pub use log::{
     CompressionStats, ExtractedMetric, LogLineView, LogProcessor, MetricPointView,
     MetricSpecialValue, ProcessedLogChunk,
+};
+pub use paper::{
+    AssetCacheRecord, AssetMapping, AssetMappingMode, ClaimVerdict, EnvBootstrapAction,
+    EnvBootstrapResult, EnvManagerKind, EnvMode, InstallPlan, PaperChunkKind, PaperChunkRecord,
+    PaperClaimRecord, PaperClaimStatus, PaperDocRecord, PaperSearchHit, PaperSectionView,
+    PaperSourceKind, PaperSpecData, PaperSpecInput, PaperSpecMode, PaperTableView,
+    validate_arxiv_id, validate_asset_url,
 };
 pub use status::{ExperimentStatus, StatusCounts};
 pub use store::{
@@ -952,6 +963,7 @@ mod tests {
             patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
             plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
             nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+            min_warmup_steps: None,
         };
         let mut input = ExpSubmitInput {
             name: "guarded_run".to_owned(),

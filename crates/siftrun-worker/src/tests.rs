@@ -20863,6 +20863,7 @@ fn streaming_guard_target_reached_live_subprocess_succeeds_early_and_reaps_child
             patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
             plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
             nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+            min_warmup_steps: None,
         };
         let started = std::time::Instant::now();
         let submit_env = runtime
@@ -21027,6 +21028,7 @@ fn streaming_guard_non_finite_live_subprocess_cancels_surfaces_brief_and_retry_i
             patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
             plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
             nan_patience: 3,
+            min_warmup_steps: None,
         };
         let started = std::time::Instant::now();
         let submit_env = runtime
@@ -21162,6 +21164,7 @@ fn streaming_guard_plateau_live_subprocess_cancels_early_and_surfaces_in_brief()
             patience_steps: 5,
             plateau_epsilon: 1e-4,
             nan_patience: 5,
+            min_warmup_steps: None,
         };
         let started = std::time::Instant::now();
         let submit_env = runtime
@@ -21317,6 +21320,7 @@ fn streaming_guard_concurrent_cancel_race_settles_without_panic_or_fsm_error()
             patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
             plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
             nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+            min_warmup_steps: None,
         };
 
         let sub_env = runtime
@@ -21518,6 +21522,7 @@ fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<
                 patience_steps: 10,
                 plateau_epsilon: 1e-4,
                 nan_patience: 5,
+                min_warmup_steps: None,
             },
             EarlyStopGuard {
                 target_metric: "loss".to_owned(),
@@ -21526,6 +21531,7 @@ fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<
                 patience_steps: 10,
                 plateau_epsilon: 1e-4,
                 nan_patience: 5,
+                min_warmup_steps: None,
             },
             EarlyStopGuard {
                 target_metric: "   ".to_owned(),
@@ -21534,6 +21540,7 @@ fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<
                 patience_steps: 10,
                 plateau_epsilon: 1e-4,
                 nan_patience: 5,
+                min_warmup_steps: None,
             },
             EarlyStopGuard {
                 target_metric: "loss".to_owned(),
@@ -21542,6 +21549,7 @@ fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<
                 patience_steps: 0,
                 plateau_epsilon: 1e-4,
                 nan_patience: 5,
+                min_warmup_steps: None,
             },
             EarlyStopGuard {
                 target_metric: "loss".to_owned(),
@@ -21550,6 +21558,7 @@ fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<
                 patience_steps: 10,
                 plateau_epsilon: -0.01,
                 nan_patience: 5,
+                min_warmup_steps: None,
             },
             EarlyStopGuard {
                 target_metric: "loss".to_owned(),
@@ -21558,6 +21567,7 @@ fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<
                 patience_steps: 10,
                 plateau_epsilon: 1e-4,
                 nan_patience: 0,
+                min_warmup_steps: None,
             },
         ];
 
@@ -21731,6 +21741,7 @@ fn streaming_guard_verdict_reconstructs_after_restart_and_observing_store_delega
             patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
             plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
             nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+            min_warmup_steps: None,
         };
         let mut input = sample_submit_input("restart_guard_run", None);
         input.run_audit = Some(false);

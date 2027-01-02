@@ -417,7 +417,7 @@ mod tests {
         let ws = TempWorkspace::new("bad_version")?;
         std::fs::write(
             ws.path().join("siftrun.toml"),
-            "config_version = 2\nworkspace_id = \"lab\"\n",
+            "config_version = 99\nworkspace_id = \"lab\"\n",
         )?;
         assert!(load_workspace(ws.path(), None).is_err());
 

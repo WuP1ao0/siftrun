@@ -7144,6 +7144,7 @@ fn phase_b_experiment_guard_sqlite_and_in_memory_parity_lock() -> Result<(), Box
         patience_steps: 10,
         plateau_epsilon: 1e-4,
         nan_patience: 5,
+        min_warmup_steps: None,
     };
     sqlite_store.set_experiment_guard(&exp_id, Some(&min_guard))?;
     memory_store.set_experiment_guard(&exp_id, Some(&min_guard))?;
@@ -7163,6 +7164,7 @@ fn phase_b_experiment_guard_sqlite_and_in_memory_parity_lock() -> Result<(), Box
         patience_steps: 8,
         plateau_epsilon: 1e-3,
         nan_patience: 3,
+        min_warmup_steps: None,
     };
     sqlite_store.set_experiment_guard(&exp_id, Some(&max_guard))?;
     memory_store.set_experiment_guard(&exp_id, Some(&max_guard))?;
