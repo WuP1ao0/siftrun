@@ -11,16 +11,20 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hos
 use russh::{ChannelMsg, Disconnect, Sig};
 use siftrun_core::{
     CancelToken, CommandExecutor, CoreError, ExecOutcome, ExecRequest, ExecTargetKind,
-    ExecTargetSpec, ExecTermination, LogStream, LogStreamSink, SshProfileConfig,
-    validate_timeout_secs,
+    ExecTargetSpec, ExecTermination, LogStream, LogStreamSink, MAX_TIMEOUT_SECS,
+    SlurmProfileConfig, SshProfileConfig, validate_timeout_secs,
 };
 
 use crate::local::{CancelWatch, DEFAULT_STREAM_ENV};
 use crate::posix::build_remote_exec_command;
+use crate::slurm::{
+    DEFAULT_SLURM_RPC_TIMEOUT, MAX_SLURM_RPC_BYTES, RemoteCmdOutput, SlurmCommandRunner,
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCONNECT_GRACE_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOTE_TERM_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_BOUNDED_DURATION: Duration = Duration::from_secs(MAX_TIMEOUT_SECS);
 const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 const MAX_EXIT_SIGNAL_NAME_BYTES: usize = 32;
 const MAX_EXIT_SIGNAL_ERROR_BYTES: usize = 160;
@@ -115,12 +119,12 @@ impl SshExecutor {
     }
 
     pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
-        self.connect_timeout = connect_timeout;
+        self.connect_timeout = connect_timeout.min(MAX_BOUNDED_DURATION);
         self
     }
 
     pub fn with_term_grace_timeout(mut self, grace: Duration) -> Self {
-        self.term_grace_timeout = grace;
+        self.term_grace_timeout = grace.min(MAX_BOUNDED_DURATION);
         self
     }
 
@@ -416,16 +420,70 @@ pub fn format_ssh_exit_signal_line(sig: &Sig, core_dumped: bool, error_message: 
     line
 }
 
+enum ChannelOutputConsumer<'a> {
+    Sink(&'a Arc<dyn LogStreamSink>),
+    BoundedCapture {
+        stdout: &'a mut Vec<u8>,
+        stderr: &'a mut Vec<u8>,
+        max_bytes: usize,
+        stdout_truncated: &'a mut bool,
+        stderr_truncated: &'a mut bool,
+    },
+}
+
+impl ChannelOutputConsumer<'_> {
+    fn push(&mut self, stream: LogStream, bytes: &[u8]) {
+        match self {
+            Self::Sink(sink) => sink.on_chunk(stream, bytes),
+            Self::BoundedCapture {
+                stdout,
+                stderr,
+                max_bytes,
+                stdout_truncated,
+                stderr_truncated,
+            } => {
+                let (buf, truncated) = match stream {
+                    LogStream::Stdout => (stdout, stdout_truncated),
+                    LogStream::Stderr => (stderr, stderr_truncated),
+                };
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = remaining.min(bytes.len());
+                    buf.extend_from_slice(&bytes[..take]);
+                }
+                if bytes.len() > remaining {
+                    **truncated = true;
+                }
+            }
+        }
+    }
+}
+
+fn bounded_tokio_deadline(
+    now: tokio::time::Instant,
+    duration: Duration,
+    fallback: Duration,
+) -> tokio::time::Instant {
+    let clamped = duration.min(MAX_BOUNDED_DURATION);
+    now.checked_add(clamped)
+        .or_else(|| now.checked_add(fallback))
+        .unwrap_or(now)
+}
+
 async fn terminate_remote_channel(
     channel: &mut russh::Channel<russh::client::Msg>,
     session: &mut russh::client::Handle<SshClientHandler>,
-    sink: &Arc<dyn LogStreamSink>,
+    consumer: &mut ChannelOutputConsumer<'_>,
     grace: Duration,
     disconnect_reason: &'static str,
 ) {
     let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.signal(Sig::TERM)).await;
 
-    let grace_deadline = tokio::time::Instant::now() + grace;
+    let grace_deadline = bounded_tokio_deadline(
+        tokio::time::Instant::now(),
+        grace,
+        REMOTE_TERM_GRACE_TIMEOUT,
+    );
     let mut remote_exited = false;
     loop {
         let now = tokio::time::Instant::now();
@@ -435,11 +493,11 @@ async fn terminate_remote_channel(
         let remaining = grace_deadline.saturating_duration_since(now);
         match tokio::time::timeout(remaining, channel.wait()).await {
             Ok(Some(ChannelMsg::Data { data })) => {
-                sink.on_chunk(LogStream::Stdout, data.as_ref());
+                consumer.push(LogStream::Stdout, data.as_ref());
             }
             Ok(Some(ChannelMsg::ExtendedData { data, ext })) => {
                 if ext == SSH_EXTENDED_DATA_STDERR {
-                    sink.on_chunk(LogStream::Stderr, data.as_ref());
+                    consumer.push(LogStream::Stderr, data.as_ref());
                 }
             }
             Ok(Some(
@@ -466,6 +524,463 @@ async fn terminate_remote_channel(
         session.disconnect(Disconnect::ByApplication, disconnect_reason, "en"),
     )
     .await;
+}
+
+enum OpenChannelOutcome {
+    Opened {
+        session: russh::client::Handle<SshClientHandler>,
+        channel: russh::Channel<russh::client::Msg>,
+    },
+    Cancelled,
+    TimedOut,
+}
+
+struct SshExecOpenParams<'a> {
+    profile_name: &'a str,
+    profile: &'a SshProfileConfig,
+    verifier: &'a Arc<dyn HostKeyVerifier>,
+    connect_timeout: Duration,
+    inactivity_timeout: Duration,
+    remote_command: String,
+    total_deadline: tokio::time::Instant,
+}
+
+async fn open_authenticated_exec_channel(
+    params: SshExecOpenParams<'_>,
+    cancel_watch: &mut CancelWatch,
+) -> Result<OpenChannelOutcome, CoreError> {
+    let profile_name = params.profile_name;
+    let profile = params.profile;
+    let total_deadline = params.total_deadline;
+
+    let key_path = expand_tilde_path(&profile.key_path);
+    let known_hosts_path = expand_tilde_path(&profile.known_hosts_path);
+    let secret_key = russh::keys::load_secret_key(&key_path, None).map_err(|err| {
+        CoreError::ExecutionFailure(format!(
+            "failed to load ssh private key '{}' for profile '{profile_name}': {err}",
+            key_path.display()
+        ))
+    })?;
+
+    let connect_deadline = std::cmp::min(
+        total_deadline,
+        bounded_tokio_deadline(
+            tokio::time::Instant::now(),
+            params.connect_timeout,
+            DEFAULT_CONNECT_TIMEOUT,
+        ),
+    );
+
+    let rejection_reason = Arc::new(Mutex::new(None));
+    let handler = SshClientHandler {
+        host: profile.host.clone(),
+        port: profile.port,
+        known_hosts_path,
+        verifier: Arc::clone(params.verifier),
+        rejection_reason: Arc::clone(&rejection_reason),
+    };
+
+    let mut config = russh::client::Config::default();
+    config.inactivity_timeout = Some(params.inactivity_timeout);
+    let config = Arc::new(config);
+
+    let connect_res = race_until(
+        russh::client::connect(config, (profile.host.as_str(), profile.port), handler),
+        cancel_watch,
+        connect_deadline,
+    )
+    .await;
+
+    let mut session = match connect_res {
+        RaceOutcome::Ready(Ok(handle)) => handle,
+        RaceOutcome::Ready(Err(err)) => {
+            let detail = take_rejection(&rejection_reason)
+                .map(|reason| format!("{reason} ({err})"))
+                .unwrap_or_else(|| err.to_string());
+            return Err(CoreError::ExecutionFailure(format!(
+                "ssh connect failed for profile '{profile_name}': {detail}"
+            )));
+        }
+        RaceOutcome::Cancelled => return Ok(OpenChannelOutcome::Cancelled),
+        RaceOutcome::TimedOut => return Ok(OpenChannelOutcome::TimedOut),
+    };
+
+    let rsa_hash = if secret_key.algorithm().is_rsa() {
+        match race_until(
+            session.best_supported_rsa_hash(),
+            cancel_watch,
+            total_deadline,
+        )
+        .await
+        {
+            RaceOutcome::Ready(Ok(opt)) => opt.flatten(),
+            RaceOutcome::Ready(Err(err)) => {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_GRACE_TIMEOUT,
+                    session.disconnect(Disconnect::ByApplication, "rsa negotiation failed", "en"),
+                )
+                .await;
+                return Err(CoreError::ExecutionFailure(format!(
+                    "ssh rsa hash negotiation failed: {err}"
+                )));
+            }
+            RaceOutcome::Cancelled => {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_GRACE_TIMEOUT,
+                    session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
+                )
+                .await;
+                return Ok(OpenChannelOutcome::Cancelled);
+            }
+            RaceOutcome::TimedOut => {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_GRACE_TIMEOUT,
+                    session.disconnect(Disconnect::ByApplication, "timeout", "en"),
+                )
+                .await;
+                return Ok(OpenChannelOutcome::TimedOut);
+            }
+        }
+    } else {
+        None
+    };
+
+    let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(secret_key), rsa_hash);
+    match race_until(
+        session.authenticate_publickey(&profile.user, key_with_alg),
+        cancel_watch,
+        total_deadline,
+    )
+    .await
+    {
+        RaceOutcome::Ready(Ok(auth_result)) if auth_result.success() => {}
+        RaceOutcome::Ready(Ok(_)) => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "auth rejected", "en"),
+            )
+            .await;
+            return Err(CoreError::ExecutionFailure(format!(
+                "ssh publickey authentication rejected for profile '{profile_name}'"
+            )));
+        }
+        RaceOutcome::Ready(Err(err)) => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "auth error", "en"),
+            )
+            .await;
+            return Err(CoreError::ExecutionFailure(format!(
+                "ssh authentication error for profile '{profile_name}': {err}"
+            )));
+        }
+        RaceOutcome::Cancelled => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
+            )
+            .await;
+            return Ok(OpenChannelOutcome::Cancelled);
+        }
+        RaceOutcome::TimedOut => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "timeout", "en"),
+            )
+            .await;
+            return Ok(OpenChannelOutcome::TimedOut);
+        }
+    }
+
+    let channel =
+        match race_until(session.channel_open_session(), cancel_watch, total_deadline).await {
+            RaceOutcome::Ready(Ok(ch)) => ch,
+            RaceOutcome::Ready(Err(err)) => {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_GRACE_TIMEOUT,
+                    session.disconnect(Disconnect::ByApplication, "channel open failed", "en"),
+                )
+                .await;
+                return Err(CoreError::ExecutionFailure(format!(
+                    "ssh channel open failed: {err}"
+                )));
+            }
+            RaceOutcome::Cancelled => {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_GRACE_TIMEOUT,
+                    session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
+                )
+                .await;
+                return Ok(OpenChannelOutcome::Cancelled);
+            }
+            RaceOutcome::TimedOut => {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_GRACE_TIMEOUT,
+                    session.disconnect(Disconnect::ByApplication, "timeout", "en"),
+                )
+                .await;
+                return Ok(OpenChannelOutcome::TimedOut);
+            }
+        };
+
+    match race_until(
+        channel.exec(true, params.remote_command.into_bytes()),
+        cancel_watch,
+        total_deadline,
+    )
+    .await
+    {
+        RaceOutcome::Ready(Ok(())) => {}
+        RaceOutcome::Ready(Err(err)) => {
+            let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.close()).await;
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "exec failed", "en"),
+            )
+            .await;
+            return Err(CoreError::ExecutionFailure(format!(
+                "ssh exec request failed: {err}"
+            )));
+        }
+        RaceOutcome::Cancelled => {
+            let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.close()).await;
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
+            )
+            .await;
+            return Ok(OpenChannelOutcome::Cancelled);
+        }
+        RaceOutcome::TimedOut => {
+            let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.close()).await;
+            let _ = tokio::time::timeout(
+                DISCONNECT_GRACE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "timeout", "en"),
+            )
+            .await;
+            return Ok(OpenChannelOutcome::TimedOut);
+        }
+    }
+
+    let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.eof()).await;
+    Ok(OpenChannelOutcome::Opened { session, channel })
+}
+
+pub struct SshRemoteCommandRunner {
+    verifier: Arc<dyn HostKeyVerifier>,
+    connect_timeout: Duration,
+    term_grace_timeout: Duration,
+    max_output_bytes: usize,
+}
+
+impl Default for SshRemoteCommandRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SshRemoteCommandRunner {
+    pub fn new() -> Self {
+        Self {
+            verifier: Arc::new(KnownHostsFileVerifier),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            term_grace_timeout: REMOTE_TERM_GRACE_TIMEOUT,
+            max_output_bytes: MAX_SLURM_RPC_BYTES,
+        }
+    }
+
+    pub fn with_verifier(verifier: Arc<dyn HostKeyVerifier>) -> Self {
+        Self {
+            verifier,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            term_grace_timeout: REMOTE_TERM_GRACE_TIMEOUT,
+            max_output_bytes: MAX_SLURM_RPC_BYTES,
+        }
+    }
+
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout.min(MAX_BOUNDED_DURATION);
+        self
+    }
+
+    pub fn with_term_grace_timeout(mut self, grace: Duration) -> Self {
+        self.term_grace_timeout = grace.min(MAX_BOUNDED_DURATION);
+        self
+    }
+
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes.clamp(1, MAX_SLURM_RPC_BYTES);
+        self
+    }
+
+    async fn run_remote_inner(
+        &self,
+        profile: &SlurmProfileConfig,
+        command: &str,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<RemoteCmdOutput, CoreError> {
+        validate_ssh_profile("slurm", &profile.ssh)?;
+        if command.trim().is_empty() || command.contains('\0') {
+            return Err(CoreError::InvalidInput(
+                "remote ssh command must not be empty or contain NUL bytes".to_owned(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::ExecutionFailure(
+                "ssh remote command cancelled".to_owned(),
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(CoreError::ExecutionTimeout { timeout_secs: 0 });
+        }
+
+        let bounded_timeout = timeout.min(MAX_BOUNDED_DURATION);
+        let total_deadline = bounded_tokio_deadline(
+            tokio::time::Instant::now(),
+            bounded_timeout,
+            DEFAULT_SLURM_RPC_TIMEOUT,
+        );
+        let inactivity_timeout = bounded_timeout.saturating_add(Duration::from_secs(5));
+        let mut cancel_watch = CancelWatch::new(cancel.clone());
+
+        let (mut session, mut channel) = match open_authenticated_exec_channel(
+            SshExecOpenParams {
+                profile_name: "slurm",
+                profile: &profile.ssh,
+                verifier: &self.verifier,
+                connect_timeout: self.connect_timeout,
+                inactivity_timeout,
+                remote_command: command.to_owned(),
+                total_deadline,
+            },
+            &mut cancel_watch,
+        )
+        .await?
+        {
+            OpenChannelOutcome::Opened { session, channel } => (session, channel),
+            OpenChannelOutcome::Cancelled => {
+                return Err(CoreError::ExecutionFailure(
+                    "ssh remote command cancelled".to_owned(),
+                ));
+            }
+            OpenChannelOutcome::TimedOut => {
+                return Err(CoreError::ExecutionTimeout {
+                    timeout_secs: timeout.as_secs().max(1),
+                });
+            }
+        };
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut stdout_truncated = false;
+        let mut stderr_truncated = false;
+        let mut exit_code: Option<i32> = None;
+        let mut deadline_sleep = pin!(tokio::time::sleep_until(total_deadline));
+
+        let mut consumer = ChannelOutputConsumer::BoundedCapture {
+            stdout: &mut stdout_buf,
+            stderr: &mut stderr_buf,
+            max_bytes: self.max_output_bytes,
+            stdout_truncated: &mut stdout_truncated,
+            stderr_truncated: &mut stderr_truncated,
+        };
+
+        loop {
+            let step = {
+                let mut wait_msg = pin!(channel.wait());
+                poll_fn(|cx| {
+                    if let Poll::Ready(msg) = wait_msg.as_mut().poll(cx) {
+                        return Poll::Ready(RaceOutcome::Ready(msg));
+                    }
+                    if cancel_watch.poll_cancelled(cx).is_ready() {
+                        return Poll::Ready(RaceOutcome::Cancelled);
+                    }
+                    if deadline_sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(RaceOutcome::TimedOut);
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+
+            match step {
+                RaceOutcome::Ready(Some(ChannelMsg::Data { data })) => {
+                    consumer.push(LogStream::Stdout, data.as_ref());
+                }
+                RaceOutcome::Ready(Some(ChannelMsg::ExtendedData { data, ext })) => {
+                    if ext == SSH_EXTENDED_DATA_STDERR {
+                        consumer.push(LogStream::Stderr, data.as_ref());
+                    }
+                }
+                RaceOutcome::Ready(Some(ChannelMsg::ExitStatus { exit_status })) => {
+                    exit_code = Some(i32::try_from(exit_status).unwrap_or(i32::MAX));
+                }
+                RaceOutcome::Ready(Some(ChannelMsg::ExitSignal { signal_name, .. })) => {
+                    if exit_code.is_none() {
+                        let (_, _, mapped) = map_ssh_exit_signal(&signal_name);
+                        exit_code = Some(mapped.unwrap_or(1));
+                    }
+                }
+                RaceOutcome::Ready(Some(ChannelMsg::Close)) | RaceOutcome::Ready(None) => {
+                    break;
+                }
+                RaceOutcome::Ready(Some(_)) => {}
+                RaceOutcome::Cancelled => {
+                    terminate_remote_channel(
+                        &mut channel,
+                        &mut session,
+                        &mut consumer,
+                        self.term_grace_timeout,
+                        "cancelled",
+                    )
+                    .await;
+                    return Err(CoreError::ExecutionFailure(
+                        "ssh remote command cancelled".to_owned(),
+                    ));
+                }
+                RaceOutcome::TimedOut => {
+                    terminate_remote_channel(
+                        &mut channel,
+                        &mut session,
+                        &mut consumer,
+                        self.term_grace_timeout,
+                        "timeout",
+                    )
+                    .await;
+                    return Err(CoreError::ExecutionTimeout {
+                        timeout_secs: timeout.as_secs().max(1),
+                    });
+                }
+            }
+        }
+
+        let _ = tokio::time::timeout(
+            DISCONNECT_GRACE_TIMEOUT,
+            session.disconnect(Disconnect::ByApplication, "completed", "en"),
+        )
+        .await;
+
+        Ok(RemoteCmdOutput::from_raw_bytes(
+            exit_code.unwrap_or(-1),
+            stdout_buf,
+            stderr_buf,
+            stdout_truncated,
+            stderr_truncated,
+        ))
+    }
+}
+
+impl SlurmCommandRunner for SshRemoteCommandRunner {
+    fn run_remote<'a>(
+        &'a self,
+        profile: &'a SlurmProfileConfig,
+        command: &'a str,
+        timeout: Duration,
+        cancel: &'a CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCmdOutput, CoreError>> + Send + 'a>> {
+        Box::pin(self.run_remote_inner(profile, command, timeout, cancel))
+    }
 }
 
 async fn execute_ssh(
@@ -498,15 +1013,6 @@ async fn execute_ssh(
         &request.command,
     )?;
 
-    let key_path = expand_tilde_path(&profile.key_path);
-    let known_hosts_path = expand_tilde_path(&profile.known_hosts_path);
-    let secret_key = russh::keys::load_secret_key(&key_path, None).map_err(|err| {
-        CoreError::ExecutionFailure(format!(
-            "failed to load ssh private key '{}' for profile '{profile_name}': {err}",
-            key_path.display()
-        ))
-    })?;
-
     if cancel.is_cancelled() {
         return Ok(ExecOutcome {
             exit_code: None,
@@ -517,146 +1023,30 @@ async fn execute_ssh(
     }
 
     let start = Instant::now();
-    let total_deadline = tokio::time::Instant::now() + Duration::from_secs(request.timeout_secs);
-    let connect_deadline = std::cmp::min(
-        total_deadline,
-        tokio::time::Instant::now() + executor.connect_timeout,
+    let total_deadline = bounded_tokio_deadline(
+        tokio::time::Instant::now(),
+        Duration::from_secs(request.timeout_secs),
+        MAX_BOUNDED_DURATION,
     );
-
-    let rejection_reason = Arc::new(Mutex::new(None));
-    let handler = SshClientHandler {
-        host: profile.host.clone(),
-        port: profile.port,
-        known_hosts_path,
-        verifier: Arc::clone(&executor.verifier),
-        rejection_reason: Arc::clone(&rejection_reason),
-    };
-
-    let mut config = russh::client::Config::default();
-    config.inactivity_timeout = Some(Duration::from_secs(request.timeout_secs.saturating_add(5)));
-    let config = Arc::new(config);
-
+    let inactivity_timeout = Duration::from_secs(request.timeout_secs.saturating_add(5));
     let mut cancel_watch = CancelWatch::new(cancel);
-    let connect_res = race_until(
-        russh::client::connect(config, (profile.host.as_str(), profile.port), handler),
-        &mut cancel_watch,
-        connect_deadline,
-    )
-    .await;
 
-    let mut session = match connect_res {
-        RaceOutcome::Ready(Ok(handle)) => handle,
-        RaceOutcome::Ready(Err(err)) => {
-            let detail = take_rejection(&rejection_reason)
-                .map(|reason| format!("{reason} ({err})"))
-                .unwrap_or_else(|| err.to_string());
-            return Err(CoreError::ExecutionFailure(format!(
-                "ssh connect failed for profile '{profile_name}': {detail}"
-            )));
-        }
-        RaceOutcome::Cancelled => {
-            return Ok(ExecOutcome {
-                exit_code: None,
-                os_pid: None,
-                termination: ExecTermination::Cancelled,
-                duration_ms: elapsed_ms(start),
-            });
-        }
-        RaceOutcome::TimedOut => {
-            return Ok(ExecOutcome {
-                exit_code: None,
-                os_pid: None,
-                termination: ExecTermination::TimedOut,
-                duration_ms: elapsed_ms(start),
-            });
-        }
-    };
-
-    let rsa_hash = if secret_key.algorithm().is_rsa() {
-        match race_until(
-            session.best_supported_rsa_hash(),
-            &mut cancel_watch,
+    let (mut session, mut channel) = match open_authenticated_exec_channel(
+        SshExecOpenParams {
+            profile_name,
+            profile,
+            verifier: &executor.verifier,
+            connect_timeout: executor.connect_timeout,
+            inactivity_timeout,
+            remote_command,
             total_deadline,
-        )
-        .await
-        {
-            RaceOutcome::Ready(Ok(opt)) => opt.flatten(),
-            RaceOutcome::Ready(Err(err)) => {
-                let _ = tokio::time::timeout(
-                    DISCONNECT_GRACE_TIMEOUT,
-                    session.disconnect(Disconnect::ByApplication, "rsa negotiation failed", "en"),
-                )
-                .await;
-                return Err(CoreError::ExecutionFailure(format!(
-                    "ssh rsa hash negotiation failed: {err}"
-                )));
-            }
-            RaceOutcome::Cancelled => {
-                let _ = tokio::time::timeout(
-                    DISCONNECT_GRACE_TIMEOUT,
-                    session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
-                )
-                .await;
-                return Ok(ExecOutcome {
-                    exit_code: None,
-                    os_pid: None,
-                    termination: ExecTermination::Cancelled,
-                    duration_ms: elapsed_ms(start),
-                });
-            }
-            RaceOutcome::TimedOut => {
-                let _ = tokio::time::timeout(
-                    DISCONNECT_GRACE_TIMEOUT,
-                    session.disconnect(Disconnect::ByApplication, "timeout", "en"),
-                )
-                .await;
-                return Ok(ExecOutcome {
-                    exit_code: None,
-                    os_pid: None,
-                    termination: ExecTermination::TimedOut,
-                    duration_ms: elapsed_ms(start),
-                });
-            }
-        }
-    } else {
-        None
-    };
-
-    let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(secret_key), rsa_hash);
-    match race_until(
-        session.authenticate_publickey(&profile.user, key_with_alg),
+        },
         &mut cancel_watch,
-        total_deadline,
     )
-    .await
+    .await?
     {
-        RaceOutcome::Ready(Ok(auth_result)) if auth_result.success() => {}
-        RaceOutcome::Ready(Ok(_)) => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "auth rejected", "en"),
-            )
-            .await;
-            return Err(CoreError::ExecutionFailure(format!(
-                "ssh publickey authentication rejected for profile '{profile_name}'"
-            )));
-        }
-        RaceOutcome::Ready(Err(err)) => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "auth error", "en"),
-            )
-            .await;
-            return Err(CoreError::ExecutionFailure(format!(
-                "ssh authentication error for profile '{profile_name}': {err}"
-            )));
-        }
-        RaceOutcome::Cancelled => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
-            )
-            .await;
+        OpenChannelOutcome::Opened { session, channel } => (session, channel),
+        OpenChannelOutcome::Cancelled => {
             return Ok(ExecOutcome {
                 exit_code: None,
                 os_pid: None,
@@ -664,58 +1054,7 @@ async fn execute_ssh(
                 duration_ms: elapsed_ms(start),
             });
         }
-        RaceOutcome::TimedOut => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "timeout", "en"),
-            )
-            .await;
-            return Ok(ExecOutcome {
-                exit_code: None,
-                os_pid: None,
-                termination: ExecTermination::TimedOut,
-                duration_ms: elapsed_ms(start),
-            });
-        }
-    }
-
-    let mut channel = match race_until(
-        session.channel_open_session(),
-        &mut cancel_watch,
-        total_deadline,
-    )
-    .await
-    {
-        RaceOutcome::Ready(Ok(ch)) => ch,
-        RaceOutcome::Ready(Err(err)) => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "channel open failed", "en"),
-            )
-            .await;
-            return Err(CoreError::ExecutionFailure(format!(
-                "ssh channel open failed: {err}"
-            )));
-        }
-        RaceOutcome::Cancelled => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
-            )
-            .await;
-            return Ok(ExecOutcome {
-                exit_code: None,
-                os_pid: None,
-                termination: ExecTermination::Cancelled,
-                duration_ms: elapsed_ms(start),
-            });
-        }
-        RaceOutcome::TimedOut => {
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "timeout", "en"),
-            )
-            .await;
+        OpenChannelOutcome::TimedOut => {
             return Ok(ExecOutcome {
                 exit_code: None,
                 os_pid: None,
@@ -724,61 +1063,11 @@ async fn execute_ssh(
             });
         }
     };
-
-    match race_until(
-        channel.exec(true, remote_command.into_bytes()),
-        &mut cancel_watch,
-        total_deadline,
-    )
-    .await
-    {
-        RaceOutcome::Ready(Ok(())) => {}
-        RaceOutcome::Ready(Err(err)) => {
-            let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.close()).await;
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "exec failed", "en"),
-            )
-            .await;
-            return Err(CoreError::ExecutionFailure(format!(
-                "ssh exec request failed: {err}"
-            )));
-        }
-        RaceOutcome::Cancelled => {
-            let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.close()).await;
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "cancelled", "en"),
-            )
-            .await;
-            return Ok(ExecOutcome {
-                exit_code: None,
-                os_pid: None,
-                termination: ExecTermination::Cancelled,
-                duration_ms: elapsed_ms(start),
-            });
-        }
-        RaceOutcome::TimedOut => {
-            let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.close()).await;
-            let _ = tokio::time::timeout(
-                DISCONNECT_GRACE_TIMEOUT,
-                session.disconnect(Disconnect::ByApplication, "timeout", "en"),
-            )
-            .await;
-            return Ok(ExecOutcome {
-                exit_code: None,
-                os_pid: None,
-                termination: ExecTermination::TimedOut,
-                duration_ms: elapsed_ms(start),
-            });
-        }
-    }
-
-    let _ = tokio::time::timeout(DISCONNECT_GRACE_TIMEOUT, channel.eof()).await;
 
     let mut exit_code: Option<i32> = None;
     let mut termination = ExecTermination::Completed;
     let mut deadline_sleep = pin!(tokio::time::sleep_until(total_deadline));
+    let mut consumer = ChannelOutputConsumer::Sink(&sink);
 
     loop {
         let step = {
@@ -800,11 +1089,11 @@ async fn execute_ssh(
 
         match step {
             RaceOutcome::Ready(Some(ChannelMsg::Data { data })) => {
-                sink.on_chunk(LogStream::Stdout, data.as_ref());
+                consumer.push(LogStream::Stdout, data.as_ref());
             }
             RaceOutcome::Ready(Some(ChannelMsg::ExtendedData { data, ext })) => {
                 if ext == SSH_EXTENDED_DATA_STDERR {
-                    sink.on_chunk(LogStream::Stderr, data.as_ref());
+                    consumer.push(LogStream::Stderr, data.as_ref());
                 }
             }
             RaceOutcome::Ready(Some(ChannelMsg::ExitStatus { exit_status })) => {
@@ -821,7 +1110,7 @@ async fn execute_ssh(
                     exit_code = mapped_exit_code;
                 }
                 let line = format_ssh_exit_signal_line(&signal_name, core_dumped, &error_message);
-                sink.on_chunk(LogStream::Stderr, line.as_bytes());
+                consumer.push(LogStream::Stderr, line.as_bytes());
             }
             RaceOutcome::Ready(Some(ChannelMsg::Close)) | RaceOutcome::Ready(None) => {
                 break;
@@ -833,7 +1122,7 @@ async fn execute_ssh(
                 terminate_remote_channel(
                     &mut channel,
                     &mut session,
-                    &sink,
+                    &mut consumer,
                     executor.term_grace_timeout,
                     "cancelled",
                 )
@@ -846,7 +1135,7 @@ async fn execute_ssh(
                 terminate_remote_channel(
                     &mut channel,
                     &mut session,
-                    &sink,
+                    &mut consumer,
                     executor.term_grace_timeout,
                     "timeout",
                 )

@@ -18,9 +18,12 @@ use russh::server::{
 use russh::{Channel, ChannelId, Sig};
 use siftrun_core::{
     CancelToken, CommandExecutor, ErrorCode, ExecRequest, ExecTargetSpec, ExecTermination,
-    ExperimentId, LogStream, LogStreamSink, SshProfileConfig,
+    ExperimentId, LogStream, LogStreamSink, SlurmProfileConfig, SshProfileConfig,
 };
-use siftrun_exec::SshExecutor;
+use siftrun_exec::{
+    KnownHostsFileVerifier, MAX_SLURM_RPC_BYTES, SlurmCommandRunner, SlurmExecutor, SshExecutor,
+    SshRemoteCommandRunner,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 
@@ -411,6 +414,41 @@ impl Handler for LoopbackSessionHandler {
             self.eof_waiting_channels.insert(channel);
         } else if command.ends_with("&& exec -- './run.sh'") {
             session.data(channel, b"relative-exec-ok\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_OVERSIZED_RPC") {
+            let chunk = vec![b'X'; MAX_SLURM_RPC_BYTES + 4096];
+            session.data(channel, chunk)?;
+            session.extended_data(channel, 1, b"oversized-err\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.contains("SIFTRUN_TEST_SPLIT_UTF8_BYTES") {
+            session.data(channel, vec![b'A', b'A', b'A', 0xC3])?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.starts_with("sbatch ") {
+            session.data(channel, b"424242\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.starts_with("tail -c +1 ") && command.contains(".log'") {
+            session.data(channel, b"ssh-slurm-output\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.starts_with("mkdir -p -- ")
+            || command.contains(".jobid")
+            || command.starts_with("squeue ")
+            || command.starts_with("tail -c +")
+        {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else if command.starts_with("sacct ") {
+            session.data(channel, b"424242|COMPLETED|0:0\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)?;
@@ -1499,6 +1537,189 @@ fn ssh_loopback_sends_channel_eof_immediately_after_exec() -> Result<(), Box<dyn
         assert!(sink.stderr_string().is_empty());
         assert_eq!(server.state().channel_eof_count(), 1);
         assert!(wall < Duration::from_secs(3));
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_remote_command_runner_enforces_rpc_cap_and_drives_slurm_executor_new_ssh()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("slurm_ssh_runner")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+
+        let slurm_profile = SlurmProfileConfig {
+            ssh: SshProfileConfig {
+                host: "127.0.0.1".to_owned(),
+                port: server.port(),
+                user: TEST_SSH_USER.to_owned(),
+                key_path: key_path.clone(),
+                known_hosts_path: known_hosts_path.clone(),
+                remote_workdir: "/workspace/remote".to_owned(),
+            },
+            partition: Some("gpu".to_owned()),
+            qos: None,
+            account: None,
+            default_time_limit_mins: Some(30),
+            extra_sbatch_args: Vec::new(),
+        };
+
+        let runner = SshRemoteCommandRunner::new();
+        let rpc_out = runner
+            .run_remote(
+                &slurm_profile,
+                "SIFTRUN_TEST_OVERSIZED_RPC",
+                Duration::from_secs(10),
+                &CancelToken::new(),
+            )
+            .await?;
+        assert_eq!(rpc_out.exit_code, 0);
+        assert_eq!(rpc_out.stdout.len(), MAX_SLURM_RPC_BYTES);
+        assert!(rpc_out.stdout_truncated);
+        assert_eq!(rpc_out.stderr, "oversized-err\n");
+        assert!(!rpc_out.stderr_truncated);
+
+        let mut profiles = BTreeMap::new();
+        profiles.insert("hpc".to_owned(), slurm_profile);
+        let executor = SlurmExecutor::new_ssh(profiles, Arc::new(KnownHostsFileVerifier))
+            .with_poll_intervals(Duration::from_millis(5), Duration::from_millis(10));
+
+        let req = ExecRequest {
+            exp_id: ExperimentId::new("exp_slurm_ssh_e2e")?,
+            workspace_root: temp.path().to_path_buf(),
+            cwd_rel: ".".to_owned(),
+            command: vec!["python3".to_owned(), "train.py".to_owned()],
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Slurm {
+                profile: "hpc".to_owned(),
+                gpus: Some(1),
+                time_limit_mins: Some(15),
+            },
+            timeout_secs: 15,
+        };
+        let sink = Arc::new(RecordingSink::default());
+        let outcome = executor
+            .execute(&req, CancelToken::new(), sink.clone())
+            .await?;
+        assert_eq!(outcome.termination, ExecTermination::Completed);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(sink.stdout_string(), "ssh-slurm-output\n");
+
+        let hang_cancel = CancelToken::new();
+        let hang_trigger = hang_cancel.clone();
+        let runner_cancel =
+            SshRemoteCommandRunner::new().with_term_grace_timeout(Duration::from_millis(80));
+        let slurm_profile_for_cancel = executor
+            .profile("hpc")
+            .ok_or("expected hpc slurm profile")?
+            .clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            hang_trigger.cancel();
+        });
+        let cancel_err = runner_cancel
+            .run_remote(
+                &slurm_profile_for_cancel,
+                "SIFTRUN_TEST_HANG",
+                Duration::from_secs(15),
+                &hang_cancel,
+            )
+            .await
+            .err()
+            .ok_or("expected cancelled remote ssh rpc to return error")?;
+        cancel_task.await?;
+        assert_eq!(cancel_err.code(), ErrorCode::ExecutionFailure);
+        assert!(
+            server
+                .state()
+                .wait_for_signal_kill(Duration::from_secs(3))
+                .await
+        );
+        assert!(server.state().signal_term_received());
+
+        server.shutdown().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn ssh_remote_command_runner_duration_max_and_raw_utf8_bytes_do_not_panic_or_corrupt()
+-> Result<(), Box<dyn Error>> {
+    let rt = build_test_runtime()?;
+    let temp = TempDirGuard::new("slurm_ssh_dur_max")?;
+
+    let server_key = deterministic_ed25519_key(SERVER_HOST_KEY_SEED);
+    let server_pub = server_key.public_key().clone();
+    let client_key = deterministic_ed25519_key(AUTHORIZED_CLIENT_KEY_SEED);
+    let client_pub = client_key.public_key().clone();
+    let key_path = write_private_key_file(temp.path(), "client_id_ed25519", &client_key)?;
+
+    rt.block_on(async {
+        let server = LoopbackServer::start(server_key, client_pub).await?;
+        let known_hosts_path =
+            write_known_hosts_entry(temp.path(), "known_hosts", server.port(), &server_pub)?;
+
+        let slurm_profile = SlurmProfileConfig {
+            ssh: SshProfileConfig {
+                host: "127.0.0.1".to_owned(),
+                port: server.port(),
+                user: TEST_SSH_USER.to_owned(),
+                key_path,
+                known_hosts_path,
+                remote_workdir: "/workspace/remote".to_owned(),
+            },
+            partition: Some("gpu".to_owned()),
+            qos: None,
+            account: None,
+            default_time_limit_mins: Some(30),
+            extra_sbatch_args: Vec::new(),
+        };
+
+        let runner = SshRemoteCommandRunner::new()
+            .with_connect_timeout(Duration::MAX)
+            .with_term_grace_timeout(Duration::MAX);
+
+        let split_out = runner
+            .run_remote(
+                &slurm_profile,
+                "SIFTRUN_TEST_SPLIT_UTF8_BYTES",
+                Duration::MAX,
+                &CancelToken::new(),
+            )
+            .await?;
+        assert_eq!(split_out.exit_code, 0);
+        assert_eq!(split_out.stdout_bytes, vec![b'A', b'A', b'A', 0xC3]);
+        assert_eq!(split_out.raw_stdout().len(), 4);
+        assert!(!split_out.stdout_truncated);
+
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let cancel_runner = SshRemoteCommandRunner::new()
+            .with_connect_timeout(Duration::MAX)
+            .with_term_grace_timeout(Duration::from_millis(50));
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.cancel();
+        });
+        let cancel_err = cancel_runner
+            .run_remote(&slurm_profile, "SIFTRUN_TEST_HANG", Duration::MAX, &cancel)
+            .await
+            .err()
+            .ok_or("expected cancelled rpc with Duration::MAX timeout to error cleanly")?;
+        cancel_task.await?;
+        assert_eq!(cancel_err.code(), ErrorCode::ExecutionFailure);
 
         server.shutdown().await;
         Ok::<(), Box<dyn Error>>(())
