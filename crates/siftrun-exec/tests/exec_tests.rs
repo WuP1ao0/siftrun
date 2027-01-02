@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -11,12 +13,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use siftrun_core::{
     CancelToken, CommandExecutor, ErrorCode, ExecRequest, ExecTargetKind, ExecTargetSpec,
-    ExecTermination, ExperimentId, LogStream, LogStreamSink,
+    ExecTermination, ExperimentId, GpuDevice, GpuProbe, LogStream, LogStreamSink,
+    MAX_GPU_PROBE_BYTES, MAX_REASON_LEN,
 };
 use siftrun_exec::local::format_signal_termination_line;
 use siftrun_exec::{
-    LocalExecutor, build_remote_exec_command, describe_crash_exit_code, posix_shell_quote,
-    resolve_workspace_cwd, strip_windows_verbatim_prefix,
+    CommandGpuProbe, LocalExecutor, NO_GPU_SOURCE, NVIDIA_SMI_QUERY_ARGS, NVIDIA_SMI_SOURCE,
+    ProbeCommand, ROCM_SMI_QUERY_ARGS, ROCM_SMI_SOURCE, build_remote_exec_command,
+    describe_crash_exit_code, posix_shell_quote, resolve_workspace_cwd,
+    strip_windows_verbatim_prefix,
 };
 use tokio::sync::Notify;
 
@@ -2018,5 +2023,440 @@ fn local_executor_defaults_debian_frontend_noninteractive_and_honors_overrides()
         assert_eq!(lower_sink.stdout_string(), "readline|0");
     }
 
+    Ok(())
+}
+
+fn write_mock_gpu_probe_script(
+    dir: &Path,
+    stem: &str,
+    stdout_payload: &[u8],
+    stderr_payload: &[u8],
+    exit_code: i32,
+    args_file: Option<&Path>,
+) -> Result<ProbeCommand, Box<dyn Error>> {
+    let out_file = dir.join(format!("{stem}.out.txt"));
+    let err_file = dir.join(format!("{stem}.err.txt"));
+    std::fs::write(&out_file, stdout_payload)?;
+    std::fs::write(&err_file, stderr_payload)?;
+
+    #[cfg(unix)]
+    {
+        let script_path = dir.join(format!("{stem}.sh"));
+        let mut body = String::from("#!/bin/sh\n");
+        if let Some(args_target) = args_file {
+            let quoted_args = posix_shell_quote(&args_target.to_string_lossy())?;
+            body.push_str(&format!("printf '%s' \"$*\" > {quoted_args}\n"));
+        }
+        if !stderr_payload.is_empty() {
+            let quoted_err = posix_shell_quote(&err_file.to_string_lossy())?;
+            if exit_code == 0 {
+                body.push_str(&format!("cat {quoted_err} >&2 || exit 77\n"));
+            } else {
+                body.push_str(&format!("cat {quoted_err} >&2\n"));
+            }
+        }
+        if !stdout_payload.is_empty() {
+            let quoted_out = posix_shell_quote(&out_file.to_string_lossy())?;
+            body.push_str(&format!("cat {quoted_out}\n"));
+        }
+        body.push_str(&format!("exit {exit_code}\n"));
+        std::fs::write(&script_path, body)?;
+        Ok(ProbeCommand::with_prefix_args(
+            "/bin/sh",
+            [script_path.as_os_str()],
+        ))
+    }
+
+    #[cfg(windows)]
+    {
+        let script_path = dir.join(format!("{stem}.cmd"));
+        let mut lines = vec!["@echo off".to_owned()];
+        if let Some(args_target) = args_file {
+            lines.push(format!("echo %*>\"{}\"", args_target.display()));
+        }
+        if !stderr_payload.is_empty() {
+            if exit_code == 0 {
+                lines.push(format!(
+                    "type \"{}\" 1>&2 || exit /b 77",
+                    err_file.display()
+                ));
+            } else {
+                lines.push(format!("type \"{}\" 1>&2", err_file.display()));
+            }
+        }
+        if !stdout_payload.is_empty() {
+            lines.push(format!("type \"{}\"", out_file.display()));
+        }
+        lines.push(format!("exit /b {exit_code}"));
+        let body = format!("{}\r\n", lines.join("\r\n"));
+        std::fs::write(&script_path, body)?;
+        Ok(ProbeCommand::with_prefix_args(
+            "cmd",
+            [
+                OsStr::new("/D"),
+                OsStr::new("/C"),
+                OsStr::new("call"),
+                script_path.as_os_str(),
+            ],
+        ))
+    }
+}
+
+fn write_hanging_gpu_probe_script(dir: &Path, stem: &str) -> Result<ProbeCommand, Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        let script_path = dir.join(format!("{stem}.sh"));
+        std::fs::write(&script_path, "#!/bin/sh\nexec sleep 10\n")?;
+        Ok(ProbeCommand::with_prefix_args(
+            "/bin/sh",
+            [script_path.as_os_str()],
+        ))
+    }
+
+    #[cfg(windows)]
+    {
+        let script_path = dir.join(format!("{stem}.cmd"));
+        std::fs::write(
+            &script_path,
+            "@echo off\r\nping -n 10 127.0.0.1 >nul 2>nul\r\nexit /b 0\r\n",
+        )?;
+        Ok(ProbeCommand::with_prefix_args(
+            "cmd",
+            [
+                OsStr::new("/D"),
+                OsStr::new("/C"),
+                OsStr::new("call"),
+                script_path.as_os_str(),
+            ],
+        ))
+    }
+}
+
+#[test]
+fn command_gpu_probe_nvidia_smi_success_returns_sorted_devices_and_forwards_args()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("gpu_probe_nvidia_ok")?;
+    let args_file = temp.path().join("nvidia_args.txt");
+    let csv = concat!(
+        "1, GPU-1111, NVIDIA GeForce RTX 2080 Ti, 11264, 2048, 33, 61\n",
+        "0, GPU-0000, NVIDIA A100-SXM4-80GB, PCIe Gen4, 81920, 4096, [N/A], 42\n",
+    );
+    let nvidia_cmd = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_nvidia",
+        csv.as_bytes(),
+        b"",
+        0,
+        Some(&args_file),
+    )?;
+    let missing_rocm = ProbeCommand::new(temp.path().join("no_such_rocm_probe_bin"));
+
+    let probe: Box<dyn GpuProbe> = Box::new(CommandGpuProbe::with_commands(
+        nvidia_cmd,
+        missing_rocm,
+        Duration::from_secs(5),
+    ));
+    let inventory = probe.probe()?;
+
+    assert_eq!(inventory.source, NVIDIA_SMI_SOURCE);
+    assert_eq!(inventory.probe_error, None);
+    assert_eq!(
+        inventory.devices,
+        vec![
+            GpuDevice {
+                index: 0,
+                uuid: "GPU-0000".to_owned(),
+                name: "NVIDIA A100-SXM4-80GB, PCIe Gen4".to_owned(),
+                vram_total_mb: 81920,
+                vram_free_mb: 77824,
+                utilization_pct: None,
+                temperature_c: Some(42),
+            },
+            GpuDevice {
+                index: 1,
+                uuid: "GPU-1111".to_owned(),
+                name: "NVIDIA GeForce RTX 2080 Ti".to_owned(),
+                vram_total_mb: 11264,
+                vram_free_mb: 9216,
+                utilization_pct: Some(33),
+                temperature_c: Some(61),
+            },
+        ]
+    );
+
+    let captured_args = std::fs::read_to_string(&args_file)?;
+    for expected_arg in NVIDIA_SMI_QUERY_ARGS {
+        assert!(
+            captured_args.contains(expected_arg),
+            "captured_args={captured_args:?} missing {expected_arg:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn command_gpu_probe_falls_back_to_rocm_smi_when_nvidia_exits_nonzero() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDirGuard::new("gpu_probe_rocm_fallback")?;
+    let rocm_args_file = temp.path().join("rocm_args.txt");
+    let nvidia_cmd = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_nvidia_fail",
+        b"",
+        b"NVIDIA-SMI has failed because it could not communicate with the NVIDIA driver.\n",
+        9,
+        None,
+    )?;
+    let rocm_csv = concat!(
+        "device,GPU ID,Unique ID,VRAM Total Memory (B),VRAM Total Used Memory (B)\n",
+        "card1,0x740c,0xfeedfacecafebeef,68719476736,4294967296\n",
+        "card0,0x740c,N/A,68719476736,1073741824\n",
+    );
+    let rocm_cmd = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_rocm_ok",
+        rocm_csv.as_bytes(),
+        b"",
+        0,
+        Some(&rocm_args_file),
+    )?;
+
+    let probe = CommandGpuProbe::with_commands(nvidia_cmd, rocm_cmd, Duration::from_secs(5));
+    let inventory = probe.probe()?;
+
+    assert_eq!(inventory.source, ROCM_SMI_SOURCE);
+    assert_eq!(inventory.probe_error, None);
+    assert_eq!(
+        inventory.devices,
+        vec![
+            GpuDevice {
+                index: 0,
+                uuid: "rocm-0".to_owned(),
+                name: "0x740c".to_owned(),
+                vram_total_mb: 65536,
+                vram_free_mb: 64512,
+                utilization_pct: None,
+                temperature_c: None,
+            },
+            GpuDevice {
+                index: 1,
+                uuid: "0xfeedfacecafebeef".to_owned(),
+                name: "0x740c".to_owned(),
+                vram_total_mb: 65536,
+                vram_free_mb: 61440,
+                utilization_pct: None,
+                temperature_c: None,
+            },
+        ]
+    );
+
+    let captured_args = std::fs::read_to_string(&rocm_args_file)?;
+    for expected_arg in ROCM_SMI_QUERY_ARGS {
+        assert!(
+            captured_args.contains(expected_arg),
+            "captured_args={captured_args:?} missing {expected_arg:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn command_gpu_probe_degrades_gracefully_when_both_probes_missing_or_failing()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("gpu_probe_both_missing")?;
+    let missing_nvidia = ProbeCommand::new(temp.path().join("missing_nvidia_probe"));
+    let missing_rocm = ProbeCommand::new(temp.path().join("missing_rocm_probe"));
+
+    let missing_probe =
+        CommandGpuProbe::with_commands(missing_nvidia, missing_rocm, Duration::from_secs(3));
+    let missing_inv = missing_probe.probe()?;
+    assert!(missing_inv.devices.is_empty());
+    assert_eq!(missing_inv.source, NO_GPU_SOURCE);
+    let missing_err = missing_inv
+        .probe_error
+        .ok_or("expected probe_error when both tools are missing")?;
+    assert!(missing_err.len() <= MAX_REASON_LEN);
+    assert!(
+        missing_err.contains(NVIDIA_SMI_SOURCE) && missing_err.contains(ROCM_SMI_SOURCE),
+        "missing_err={missing_err:?}"
+    );
+
+    let garbage_nvidia = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_nvidia_garbage",
+        b"driver error: unexpected non-csv banner\n",
+        b"",
+        0,
+        None,
+    )?;
+    let failing_rocm = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_rocm_fail",
+        b"",
+        &vec![b'E'; 16 * 1024],
+        1,
+        None,
+    )?;
+    let failing_probe =
+        CommandGpuProbe::with_commands(garbage_nvidia, failing_rocm, Duration::from_secs(5));
+    let failing_inv = failing_probe.probe()?;
+    assert!(failing_inv.devices.is_empty());
+    assert_eq!(failing_inv.source, NO_GPU_SOURCE);
+    let failing_err = failing_inv
+        .probe_error
+        .ok_or("expected probe_error when both tools fail")?;
+    assert!(failing_err.len() <= MAX_REASON_LEN);
+    Ok(())
+}
+
+#[test]
+fn command_gpu_probe_kills_hanging_mock_at_short_timeout_and_can_fallback()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("gpu_probe_hang")?;
+    let hang_nvidia = write_hanging_gpu_probe_script(temp.path(), "mock_nvidia_hang")?;
+    let missing_rocm = ProbeCommand::new(temp.path().join("missing_rocm_after_hang"));
+
+    let probe = CommandGpuProbe::with_commands(
+        hang_nvidia.clone(),
+        missing_rocm,
+        Duration::from_millis(250),
+    );
+    let start = Instant::now();
+    let inventory = probe.probe()?;
+    let elapsed = start.elapsed();
+
+    assert!(elapsed < Duration::from_secs(4), "elapsed={elapsed:?}");
+    assert!(inventory.devices.is_empty());
+    assert_eq!(inventory.source, NO_GPU_SOURCE);
+    let err = inventory
+        .probe_error
+        .ok_or("expected timeout probe_error for hanging mock")?;
+    assert!(err.contains("timed out"), "err={err:?}");
+
+    let rocm_csv = concat!(
+        "device,GPU ID,Unique ID,VRAM Total Memory (B),VRAM Total Used Memory (B)\n",
+        "card0,0x740c,0xabcd1234,34359738368,2147483648\n",
+    );
+    let ok_rocm = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_rocm_after_timeout",
+        rocm_csv.as_bytes(),
+        b"",
+        0,
+        None,
+    )?;
+    let fallback_probe =
+        CommandGpuProbe::with_commands(hang_nvidia, ok_rocm, Duration::from_millis(1_500));
+    let fallback_start = Instant::now();
+    let fallback_inv = fallback_probe.probe()?;
+    let fallback_elapsed = fallback_start.elapsed();
+
+    assert!(
+        fallback_elapsed < Duration::from_secs(6),
+        "fallback_elapsed={fallback_elapsed:?} inv={fallback_inv:?}"
+    );
+    assert_eq!(
+        fallback_inv.source, ROCM_SMI_SOURCE,
+        "fallback_inv={fallback_inv:?}"
+    );
+    assert_eq!(fallback_inv.probe_error, None);
+    assert_eq!(fallback_inv.devices.len(), 1);
+    assert_eq!(fallback_inv.devices[0].uuid, "0xabcd1234");
+    Ok(())
+}
+
+#[test]
+fn command_gpu_probe_bounds_noisy_stdout_over_64kib_and_chatty_stderr() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDirGuard::new("gpu_probe_noisy")?;
+    let mut noisy_stdout = Vec::with_capacity(MAX_GPU_PROBE_BYTES * 2);
+    let sample_line = b"0, GPU-noisy-0000, NVIDIA GeForce RTX 2080 Ti, 11264, 1024, 12, 45\n";
+    while noisy_stdout.len() < MAX_GPU_PROBE_BYTES * 2 {
+        noisy_stdout.extend_from_slice(sample_line);
+    }
+
+    let noisy_nvidia = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_nvidia_noisy",
+        &noisy_stdout,
+        b"",
+        0,
+        None,
+    )?;
+    let missing_rocm = ProbeCommand::new(temp.path().join("missing_rocm_noisy"));
+
+    let noisy_probe =
+        CommandGpuProbe::with_commands(noisy_nvidia, missing_rocm, Duration::from_secs(5));
+    let start = Instant::now();
+    let noisy_inv = noisy_probe.probe()?;
+    let elapsed = start.elapsed();
+
+    assert!(elapsed < Duration::from_secs(5), "elapsed={elapsed:?}");
+    assert!(noisy_inv.devices.is_empty());
+    assert_eq!(noisy_inv.source, NO_GPU_SOURCE);
+    let err = noisy_inv
+        .probe_error
+        .ok_or("expected stdout size limit error")?;
+    assert!(
+        err.contains("exceeded") && err.contains(&MAX_GPU_PROBE_BYTES.to_string()),
+        "err={err:?}"
+    );
+
+    let stderr_line = b"WARNING: driver init notice 00000000000000000000000000000000000\n";
+    let mut chatty_stderr = Vec::with_capacity(81_920);
+    while chatty_stderr.len() < 81_920 {
+        chatty_stderr.extend_from_slice(stderr_line);
+    }
+    chatty_stderr.truncate(81_920);
+    assert_eq!(chatty_stderr.len(), 81_920);
+
+    let valid_stdout = b"0, GPU-chatty, NVIDIA RTX 3090, 24576, 4096, 20, 55\n";
+    let chatty_nvidia = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_nvidia_chatty_stderr",
+        valid_stdout,
+        &chatty_stderr,
+        0,
+        None,
+    )?;
+    let missing_rocm_2 = ProbeCommand::new(temp.path().join("missing_rocm_chatty"));
+    let chatty_probe =
+        CommandGpuProbe::with_commands(chatty_nvidia, missing_rocm_2, Duration::from_secs(5));
+    let chatty_inv = chatty_probe.probe()?;
+    assert_eq!(
+        chatty_inv.source, NVIDIA_SMI_SOURCE,
+        "chatty_inv={chatty_inv:?}"
+    );
+    assert_eq!(chatty_inv.probe_error, None);
+    assert_eq!(chatty_inv.devices.len(), 1);
+    assert_eq!(chatty_inv.devices[0].uuid, "GPU-chatty");
+    assert_eq!(chatty_inv.devices[0].vram_free_mb, 20480);
+    Ok(())
+}
+
+#[test]
+fn command_gpu_probe_strips_control_chars_from_probe_error() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("gpu_probe_ctrl_chars")?;
+    let dirty_nvidia = write_mock_gpu_probe_script(
+        temp.path(),
+        "mock_nvidia_ctrl",
+        b"",
+        b"\x1b[31mERROR\x00bad\x07\x7f\n",
+        1,
+        None,
+    )?;
+    let missing_rocm = ProbeCommand::new(temp.path().join("missing_rocm_ctrl"));
+
+    let probe = CommandGpuProbe::with_commands(dirty_nvidia, missing_rocm, Duration::from_secs(5));
+    let inv = probe.probe()?;
+    assert!(inv.devices.is_empty());
+    assert_eq!(inv.source, NO_GPU_SOURCE);
+    let err = inv
+        .probe_error
+        .ok_or("expected probe_error for failing mock with control chars")?;
+    assert!(!err.chars().any(char::is_control), "err={err:?}");
+    assert!(err.contains("ERROR"), "err={err:?}");
+    assert!(err.contains("bad"), "err={err:?}");
+    assert!(err.len() <= MAX_REASON_LEN);
     Ok(())
 }
