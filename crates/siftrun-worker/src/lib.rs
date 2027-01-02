@@ -3,6 +3,7 @@ pub mod brief;
 pub mod config;
 mod dedup;
 mod framing;
+pub mod lineage;
 pub mod runtime;
 pub mod snapshot;
 mod summary;
@@ -28,4 +29,5 @@ pub use config::{
     DEFAULT_AUDIT_TIMEOUT_MS, DEFAULT_MAX_RAW_ARTIFACT_BYTES, DEFAULT_STREAM_FLUSH_BYTES,
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, WorkerConfig,
 };
+pub use lineage::capture_run_lineage;
 pub use runtime::{WorkerRuntime, executors_from_iter};

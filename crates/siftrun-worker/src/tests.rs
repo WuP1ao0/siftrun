@@ -18678,3 +18678,542 @@ fn workspace_status_turn1_30_file_ml_repo_fits_4096b_without_truncation()
         Ok::<(), Box<dyn Error>>(())
     })?
 }
+
+fn run_git_fixture(dir: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed (status={:?}): stdout={} stderr={}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn init_committed_git_repo(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    run_git_fixture(dir, &["init"])?;
+    run_git_fixture(dir, &["config", "user.name", "SiftRun Test"])?;
+    run_git_fixture(dir, &["config", "user.email", "test@siftrun.invalid"])?;
+    run_git_fixture(dir, &["config", "core.autocrlf", "false"])?;
+    std::fs::write(dir.join("train.py"), b"print('baseline')\n")?;
+    run_git_fixture(dir, &["add", "train.py"])?;
+    run_git_fixture(
+        dir,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+    )?;
+    Ok(())
+}
+
+fn make_queued_experiment_fixture(
+    workspace_id: &WorkspaceId,
+    exp_id: &str,
+    created_at_ms: i64,
+) -> Result<NewExperiment, Box<dyn Error>> {
+    Ok(NewExperiment {
+        exp_id: ExperimentId::new(exp_id)?,
+        workspace_id: workspace_id.clone(),
+        name: format!("job_{exp_id}"),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 120,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms,
+    })
+}
+
+#[test]
+fn lineage_capture_clean_git_repo_and_ignored_runtime_dirs() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("lineage_clean_repo")?;
+    init_committed_git_repo(&temp.path)?;
+
+    let exp_id = ExperimentId::new("exp_lineage_clean_01")?;
+    let command = vec![
+        "python".to_owned(),
+        "train.py".to_owned(),
+        "--lr=1e-3".to_owned(),
+        "--batch-size".to_owned(),
+        "32".to_owned(),
+    ];
+    let mut env = BTreeMap::new();
+    env.insert("SEED".to_owned(), "7".to_owned());
+
+    let clean = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        ".",
+        &command,
+        &env,
+        1_700_006_000_000,
+    );
+    assert!(clean.validate().is_ok());
+    assert_eq!(clean.exp_id, exp_id);
+    assert_eq!(clean.created_at_ms, 1_700_006_000_000);
+    let head = clean.git_head.as_deref().ok_or("expected git_head")?;
+    assert_eq!(head.len(), 40);
+    assert!(head.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(!clean.git_dirty);
+    assert_eq!(clean.dirty_diff_sha256, None);
+    assert!(!clean.diff_truncated);
+    assert_eq!(
+        clean.hyperparams.get("lr").map(String::as_str),
+        Some("1e-3")
+    );
+    assert_eq!(
+        clean.hyperparams.get("batch-size").map(String::as_str),
+        Some("32")
+    );
+
+    std::fs::create_dir_all(temp.path.join(".siftrun"))?;
+    std::fs::write(
+        temp.path.join(".siftrun/state.sqlite3"),
+        b"sqlite-placeholder",
+    )?;
+    std::fs::create_dir_all(temp.path.join(".venv/bin"))?;
+    std::fs::write(temp.path.join(".venv/bin/python"), b"#!/bin/sh\n")?;
+
+    let with_ignored = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        ".",
+        &command,
+        &env,
+        1_700_006_000_100,
+    );
+    assert!(with_ignored.validate().is_ok());
+    assert_eq!(with_ignored.git_head, clean.git_head);
+    assert!(!with_ignored.git_dirty);
+    assert_eq!(with_ignored.dirty_diff_sha256, None);
+    assert!(!with_ignored.diff_truncated);
+    Ok(())
+}
+
+#[test]
+fn lineage_capture_dirty_git_repo_hashes_diff_deterministically() -> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("lineage_dirty_repo")?;
+    init_committed_git_repo(&temp.path)?;
+
+    std::fs::write(temp.path.join("train.py"), b"print('variant_a')\n")?;
+    let exp_id = ExperimentId::new("exp_lineage_dirty_01")?;
+    let command = vec!["python".to_owned(), "train.py".to_owned()];
+    let env = BTreeMap::new();
+
+    let first = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        ".",
+        &command,
+        &env,
+        1_700_006_001_000,
+    );
+    let second = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        ".",
+        &command,
+        &env,
+        1_700_006_001_001,
+    );
+    assert!(first.validate().is_ok());
+    assert!(second.validate().is_ok());
+    assert!(first.git_head.is_some());
+    assert!(first.git_dirty);
+    assert!(!first.diff_truncated);
+    let sha_a = first
+        .dirty_diff_sha256
+        .as_deref()
+        .ok_or("expected dirty_diff_sha256")?;
+    assert_eq!(sha_a.len(), 64);
+    assert!(sha_a.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(first.dirty_diff_sha256, second.dirty_diff_sha256);
+
+    let expected_diff = std::process::Command::new("git")
+        .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--binary"])
+        .current_dir(&temp.path)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    assert!(expected_diff.status.success());
+    assert_eq!(sha_a, siftrun_core::sha256_hex(&expected_diff.stdout));
+
+    std::fs::write(temp.path.join("train.py"), b"print('variant_b')\n")?;
+    let third = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        ".",
+        &command,
+        &env,
+        1_700_006_001_002,
+    );
+    assert!(third.validate().is_ok());
+    assert!(third.git_dirty);
+    assert!(!third.diff_truncated);
+    let sha_b = third
+        .dirty_diff_sha256
+        .as_deref()
+        .ok_or("expected updated dirty_diff_sha256")?;
+    assert_eq!(sha_b.len(), 64);
+    assert_ne!(sha_a, sha_b);
+    Ok(())
+}
+
+#[test]
+fn lineage_capture_non_git_and_unborn_repo_degrade_gracefully() -> Result<(), Box<dyn Error>> {
+    let non_git = TempWorkspace::new("lineage_non_git")?;
+    std::fs::write(non_git.path.join("train.py"), b"print('plain')\n")?;
+    let exp_id = ExperimentId::new("exp_lineage_nongit_01")?;
+    let command = vec!["python".to_owned(), "train.py".to_owned()];
+    let env = BTreeMap::new();
+
+    let non_git_lineage = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &non_git.path,
+        ".",
+        &command,
+        &env,
+        1_700_006_002_000,
+    );
+    assert!(non_git_lineage.validate().is_ok());
+    assert_eq!(non_git_lineage.git_head, None);
+    assert!(!non_git_lineage.git_dirty);
+    assert_eq!(non_git_lineage.dirty_diff_sha256, None);
+    assert!(!non_git_lineage.diff_truncated);
+
+    let unborn = TempWorkspace::new("lineage_unborn_repo")?;
+    run_git_fixture(&unborn.path, &["init"])?;
+    std::fs::write(unborn.path.join("train.py"), b"print('unborn')\n")?;
+    let unborn_lineage = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &unborn.path,
+        "../escape",
+        &command,
+        &env,
+        1_700_006_002_100,
+    );
+    assert!(unborn_lineage.validate().is_ok());
+    assert_eq!(unborn_lineage.git_head, None);
+    assert!(!unborn_lineage.git_dirty);
+    assert_eq!(unborn_lineage.dirty_diff_sha256, None);
+    assert!(!unborn_lineage.diff_truncated);
+    Ok(())
+}
+
+#[test]
+fn lineage_capture_hyperparam_and_fingerprint_stability_and_cwd_fallback()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("lineage_fp_stability")?;
+    init_committed_git_repo(&temp.path)?;
+    std::fs::create_dir_all(temp.path.join("sub"))?;
+
+    let exp_id = ExperimentId::new("exp_lineage_fp_01")?;
+    let cmd_base = vec![
+        "python".to_owned(),
+        "train.py".to_owned(),
+        "--lr".to_owned(),
+        "3e-4".to_owned(),
+        "--epochs=10".to_owned(),
+        "--amp".to_owned(),
+    ];
+    let mut env_a = BTreeMap::new();
+    env_a.insert("SEED".to_owned(), "42".to_owned());
+    env_a.insert("PWD".to_owned(), "/tmp/workspace_a".to_owned());
+    env_a.insert("SHLVL".to_owned(), "1".to_owned());
+    env_a.insert("_".to_owned(), "/usr/bin/python".to_owned());
+
+    let mut env_b = BTreeMap::new();
+    env_b.insert("SEED".to_owned(), "42".to_owned());
+    env_b.insert("PWD".to_owned(), "/tmp/workspace_b".to_owned());
+    env_b.insert("SHLVL".to_owned(), "4".to_owned());
+    env_b.insert("_".to_owned(), "/opt/venv/bin/python".to_owned());
+    env_b.insert("COLUMNS".to_owned(), "160".to_owned());
+    env_b.insert("LINES".to_owned(), "48".to_owned());
+
+    let lin_a = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        "sub",
+        &cmd_base,
+        &env_a,
+        1_700_006_003_000,
+    );
+    let lin_b = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        "sub",
+        &cmd_base,
+        &env_b,
+        1_700_006_003_001,
+    );
+    assert!(lin_a.validate().is_ok());
+    assert!(lin_b.validate().is_ok());
+    assert_eq!(lin_a.command_fingerprint, lin_b.command_fingerprint);
+    assert_eq!(lin_a.env_fingerprint, lin_b.env_fingerprint);
+    assert_eq!(lin_a.hyperparams, lin_b.hyperparams);
+    assert_eq!(
+        lin_a.hyperparams.get("lr").map(String::as_str),
+        Some("3e-4")
+    );
+    assert_eq!(
+        lin_a.hyperparams.get("epochs").map(String::as_str),
+        Some("10")
+    );
+    assert!(!lin_a.hyperparams.contains_key("amp"));
+
+    let mut env_changed = env_a.clone();
+    env_changed.insert("SEED".to_owned(), "99".to_owned());
+    let lin_env_changed = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        "sub",
+        &cmd_base,
+        &env_changed,
+        1_700_006_003_002,
+    );
+    assert_ne!(lin_a.env_fingerprint, lin_env_changed.env_fingerprint);
+    assert_ne!(
+        lin_a.command_fingerprint,
+        lin_env_changed.command_fingerprint
+    );
+
+    let cmd_changed = vec![
+        "python".to_owned(),
+        "train.py".to_owned(),
+        "--lr".to_owned(),
+        "1e-4".to_owned(),
+        "--epochs=10".to_owned(),
+    ];
+    let lin_cmd_changed = crate::lineage::capture_run_lineage(
+        &exp_id,
+        &temp.path,
+        "sub",
+        &cmd_changed,
+        &env_a,
+        1_700_006_003_003,
+    );
+    assert_eq!(lin_a.env_fingerprint, lin_cmd_changed.env_fingerprint);
+    assert_ne!(
+        lin_a.command_fingerprint,
+        lin_cmd_changed.command_fingerprint
+    );
+    assert_eq!(
+        lin_cmd_changed.hyperparams.get("lr").map(String::as_str),
+        Some("1e-4")
+    );
+
+    assert_eq!(
+        crate::lineage::resolve_git_dir(&temp.path, "../../outside"),
+        temp.path
+    );
+    assert_eq!(
+        crate::lineage::resolve_git_dir(&temp.path, "/etc/passwd"),
+        temp.path
+    );
+    assert_eq!(
+        crate::lineage::resolve_git_dir(&temp.path, "sub"),
+        temp.path.join("sub")
+    );
+    Ok(())
+}
+
+#[test]
+fn lineage_helpers_handle_porcelain_quotes_renames_and_bounded_diff_truncation()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        crate::lineage::parse_git_head_stdout(b"ABCDEF0123456789abcdef0123456789abcdef01\r\n")
+            .as_deref(),
+        Some("abcdef0123456789abcdef0123456789abcdef01")
+    );
+    assert_eq!(crate::lineage::parse_git_head_stdout(b"HEAD\n"), None);
+    assert_eq!(
+        crate::lineage::parse_git_head_stdout(b"0123456789abcdef0123456789abcdef0123456"),
+        None
+    );
+
+    assert!(!crate::lineage::porcelain_status_is_dirty(b""));
+    assert!(!crate::lineage::porcelain_status_is_dirty(
+        b"?? .siftrun/\n?? .venv/\n?? .siftrun\\state.sqlite3\r\n?? \".venv/my dir/python\"\nR  .venv/a -> .venv/b\n"
+    ));
+    assert!(crate::lineage::porcelain_status_is_dirty(
+        b"?? .siftrun/\n M train.py\n"
+    ));
+    assert!(crate::lineage::porcelain_status_is_dirty(
+        b"R  .venv/a -> src/leaked.py\n"
+    ));
+    assert!(crate::lineage::porcelain_status_is_dirty(
+        b"R  \".venv/a -> b\" -> \"src/c.py\"\n"
+    ));
+    assert!(crate::lineage::porcelain_status_is_dirty(
+        b"?? .venv_backup/file.py\n"
+    ));
+    assert!(crate::lineage::porcelain_status_is_dirty(b"bad"));
+
+    let exact_cap = 16_384usize;
+    let payload_exact = vec![b'x'; exact_cap];
+    let (hash_exact, trunc_exact) =
+        crate::lineage::hash_bounded_stream(std::io::Cursor::new(&payload_exact), exact_cap)?;
+    assert!(!trunc_exact);
+    assert_eq!(hash_exact, siftrun_core::sha256_hex(&payload_exact));
+
+    let mut payload_over = vec![b'x'; exact_cap];
+    payload_over.extend_from_slice(b"extra-overflow-bytes");
+    let (hash_over, trunc_over) =
+        crate::lineage::hash_bounded_stream(std::io::Cursor::new(&payload_over), exact_cap)?;
+    assert!(trunc_over);
+    assert_eq!(hash_over, siftrun_core::sha256_hex(&payload_exact));
+    assert_eq!(siftrun_core::MAX_GIT_OUTPUT_BYTES, 4 * 1024 * 1024);
+    Ok(())
+}
+
+#[test]
+fn in_memory_store_phase_b_lineage_and_queued_fifo_parity() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws_a = WorkspaceId::new("ws_phase_b_a")?;
+    let ws_b = WorkspaceId::new("ws_phase_b_b")?;
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: ws_a.clone(),
+        root_path: "/tmp/ws_phase_b_a".to_owned(),
+        config_version: 1,
+        created_at_ms: 1_700_006_100_000,
+        updated_at_ms: 1_700_006_100_000,
+    })?;
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: ws_b.clone(),
+        root_path: "/tmp/ws_phase_b_b".to_owned(),
+        config_version: 1,
+        created_at_ms: 1_700_006_100_000,
+        updated_at_ms: 1_700_006_100_000,
+    })?;
+
+    let missing_id = ExperimentId::new("exp_missing_lineage")?;
+    let missing_lineage = siftrun_core::RunLineage {
+        exp_id: missing_id.clone(),
+        git_head: None,
+        git_dirty: false,
+        dirty_diff_sha256: None,
+        diff_truncated: false,
+        command_fingerprint: siftrun_core::sha256_hex(b"cmd"),
+        env_fingerprint: siftrun_core::sha256_hex(b"env"),
+        hyperparams: BTreeMap::new(),
+        created_at_ms: 1_700_006_100_001,
+    };
+    let not_found_err = store
+        .record_run_lineage(&missing_lineage)
+        .err()
+        .ok_or("expected NotFound for missing experiment")?;
+    assert_eq!(not_found_err.code(), ErrorCode::NotFound);
+    assert_eq!(store.get_run_lineage(&missing_id)?, None);
+
+    let exp_b = store.create_experiment(&make_queued_experiment_fixture(
+        &ws_a,
+        "exp_q_b",
+        1_700_006_100_200,
+    )?)?;
+    let exp_a = store.create_experiment(&make_queued_experiment_fixture(
+        &ws_a,
+        "exp_q_a",
+        1_700_006_100_200,
+    )?)?;
+    let exp_early = store.create_experiment(&make_queued_experiment_fixture(
+        &ws_a,
+        "exp_q_early",
+        1_700_006_100_100,
+    )?)?;
+    let exp_running = store.create_experiment(&make_queued_experiment_fixture(
+        &ws_a,
+        "exp_q_running",
+        1_700_006_100_050,
+    )?)?;
+    let exp_other_ws = store.create_experiment(&make_queued_experiment_fixture(
+        &ws_b,
+        "exp_q_other_ws",
+        1_700_006_100_010,
+    )?)?;
+    store.transition_status(&StatusTransition {
+        exp_id: exp_running.exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "started".to_owned(),
+        exit_code: None,
+        os_pid: Some(1234),
+        now_ms: 1_700_006_100_060,
+    })?;
+
+    let mut invalid_lineage = missing_lineage.clone();
+    invalid_lineage.exp_id = exp_a.exp_id.clone();
+    invalid_lineage.dirty_diff_sha256 = Some("not-hex".to_owned());
+    let invalid_err = store
+        .record_run_lineage(&invalid_lineage)
+        .err()
+        .ok_or("expected InvalidInput for invalid lineage")?;
+    assert_eq!(invalid_err.code(), ErrorCode::InvalidInput);
+    assert_eq!(store.get_run_lineage(&exp_a.exp_id)?, None);
+
+    let mut hp_v1 = BTreeMap::new();
+    hp_v1.insert("lr".to_owned(), "1e-3".to_owned());
+    let lineage_v1 = siftrun_core::RunLineage {
+        exp_id: exp_a.exp_id.clone(),
+        git_head: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        git_dirty: false,
+        dirty_diff_sha256: None,
+        diff_truncated: false,
+        command_fingerprint: siftrun_core::sha256_hex(b"cmd_v1"),
+        env_fingerprint: siftrun_core::sha256_hex(b"env_v1"),
+        hyperparams: hp_v1,
+        created_at_ms: 1_700_006_100_300,
+    };
+    store.record_run_lineage(&lineage_v1)?;
+    assert_eq!(
+        store.get_run_lineage(&exp_a.exp_id)?,
+        Some(lineage_v1.clone())
+    );
+
+    let mut lineage_v2 = lineage_v1;
+    lineage_v2.git_dirty = true;
+    lineage_v2.dirty_diff_sha256 = Some(siftrun_core::sha256_hex(b"diff_v2"));
+    lineage_v2.diff_truncated = true;
+    lineage_v2.created_at_ms = 1_700_006_100_400;
+    store.record_run_lineage(&lineage_v2)?;
+    assert_eq!(store.get_run_lineage(&exp_a.exp_id)?, Some(lineage_v2));
+
+    assert!(store.list_queued_experiments(&ws_a, 0)?.is_empty());
+
+    let all_queued_a = store.list_queued_experiments(&ws_a, 10)?;
+    let queued_ids: Vec<&str> = all_queued_a.iter().map(|r| r.exp_id.as_str()).collect();
+    assert_eq!(
+        queued_ids,
+        vec![
+            exp_early.exp_id.as_str(),
+            exp_a.exp_id.as_str(),
+            exp_b.exp_id.as_str()
+        ]
+    );
+    assert!(
+        all_queued_a
+            .iter()
+            .all(|rec| rec.status == ExperimentStatus::Queued && rec.workspace_id == ws_a)
+    );
+
+    let limited_two = store.list_queued_experiments(&ws_a, 2)?;
+    let limited_ids: Vec<&str> = limited_two.iter().map(|r| r.exp_id.as_str()).collect();
+    assert_eq!(
+        limited_ids,
+        vec![exp_early.exp_id.as_str(), exp_a.exp_id.as_str()]
+    );
+
+    let queued_b = store.list_queued_experiments(&ws_b, 10)?;
+    assert_eq!(queued_b.len(), 1);
+    assert_eq!(queued_b[0].exp_id, exp_other_ws.exp_id);
+    Ok(())
+}
