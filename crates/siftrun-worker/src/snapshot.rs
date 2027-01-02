@@ -13,7 +13,30 @@ use siftrun_core::{
 
 pub const MAX_ARTIFACT_HASH_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PERSISTED_ARTIFACTS: usize = 512;
-pub const MAX_WORKSPACE_TREE_ENTRIES: usize = 40;
+pub const MAX_INLINE_DELTA_ENTRIES: usize = 24;
+pub const MAX_WORKSPACE_TREE_ENTRIES: usize = 16;
+pub const MAX_WORKSPACE_TREE_WALK_ENTRIES: usize = 512;
+pub const ARTIFACT_ROLLUP_MIN_GROUP_SIZE: usize = 4;
+
+const CHECKPOINT_SUFFIXES: &[&str] = &[
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".safetensors",
+    ".onnx",
+    ".bin",
+    ".h5",
+    ".weights",
+    ".model",
+];
+
+const SUMMARY_METRIC_BASENAMES: &[&str] = &[
+    "metrics.json",
+    "eval.json",
+    "results.json",
+    "summary.json",
+    "report.json",
+];
 
 pub const EXCLUDED_WORKSPACE_DIRS: &[&str] = &[
     ".git",
@@ -109,10 +132,170 @@ pub fn normalize_walk_path(raw: &str) -> Option<String> {
 pub fn inline_delta_limit(spec: &CaptureArtifactsSpec) -> usize {
     match spec.max_entries {
         Some(max_entries) => usize::try_from(max_entries)
-            .unwrap_or(MAX_ARTIFACT_DELTA_ENTRIES)
-            .min(MAX_ARTIFACT_DELTA_ENTRIES),
-        None => MAX_ARTIFACT_DELTA_ENTRIES,
+            .unwrap_or(MAX_INLINE_DELTA_ENTRIES)
+            .min(MAX_INLINE_DELTA_ENTRIES),
+        None => MAX_INLINE_DELTA_ENTRIES,
     }
+}
+
+type RollupGroupKey = (Option<String>, Option<String>, u8);
+
+struct CompactedCandidate {
+    entry: ArtifactEntry,
+    is_key: bool,
+    is_rollup: bool,
+}
+
+const fn change_kind_rank(kind: ArtifactChangeKind) -> u8 {
+    match kind {
+        ArtifactChangeKind::Created => 0,
+        ArtifactChangeKind::Deleted => 1,
+        ArtifactChangeKind::Modified => 2,
+        ArtifactChangeKind::Present => 3,
+    }
+}
+
+fn path_parent_and_basename(path_rel: &str) -> (Option<&str>, &str) {
+    match path_rel.rsplit_once('/') {
+        Some((parent, basename)) if !parent.is_empty() => (Some(parent), basename),
+        Some((_, basename)) => (None, basename),
+        None => (None, path_rel),
+    }
+}
+
+fn extract_lowercase_extension(basename: &str) -> Option<String> {
+    let (stem, ext) = basename.rsplit_once('.')?;
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.contains(':')
+        || ext.contains('/')
+        || ext.contains('\\')
+        || ext.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn is_key_artifact_path(path_rel: &str) -> bool {
+    let lower_path = path_rel.to_ascii_lowercase();
+    if CHECKPOINT_SUFFIXES
+        .iter()
+        .any(|suffix| lower_path.ends_with(suffix))
+    {
+        return true;
+    }
+    let (_, basename) = path_parent_and_basename(&lower_path);
+    if basename.contains("checkpoint") || basename.contains("ckpt") {
+        return true;
+    }
+    SUMMARY_METRIC_BASENAMES.contains(&basename)
+}
+
+fn format_rollup_path(parent_dir: Option<&str>, ext: Option<&str>, count: usize) -> String {
+    match (parent_dir, ext) {
+        (Some(parent), Some(ext)) => format!("{parent}/*.{ext} [{count} files]"),
+        (None, Some(ext)) => format!("*.{ext} [{count} files]"),
+        (Some(parent), None) => format!("{parent}/* [{count} files]"),
+        (None, None) => format!("* [{count} files]"),
+    }
+}
+
+fn compact_artifact_entries_internal(
+    entries: Vec<ArtifactEntry>,
+    max_entries: usize,
+) -> (Vec<CompactedCandidate>, u32) {
+    let mut candidates: Vec<CompactedCandidate> = Vec::new();
+    let mut groups: BTreeMap<RollupGroupKey, Vec<ArtifactEntry>> = BTreeMap::new();
+    for entry in entries {
+        if is_key_artifact_path(&entry.path_rel) {
+            candidates.push(CompactedCandidate {
+                entry,
+                is_key: true,
+                is_rollup: false,
+            });
+            continue;
+        }
+        let (parent_dir, basename) = path_parent_and_basename(&entry.path_rel);
+        let ext = extract_lowercase_extension(basename);
+        let key = (
+            parent_dir.map(str::to_owned),
+            ext,
+            change_kind_rank(entry.change_kind),
+        );
+        groups.entry(key).or_default().push(entry);
+    }
+    for ((parent_dir, ext, _kind_rank), group) in groups {
+        if group.len() >= ARTIFACT_ROLLUP_MIN_GROUP_SIZE {
+            if let Some(first) = group.first() {
+                let count = group.len();
+                let total_size = group
+                    .iter()
+                    .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                let rolled_up = ArtifactEntry {
+                    path_rel: format_rollup_path(parent_dir.as_deref(), ext.as_deref(), count),
+                    change_kind: first.change_kind,
+                    size_bytes: total_size,
+                    sha256: None,
+                    mtime_ms: None,
+                    is_text: false,
+                    text_excerpt: None,
+                };
+                candidates.push(CompactedCandidate {
+                    entry: rolled_up,
+                    is_key: false,
+                    is_rollup: true,
+                });
+            }
+        } else {
+            for entry in group {
+                candidates.push(CompactedCandidate {
+                    entry,
+                    is_key: false,
+                    is_rollup: false,
+                });
+            }
+        }
+    }
+    let extra_omitted = if candidates.len() > max_entries {
+        candidates.sort_by(|left, right| {
+            right
+                .is_key
+                .cmp(&left.is_key)
+                .then_with(|| left.entry.path_rel.cmp(&right.entry.path_rel))
+                .then_with(|| {
+                    change_kind_rank(left.entry.change_kind)
+                        .cmp(&change_kind_rank(right.entry.change_kind))
+                })
+        });
+        let overflow = candidates.len().saturating_sub(max_entries);
+        candidates.truncate(max_entries);
+        u32::try_from(overflow).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    candidates.sort_by(|left, right| {
+        left.entry
+            .path_rel
+            .cmp(&right.entry.path_rel)
+            .then_with(|| {
+                change_kind_rank(left.entry.change_kind)
+                    .cmp(&change_kind_rank(right.entry.change_kind))
+            })
+    });
+    (candidates, extra_omitted)
+}
+
+pub fn compact_artifact_entries_for_envelope(
+    entries: Vec<ArtifactEntry>,
+    max_entries: usize,
+) -> (Vec<ArtifactEntry>, u32) {
+    let (candidates, extra_omitted) = compact_artifact_entries_internal(entries, max_entries);
+    let compacted = candidates
+        .into_iter()
+        .map(|candidate| candidate.entry)
+        .collect();
+    (compacted, extra_omitted)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,27 +742,24 @@ pub fn compute_artifact_delta(
             .cmp(&right.path_rel)
             .then_with(|| left.change_kind.as_str().cmp(right.change_kind.as_str()))
     });
+    let total_entries_len = entries.len();
     let persisted_entries: Vec<ArtifactEntry> = entries
         .iter()
         .take(MAX_PERSISTED_ARTIFACTS)
         .cloned()
         .collect();
-    let capped_limit = inline_limit.min(MAX_ARTIFACT_DELTA_ENTRIES);
-    let mut inline_entries: Vec<ArtifactEntry> = entries
-        .iter()
-        .take(capped_limit)
-        .cloned()
+    let capped_limit = inline_limit
+        .min(MAX_INLINE_DELTA_ENTRIES)
+        .min(MAX_ARTIFACT_DELTA_ENTRIES);
+    let inline_candidates: Vec<ArtifactEntry> = entries
+        .into_iter()
         .map(|mut entry| {
             entry.text_excerpt = None;
             entry
         })
         .collect();
-    inline_entries.sort_by(|left, right| {
-        left.path_rel
-            .cmp(&right.path_rel)
-            .then_with(|| left.change_kind.as_str().cmp(right.change_kind.as_str()))
-    });
-    let omitted = entries.len().saturating_sub(inline_entries.len());
+    let (inline_entries, extra_omitted) =
+        compact_artifact_entries_for_envelope(inline_candidates, capped_limit);
     let mut delta = ArtifactDelta {
         exp_id: exp_id.clone(),
         entries: inline_entries,
@@ -590,8 +770,8 @@ pub fn compute_artifact_delta(
         }),
         walk_truncated: pre.walk_truncated
             || post.walk_truncated
-            || entries.len() > MAX_PERSISTED_ARTIFACTS,
-        omitted_entries: u32::try_from(omitted).unwrap_or(u32::MAX),
+            || total_entries_len > MAX_PERSISTED_ARTIFACTS,
+        omitted_entries: 0u32.saturating_add(extra_omitted),
     };
     let _ = delta.normalize_and_cap();
     ComputedArtifactDelta {
@@ -600,36 +780,48 @@ pub fn compute_artifact_delta(
     }
 }
 
+fn strip_tree_overview_metadata(entry: &mut ArtifactEntry) {
+    entry.sha256 = None;
+    entry.mtime_ms = None;
+    entry.text_excerpt = None;
+}
+
 pub fn workspace_tree_from_persisted(entries: Vec<ArtifactEntry>) -> Vec<ArtifactEntry> {
-    entries
-        .into_iter()
-        .take(MAX_WORKSPACE_TREE_ENTRIES)
-        .map(|mut entry| {
-            entry.text_excerpt = None;
-            entry
-        })
-        .collect()
+    let (mut compacted, _) =
+        compact_artifact_entries_for_envelope(entries, MAX_WORKSPACE_TREE_ENTRIES);
+    for entry in &mut compacted {
+        strip_tree_overview_metadata(entry);
+    }
+    compacted
 }
 
 pub fn walk_workspace_tree(root: &Path) -> Vec<ArtifactEntry> {
     let spec = CaptureArtifactsSpec::default();
-    let snapshot = walk_workspace_with_limit(root, &spec, MAX_WORKSPACE_TREE_ENTRIES);
-    snapshot
+    let snapshot = walk_workspace_with_limit(root, &spec, MAX_WORKSPACE_TREE_WALK_ENTRIES);
+    let raw_entries: Vec<ArtifactEntry> = snapshot
         .entries
         .into_iter()
-        .take(MAX_WORKSPACE_TREE_ENTRIES)
-        .map(|entry| {
-            let abs_path = root.join(&entry.path_rel);
-            let (is_text, _) = read_text_excerpt(&abs_path, entry.size_bytes);
-            ArtifactEntry {
-                path_rel: entry.path_rel,
-                change_kind: ArtifactChangeKind::Present,
-                size_bytes: entry.size_bytes,
-                sha256: None,
-                mtime_ms: entry.mtime_ms,
-                is_text,
-                text_excerpt: None,
+        .map(|entry| ArtifactEntry {
+            path_rel: entry.path_rel,
+            change_kind: ArtifactChangeKind::Present,
+            size_bytes: entry.size_bytes,
+            sha256: None,
+            mtime_ms: None,
+            is_text: false,
+            text_excerpt: None,
+        })
+        .collect();
+    let (compacted, _) = compact_artifact_entries_internal(raw_entries, MAX_WORKSPACE_TREE_ENTRIES);
+    compacted
+        .into_iter()
+        .map(|mut candidate| {
+            if !candidate.is_rollup {
+                let abs_path = root.join(&candidate.entry.path_rel);
+                let (is_text, _) = read_text_excerpt(&abs_path, candidate.entry.size_bytes);
+                candidate.entry.is_text = is_text;
             }
+            strip_tree_overview_metadata(&mut candidate.entry);
+            candidate.entry
         })
         .collect()
 }
