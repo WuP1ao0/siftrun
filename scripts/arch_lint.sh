@@ -2057,6 +2057,15 @@ fn unrelated_worker_streams() {
     return 0
 
 
+SR013_PHASE_A_STORE_METHODS = (
+    "record_run_artifacts",
+    "list_run_artifacts",
+    "search_run_artifacts_fts",
+    "upsert_repro_bookmark",
+    "list_repro_bookmarks",
+)
+
+
 def check_sr013_in_root(root: pathlib.Path) -> list[str]:
     violations: list[str] = []
 
@@ -2066,9 +2075,8 @@ def check_sr013_in_root(root: pathlib.Path) -> list[str]:
             "[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs: missing test_doubles.rs"
         )
     else:
-        td_clean = strip_rust_string_literals(
-            strip_rust_comments(td_path.read_text(encoding="utf-8"))
-        )
+        td_no_comments = strip_rust_comments(td_path.read_text(encoding="utf-8"))
+        td_clean = strip_rust_string_literals(td_no_comments)
         impl_res = extract_impl_block(td_clean, "ExperimentStore", "InMemoryStore")
         if impl_res is None:
             violations.append(
@@ -2106,6 +2114,23 @@ def check_sr013_in_root(root: pathlib.Path) -> list[str]:
                             violations.append(
                                 f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs:{lim_lineno}: InMemoryStore::{method_name} applies .{lim_match.group(1)}() before composite (seq, chunk_id) sort"
                             )
+            for method_name in SR013_PHASE_A_STORE_METHODS:
+                fn_res = extract_fn_body(impl_body, method_name)
+                if fn_res is None:
+                    violations.append(
+                        f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs: missing Phase A fn {method_name} in impl ExperimentStore for InMemoryStore"
+                    )
+                    continue
+                fn_rel_start, fn_body = fn_res
+                fn_abs_start = impl_start + fn_rel_start
+                fn_raw = td_no_comments[fn_abs_start : fn_abs_start + len(fn_body)]
+                fn_lineno = td_clean.count("\n", 0, fn_abs_start) + 1
+                if re.search(
+                    r'CoreError\s*::\s*StorageFailure\s*\([^)]*"unsupported"', fn_raw
+                ) or re.search(r"\b(?:unimplemented|todo)\s*!\s*\(", fn_body):
+                    violations.append(
+                        f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs:{fn_lineno}: InMemoryStore::{method_name} must implement Phase A parity instead of returning unsupported fallback"
+                    )
 
     summary_path = root / "crates" / "siftrun-worker" / "src" / "summary.rs"
     if not summary_path.is_file():
@@ -2262,6 +2287,44 @@ impl ExperimentStore for InMemoryStore {
             items.truncate(max_items);
         }
         Ok(items)
+    }
+
+    fn record_run_artifacts(
+        &self,
+        _exp_id: &ExperimentId,
+        _entries: &[ArtifactEntry],
+        _now_ms: i64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn list_run_artifacts(
+        &self,
+        _exp_id: &ExperimentId,
+        _limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn search_run_artifacts_fts(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn upsert_repro_bookmark(&self, _bookmark: &ReproBookmark) -> Result<i64, CoreError> {
+        Ok(1)
+    }
+
+    fn list_repro_bookmarks(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _limit: u32,
+    ) -> Result<Vec<ReproBookmark>, CoreError> {
+        Ok(Vec::new())
     }
 }
 """,
@@ -2462,13 +2525,83 @@ def run_sr013_self_test() -> int:
             print(
                 f"[FAIL] SR013 self-test tests: expected both SR013.3 violations, got {errs6}"
             )
+
+        for method_name in SR013_PHASE_A_STORE_METHODS:
+            phase_a_dir = sandbox_root / f"case_phase_a_missing_{method_name}"
+            build_synthetic_sr013_repo(phase_a_dir)
+            td_pa = phase_a_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+            src_pa = td_pa.read_text(encoding="utf-8")
+            fn_match = re.search(rf"\bfn\s+{re.escape(method_name)}\s*\(", src_pa)
+            fn_res = extract_fn_body(src_pa, method_name)
+            if fn_match is None or fn_res is None:
+                failures += 1
+                print(
+                    f"[FAIL] SR013 self-test phase_a {method_name}: synthetic repo missing method"
+                )
+                continue
+            body_start, body_text = fn_res
+            mutated = src_pa[: fn_match.start()] + src_pa[body_start + len(body_text) :]
+            td_pa.write_bytes(mutated.encode("utf-8"))
+            errs_pa = check_sr013_in_root(phase_a_dir)
+            if any("SR013.1" in e and method_name in e for e in errs_pa):
+                print(
+                    f"[PASS] SR013 self-test phase_a: removing InMemoryStore::{method_name} rejected"
+                )
+            else:
+                failures += 1
+                print(
+                    f"[FAIL] SR013 self-test phase_a: expected SR013.1 missing Phase A method violation for {method_name}, got {errs_pa}"
+                )
+
+        stub_dir = sandbox_root / "case_phase_a_unsupported_stub"
+        build_synthetic_sr013_repo(stub_dir)
+        td_stub = stub_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+        td_stub.write_bytes(
+            td_stub.read_text(encoding="utf-8")
+            .replace(
+                "    fn search_run_artifacts_fts(\n"
+                "        &self,\n"
+                "        _workspace_id: &WorkspaceId,\n"
+                "        _query: &str,\n"
+                "        _limit: u32,\n"
+                "    ) -> Result<Vec<ArtifactEntry>, CoreError> {\n"
+                "        Ok(Vec::new())\n"
+                "    }",
+                "    fn search_run_artifacts_fts(\n"
+                "        &self,\n"
+                "        _workspace_id: &WorkspaceId,\n"
+                "        _query: &str,\n"
+                "        _limit: u32,\n"
+                "    ) -> Result<Vec<ArtifactEntry>, CoreError> {\n"
+                '        Err(CoreError::StorageFailure("unsupported".to_owned()))\n'
+                "    }",
+            )
+            .encode("utf-8")
+        )
+        errs_stub = check_sr013_in_root(stub_dir)
+        if any(
+            "SR013.1" in e
+            and "search_run_artifacts_fts" in e
+            and "unsupported" in e
+            for e in errs_stub
+        ):
+            print(
+                "[PASS] SR013 self-test phase_a stub: returning unsupported fallback in InMemoryStore::search_run_artifacts_fts rejected"
+            )
+        else:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test phase_a stub: expected SR013.1 unsupported fallback violation, got {errs_stub}"
+            )
     finally:
         rmtree_force(sandbox_root)
 
     if failures > 0:
         print(f"sr013 self-test failed with {failures} failure(s)")
         return 1
-    print("sr013 self-test passed: baseline clean + all 4 negative regression cases rejected")
+    print(
+        "sr013 self-test passed: baseline clean + all negative regression cases rejected"
+    )
     return 0
 
 
@@ -3999,36 +4132,147 @@ def extract_rhs_until_block(code: str, start: int) -> str:
     return code[start:]
 
 
-def chain_identifiers(chain: str) -> list[str]:
-    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*", chain)
+PIPE_FIELD_ACCESS_RE = re.compile(r"\.\s*(?:stdout|stderr)\b(?!\s*\(\s*[^)\s])")
+
+SR016_NON_BINDING_KEYWORDS = frozenset(
+    {
+        "let",
+        "mut",
+        "ref",
+        "as",
+        "in",
+        "if",
+        "else",
+        "match",
+        "Some",
+        "None",
+        "Ok",
+        "Err",
+        "true",
+        "false",
+        "move",
+        "async",
+        "await",
+        "return",
+        "break",
+        "continue",
+        "loop",
+        "while",
+        "for",
+    }
+)
 
 
-def expr_touches_pipe(
-    rhs: str, env: dict[str, tuple[bool, bool, bool]]
+def find_last_pipe_field_access(expr: str) -> re.Match[str] | None:
+    last_match: re.Match[str] | None = None
+    for match in PIPE_FIELD_ACCESS_RE.finditer(expr):
+        last_match = match
+    return last_match
+
+
+def strip_dot_member_accesses(expr: str) -> str:
+    out: list[str] = []
+    idx = 0
+    n = len(expr)
+    while idx < n:
+        if expr[idx] == ".":
+            if idx + 1 < n and expr[idx + 1] == ".":
+                out.append("..")
+                idx += 2
+                continue
+            j = idx + 1
+            while j < n and expr[j].isspace():
+                j += 1
+            if j < n and (expr[j].isalpha() or expr[j] == "_"):
+                while j < n and is_ident_char(expr[j]):
+                    j += 1
+                k = j
+                while k < n and expr[k].isspace():
+                    k += 1
+                if k + 1 < n and expr[k : k + 2] == "::":
+                    m = k + 2
+                    while m < n and expr[m].isspace():
+                        m += 1
+                    if m < n and expr[m] == "<":
+                        angle_end = find_matching_close_angle_forward(expr, m)
+                        if angle_end is not None:
+                            k = angle_end
+                            while k < n and expr[k].isspace():
+                                k += 1
+                if k < n and expr[k] == "(":
+                    block = extract_balanced_block(expr, k, "(", ")")
+                    if block is not None:
+                        out.append(" ")
+                        idx = block[1]
+                        continue
+                out.append(" ")
+                idx = j
+                continue
+        out.append(expr[idx])
+        idx += 1
+    return "".join(out)
+
+
+def receiver_value_identifiers(expr: str) -> list[str]:
+    stripped = strip_dot_member_accesses(expr)
+    idents: list[str] = []
+    n = len(stripped)
+    for match in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", stripped):
+        start, end = match.span()
+        prev_idx = start - 1
+        while prev_idx >= 0 and stripped[prev_idx].isspace():
+            prev_idx -= 1
+        if prev_idx >= 1 and stripped[prev_idx - 1 : prev_idx + 1] == "::":
+            continue
+        next_idx = end
+        while next_idx < n and stripped[next_idx].isspace():
+            next_idx += 1
+        if next_idx + 1 < n and stripped[next_idx : next_idx + 2] == "::":
+            continue
+        ident = match.group(0)
+        if ident in SR016_NON_BINDING_KEYWORDS:
+            continue
+        idents.append(ident)
+    return idents
+
+
+def ident_is_pipe_binding(
+    ident: str, env: dict[str, tuple[bool, bool, bool]]
 ) -> bool:
-    if re.search(r"\.\s*(?:stdout|stderr)\b", rhs):
+    if ident in env:
+        return env[ident][0]
+    if ident in ("stdout", "stderr", "pipe"):
         return True
-    for ident in chain_identifiers(rhs):
-        if ident in ("stdout", "stderr", "pipe"):
-            return True
-        lowered = ident.lower()
-        if lowered.endswith("_stdout") or lowered.endswith("_stderr") or lowered.endswith("_pipe"):
-            return True
-        if ident in env and env[ident][0]:
-            return True
-    return False
+    lowered = ident.lower()
+    return (
+        lowered.endswith("_stdout")
+        or lowered.endswith("_stderr")
+        or lowered.endswith("_pipe")
+    )
+
+
+def pipe_state_for_expr(
+    expr: str, env: dict[str, tuple[bool, bool, bool]]
+) -> tuple[bool, bool]:
+    pipe_access = find_last_pipe_field_access(expr)
+    if pipe_access is not None:
+        suffix = expr[pipe_access.end() :]
+        return True, expr_has_one_arg_take(suffix)
+
+    idents = receiver_value_identifiers(expr)
+    pipe_idents = [ident for ident in idents if ident_is_pipe_binding(ident, env)]
+    if not pipe_idents:
+        return False, False
+    bounded = expr_has_one_arg_take(expr) or all(
+        ident in env and env[ident][1] for ident in pipe_idents
+    )
+    return True, bounded
 
 
 def binding_state_for_rhs(
     rhs: str, env: dict[str, tuple[bool, bool, bool]]
 ) -> tuple[bool, bool, bool]:
-    pipe = expr_touches_pipe(rhs, env)
-    bounded = False
-    if pipe:
-        rhs_idents = chain_identifiers(rhs)
-        bounded = expr_has_one_arg_take(rhs) or any(
-            ident in env and env[ident][1] for ident in rhs_idents
-        )
+    pipe, bounded = pipe_state_for_expr(rhs, env)
     command = bool(re.search(r"\bCommand\s*::\s*new\s*\(", rhs))
     return pipe, bounded, command
 
@@ -4091,13 +4335,29 @@ def brace_depths(text: str) -> list[int]:
 
 def collect_sr016_events(body: str) -> list[tuple[int, int, str, tuple]]:
     events: list[tuple[int, int, str, tuple]] = []
+    n = len(body)
+    is_wrapped_block = n >= 2 and body[0] == "{" and body[-1] == "}"
+    for idx, ch in enumerate(body):
+        if is_wrapped_block and (idx == 0 or idx == n - 1):
+            continue
+        if ch == "{":
+            events.append((idx, -1, "scope_enter", ()))
+        elif ch == "}":
+            events.append((idx, 2, "scope_exit", ()))
     binding_prefix = r"(?:(?:ref\s+)?mut\s+|ref\s+)?"
     some_pat = re.compile(
-        rf"\b(?:let|if\s+let|while\s+let)\s+Some\s*\(\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=\s*"
+        rf"\b(let|if\s+let|while\s+let)\s+(?:Some|Ok)\s*\(\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=\s*"
     )
     for match in some_pat.finditer(body):
+        keyword = match.group(1)
+        var_name = match.group(2)
         rhs = extract_rhs_until_block(body, match.end())
-        events.append((match.start(), 0, "bind", (match.group(1), rhs)))
+        bind_pos = match.start()
+        if keyword != "let":
+            rhs_end = match.end() + len(rhs)
+            if rhs_end < n and body[rhs_end] == "{":
+                bind_pos = rhs_end
+        events.append((bind_pos, 0, "bind", (var_name, rhs)))
     let_pat = re.compile(
         rf"\blet\s+{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*"
     )
@@ -4111,7 +4371,6 @@ def collect_sr016_events(body: str) -> list[tuple[int, int, str, tuple]]:
         j = match.end()
         paren = 0
         bracket = 0
-        n = len(body)
         while j < n:
             ch = body[j]
             if ch == "(":
@@ -4134,18 +4393,28 @@ def collect_sr016_events(body: str) -> list[tuple[int, int, str, tuple]]:
         block_text = block[0]
         depths = brace_depths(block_text)
         arm_pat = re.compile(
-            rf"\bSome\s*\(\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=>"
+            rf"\b(?:Some|Ok)\s*\(\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=>"
         )
         for arm in arm_pat.finditer(block_text):
             if arm.start() < len(depths) and depths[arm.start()] == 1:
-                events.append(
-                    (j + arm.start(), 0, "bind", (arm.group(1), scrutinee))
-                )
+                bind_pos = j + arm.start()
+                after_arrow = j + arm.end()
+                while after_arrow < n and body[after_arrow].isspace():
+                    after_arrow += 1
+                if after_arrow < n and body[after_arrow] == "{":
+                    bind_pos = after_arrow
+                events.append((bind_pos, 0, "bind", (arm.group(1), scrutinee)))
     map_pat = re.compile(
         rf"\.\s*(?:stdout|stderr)\s*(?:\.\s*take\s*\(\s*\))?\s*\.\s*(?:map|and_then|inspect)\s*\(\s*\|\s*{binding_prefix}([A-Za-z_][A-Za-z0-9_]*)\s*\|"
     )
     for match in map_pat.finditer(body):
-        events.append((match.start(), 0, "bind", (match.group(1), match.group(0))))
+        bind_pos = match.start()
+        after_bar = match.end()
+        while after_bar < n and body[after_bar].isspace():
+            after_bar += 1
+        if after_bar < n and body[after_bar] == "{":
+            bind_pos = after_bar
+        events.append((bind_pos, 0, "bind", (match.group(1), match.group(0))))
     for match in re.finditer(r"\.\s*(read_to_string|read_to_end)\s*\(", body):
         dot_pos = match.start()
         chain = extract_receiver_chain(body, dot_pos)
@@ -4155,22 +4424,6 @@ def collect_sr016_events(body: str) -> list[tuple[int, int, str, tuple]]:
         chain = extract_receiver_chain(body, dot_pos)
         events.append((dot_pos, 1, "output", (chain,)))
     return events
-
-
-def chain_is_pipe_receiver(
-    chain: str, env: dict[str, tuple[bool, bool, bool]]
-) -> bool:
-    if re.search(r"\.\s*(?:stdout|stderr)\b", chain):
-        return True
-    for ident in chain_identifiers(chain):
-        if ident in ("stdout", "stderr", "pipe"):
-            return True
-        lowered = ident.lower()
-        if lowered.endswith("_stdout") or lowered.endswith("_stderr") or lowered.endswith("_pipe"):
-            return True
-        if ident in env and env[ident][0]:
-            return True
-    return False
 
 
 def check_sr016_in_root(root: pathlib.Path) -> list[str]:
@@ -4195,10 +4448,17 @@ def check_sr016_in_root(root: pathlib.Path) -> list[str]:
             function_bodies = [(0, clean)]
         for fn_body_start, body in function_bodies:
             env: dict[str, tuple[bool, bool, bool]] = {}
+            env_stack: list[dict[str, tuple[bool, bool, bool]]] = []
             for pos, _order, kind, data in sorted(
                 collect_sr016_events(body), key=lambda item: (item[0], item[1])
             ):
-                if kind == "bind":
+                if kind == "scope_enter":
+                    env_stack.append(env)
+                    env = dict(env)
+                elif kind == "scope_exit":
+                    if env_stack:
+                        env = env_stack.pop()
+                elif kind == "bind":
                     var_name, rhs = data
                     if var_name == "_":
                         continue
@@ -4209,7 +4469,7 @@ def check_sr016_in_root(root: pathlib.Path) -> list[str]:
                         re.search(r"\bCommand\s*::\s*new\s*\(", chain)
                     ) or any(
                         ident in env and env[ident][2]
-                        for ident in chain_identifiers(chain)
+                        for ident in receiver_value_identifiers(chain)
                     )
                     if is_command:
                         lineno = clean.count("\n", 0, fn_body_start + pos) + 1
@@ -4218,13 +4478,8 @@ def check_sr016_in_root(root: pathlib.Path) -> list[str]:
                         )
                 elif kind == "read":
                     method_name, chain = data
-                    if not chain_is_pipe_receiver(chain, env):
-                        continue
-                    bounded = expr_has_one_arg_take(chain) or any(
-                        ident in env and env[ident][1]
-                        for ident in chain_identifiers(chain)
-                    )
-                    if bounded:
+                    is_pipe, bounded = pipe_state_for_expr(chain, env)
+                    if not is_pipe or bounded:
                         continue
                     lineno = clean.count("\n", 0, fn_body_start + pos) + 1
                     record(
@@ -4581,6 +4836,147 @@ def run_sr016_self_test() -> int:
             ),
             None,
         )
+        run_extra_case(
+            "sr016_2_shadowed_var_stdout_take_unbounded",
+            (
+                "fn shadowed_child_stdout_unbounded(first: &mut Child, second: Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut x = first.stdout.take().ok_or(\"no stdout\")?.take(limit);\n"
+                "    let mut first_buf = Vec::new();\n"
+                "    x.read_to_end(&mut first_buf)?;\n"
+                "    let (mut x, _) = (second, 0usize);\n"
+                "    let Some(mut s) = x.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut second_buf = Vec::new();\n"
+                "    s.read_to_end(&mut second_buf)?;\n"
+                "    Ok(second_buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_shadowed_var_stderr_chained_unbounded",
+            (
+                "fn shadowed_child_stderr_chained_unbounded(first: &mut Child, second: Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut child = first.stdout.take().ok_or(\"no stdout\")?.take(limit);\n"
+                "    let mut first_buf = Vec::new();\n"
+                "    child.read_to_end(&mut first_buf)?;\n"
+                "    let (mut child, _) = (second, 0usize);\n"
+                "    let mut p = child.stderr;\n"
+                "    let Some(mut s) = p.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut second_buf = Vec::new();\n"
+                "    s.read_to_end(&mut second_buf)?;\n"
+                "    Ok(second_buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_shadowed_stdout_name_reuse_unbounded",
+            (
+                "fn shadowed_stdout_var_reuse_unbounded(first: &mut Child, second: &mut Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let Some(mut stdout) = first.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut stdout = stdout.take(limit);\n"
+                "    let mut first_buf = Vec::new();\n"
+                "    stdout.read_to_end(&mut first_buf)?;\n"
+                "    let Some(mut s) = second.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut second_buf = Vec::new();\n"
+                "    s.read_to_end(&mut second_buf)?;\n"
+                "    Ok(second_buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_shadowed_var_direct_chain_read_unbounded",
+            (
+                "fn shadowed_child_direct_chain_unbounded(first: &mut Child, second: Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut x = first.stdout.take().ok_or(\"no stdout\")?.take(limit);\n"
+                "    let mut first_buf = Vec::new();\n"
+                "    x.read_to_end(&mut first_buf)?;\n"
+                "    let (mut x, _) = (second, 0usize);\n"
+                "    let mut second_buf = Vec::new();\n"
+                "    x.stdout.take().ok_or(\"no stdout\")?.read_to_end(&mut second_buf)?;\n"
+                "    Ok(second_buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_inner_block_bounded_shadow_leak_unbounded",
+            (
+                "fn inner_block_shadow_leak_unbounded(child: &mut Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let Some(mut pipe) = child.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    {\n"
+                "        let mut pipe = pipe.by_ref().take(limit);\n"
+                "        let mut first_buf = Vec::new();\n"
+                "        pipe.read_to_end(&mut first_buf)?;\n"
+                "    }\n"
+                "    let mut second_buf = Vec::new();\n"
+                "    pipe.read_to_end(&mut second_buf)?;\n"
+                "    Ok(second_buf)\n"
+                "}\n"
+            ),
+            "SR016.2",
+        )
+        run_extra_case(
+            "sr016_2_shadowed_var_stdout_stderr_bounded_positive",
+            (
+                "fn shadowed_child_pipes_bounded(first: &mut Child, second: Child, limit: u64) -> std::io::Result<Vec<u8>> {\n"
+                "    let mut x = first.stdout.take().ok_or(\"no stdout\")?.take(limit);\n"
+                "    let mut first_buf = Vec::new();\n"
+                "    x.read_to_end(&mut first_buf)?;\n"
+                "    let (mut x, _) = (second, 0usize);\n"
+                "    let Some(mut s) = x.stdout.take() else {\n"
+                "        return Ok(Vec::new());\n"
+                "    };\n"
+                "    let mut second_buf = Vec::new();\n"
+                "    s.take(limit).read_to_end(&mut second_buf)?;\n"
+                "    let mut p = x.stderr;\n"
+                "    let Some(mut e) = p.take() else {\n"
+                "        return Ok(second_buf);\n"
+                "    };\n"
+                "    let mut bounded_e = e.take(limit);\n"
+                "    let mut err_buf = Vec::new();\n"
+                "    bounded_e.read_to_end(&mut err_buf)?;\n"
+                "    Ok(second_buf)\n"
+                "}\n"
+            ),
+            None,
+        )
+        direct_env: dict[str, tuple[bool, bool, bool]] = {
+            "x": (True, True, False),
+            "child": (True, True, False),
+            "stdout": (True, True, False),
+            "stderr": (True, True, False),
+        }
+        direct_checks = [
+            ("child.stdout.take()", (True, False, False)),
+            ("x.stdout", (True, False, False)),
+            ("x.stderr.take()", (True, False, False)),
+            ("x.stdout.take().ok_or(\"no\")?.take(limit)", (True, True, False)),
+            ("x.take(limit).stdout.take()", (True, False, False)),
+            ("x.by_ref()", (True, True, False)),
+        ]
+        for rhs_expr, expected_state in direct_checks:
+            actual_state = binding_state_for_rhs(rhs_expr, direct_env)
+            if actual_state == expected_state:
+                print(
+                    f"[PASS] SR016 self-test binding_state_for_rhs({rhs_expr!r}): {actual_state}"
+                )
+            else:
+                failures += 1
+                print(
+                    f"[FAIL] SR016 self-test binding_state_for_rhs({rhs_expr!r}): expected {expected_state}, got {actual_state}"
+                )
     finally:
         rmtree_force(sandbox_root)
 
