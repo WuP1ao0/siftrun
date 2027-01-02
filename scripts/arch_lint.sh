@@ -2929,6 +2929,18 @@ SR013_PHASE_B_STORE_METHODS = (
     "get_experiment_guard",
 )
 
+SR013_PHASE_C_STORE_METHODS = (
+    "upsert_asset_cache",
+    "get_asset_cache",
+    "replace_paper_doc_and_contents",
+    "get_paper_doc",
+    "list_paper_docs",
+    "list_paper_chunks",
+    "search_paper_chunks_fts",
+    "list_paper_claims",
+    "update_paper_claim_status",
+)
+
 
 def check_sr013_in_root(root: pathlib.Path) -> list[str]:
     violations: list[str] = []
@@ -2981,6 +2993,7 @@ def check_sr013_in_root(root: pathlib.Path) -> list[str]:
             for phase_label, method_names in (
                 ("Phase A", SR013_PHASE_A_STORE_METHODS),
                 ("Phase B", SR013_PHASE_B_STORE_METHODS),
+                ("Phase C", SR013_PHASE_C_STORE_METHODS),
             ):
                 for method_name in method_names:
                     fn_res = extract_fn_body(impl_body, method_name)
@@ -2993,9 +3006,17 @@ def check_sr013_in_root(root: pathlib.Path) -> list[str]:
                     fn_abs_start = impl_start + fn_rel_start
                     fn_raw = td_no_comments[fn_abs_start : fn_abs_start + len(fn_body)]
                     fn_lineno = td_clean.count("\n", 0, fn_abs_start) + 1
-                    if re.search(
-                        r'CoreError\s*::\s*StorageFailure\s*\([^)]*"unsupported"', fn_raw
-                    ) or re.search(r"\b(?:unimplemented|todo)\s*!\s*\(", fn_body):
+                    if (
+                        re.search(
+                            r'(?:CoreError\s*::\s*)?StorageFailure\s*\([^)]*(?:r#*)?"(?i:unsupported)',
+                            fn_raw,
+                        )
+                        or re.search(r"\b(?:unimplemented|todo)\s*!\s*[\(\[\{]", fn_body)
+                        or re.search(
+                            rf"\bExperimentStore\b\s*>?\s*::\s*{re.escape(method_name)}\s*\(",
+                            fn_body,
+                        )
+                    ):
                         violations.append(
                             f"[FAIL] SR013.1 crates/siftrun-worker/src/test_doubles.rs:{fn_lineno}: InMemoryStore::{method_name} must implement {phase_label} parity instead of returning unsupported fallback"
                         )
@@ -3239,6 +3260,72 @@ impl ExperimentStore for InMemoryStore {
         _exp_id: &ExperimentId,
     ) -> Result<Option<EarlyStopGuard>, CoreError> {
         Ok(None)
+    }
+
+    fn upsert_asset_cache(&self, _record: &AssetCacheRecord) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn get_asset_cache(&self, _asset_id: &str) -> Result<Option<AssetCacheRecord>, CoreError> {
+        Ok(None)
+    }
+
+    fn replace_paper_doc_and_contents(
+        &self,
+        _doc: &PaperDocRecord,
+        _chunks: &[PaperChunkRecord],
+        _claims: &[PaperClaimRecord],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn get_paper_doc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _doc_id: &str,
+    ) -> Result<Option<PaperDocRecord>, CoreError> {
+        Ok(None)
+    }
+
+    fn list_paper_docs(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PaperDocRecord>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn list_paper_chunks(
+        &self,
+        _doc_id: &str,
+        _kind: Option<PaperChunkKind>,
+        _limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn search_paper_chunks_fts(
+        &self,
+        _doc_id: &str,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn list_paper_claims(
+        &self,
+        _doc_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<PaperClaimRecord>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn update_paper_claim_status(
+        &self,
+        _claim_id: &str,
+        _status: PaperClaimStatus,
+    ) -> Result<(), CoreError> {
+        Ok(())
     }
 }
 """,
@@ -3517,79 +3604,144 @@ def run_sr013_self_test() -> int:
         else:
             print("[PASS] SR013 self-test intact repo: repository passes SR013")
 
-        for method_name in SR013_PHASE_B_STORE_METHODS:
-            phase_b_dir = sandbox_root / f"case_phase_b_missing_{method_name}"
-            build_synthetic_sr013_repo(phase_b_dir)
-            td_pb = phase_b_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
-            src_pb = td_pb.read_text(encoding="utf-8")
-            fn_match = re.search(rf"\bfn\s+{re.escape(method_name)}\s*\(", src_pb)
-            fn_res = extract_fn_body(src_pb, method_name)
-            if fn_match is None or fn_res is None:
-                failures += 1
-                print(
-                    f"[FAIL] SR013 self-test phase_b {method_name}: synthetic repo missing method"
-                )
-                continue
-            body_start, body_text = fn_res
-            mutated = src_pb[: fn_match.start()] + src_pb[body_start + len(body_text) :]
-            td_pb.write_bytes(mutated.encode("utf-8"))
-            errs_pb = check_sr013_in_root(phase_b_dir)
-            if (
-                len(errs_pb) == 1
-                and "SR013.1" in errs_pb[0]
-                and "Phase B" in errs_pb[0]
-                and method_name in errs_pb[0]
-            ):
-                print(
-                    f"[PASS] SR013 self-test phase_b: removing InMemoryStore::{method_name} rejected"
-                )
-            else:
-                failures += 1
-                print(
-                    f"[FAIL] SR013 self-test phase_b: expected single SR013.1 missing Phase B method violation for {method_name}, got {errs_pb}"
-                )
-
-            for stub_label, stub_body in (
-                (
-                    "unsupported",
-                    '{\n        Err(CoreError::StorageFailure("unsupported".to_owned()))\n    }',
-                ),
-                ("todo", "{\n        todo!()\n    }"),
-                ("unimplemented", "{\n        unimplemented!()\n    }"),
-            ):
-                phase_b_stub_dir = (
-                    sandbox_root / f"case_phase_b_{stub_label}_{method_name}"
-                )
-                build_synthetic_sr013_repo(phase_b_stub_dir)
-                td_pb_stub = (
-                    phase_b_stub_dir
-                    / "crates"
-                    / "siftrun-worker"
-                    / "src"
-                    / "test_doubles.rs"
-                )
-                mutated_stub = (
-                    src_pb[:body_start]
-                    + stub_body
-                    + src_pb[body_start + len(body_text) :]
-                )
-                td_pb_stub.write_bytes(mutated_stub.encode("utf-8"))
-                errs_pb_stub = check_sr013_in_root(phase_b_stub_dir)
+        for phase_key, phase_label, method_names in (
+            ("phase_b", "Phase B", SR013_PHASE_B_STORE_METHODS),
+            ("phase_c", "Phase C", SR013_PHASE_C_STORE_METHODS),
+        ):
+            for method_name in method_names:
+                phase_dir = sandbox_root / f"case_{phase_key}_missing_{method_name}"
+                build_synthetic_sr013_repo(phase_dir)
+                td_p = phase_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+                src_p = td_p.read_text(encoding="utf-8")
+                fn_match = re.search(rf"\bfn\s+{re.escape(method_name)}\s*\(", src_p)
+                fn_res = extract_fn_body(src_p, method_name)
+                if fn_match is None or fn_res is None:
+                    failures += 1
+                    print(
+                        f"[FAIL] SR013 self-test {phase_key} {method_name}: synthetic repo missing method"
+                    )
+                    continue
+                body_start, body_text = fn_res
+                mutated = src_p[: fn_match.start()] + src_p[body_start + len(body_text) :]
+                td_p.write_bytes(mutated.encode("utf-8"))
+                errs_p = check_sr013_in_root(phase_dir)
                 if (
-                    len(errs_pb_stub) == 1
-                    and "SR013.1" in errs_pb_stub[0]
-                    and "Phase B" in errs_pb_stub[0]
-                    and method_name in errs_pb_stub[0]
-                    and "unsupported" in errs_pb_stub[0]
+                    len(errs_p) == 1
+                    and "SR013.1" in errs_p[0]
+                    and phase_label in errs_p[0]
+                    and method_name in errs_p[0]
                 ):
                     print(
-                        f"[PASS] SR013 self-test phase_b {stub_label}: {stub_label} fallback in InMemoryStore::{method_name} rejected"
+                        f"[PASS] SR013 self-test {phase_key}: removing InMemoryStore::{method_name} rejected"
                     )
                 else:
                     failures += 1
                     print(
-                        f"[FAIL] SR013 self-test phase_b {stub_label}: expected single SR013.1 violation for {method_name}, got {errs_pb_stub}"
+                        f"[FAIL] SR013 self-test {phase_key}: expected single SR013.1 missing {phase_label} method violation for {method_name}, got {errs_p}"
                     )
+
+                for stub_label, stub_body in (
+                    (
+                        "unsupported",
+                        '{\n        Err(CoreError::StorageFailure("unsupported".to_owned()))\n    }',
+                    ),
+                    ("todo", "{\n        todo!()\n    }"),
+                    ("unimplemented", "{\n        unimplemented!()\n    }"),
+                ):
+                    phase_stub_dir = (
+                        sandbox_root / f"case_{phase_key}_{stub_label}_{method_name}"
+                    )
+                    build_synthetic_sr013_repo(phase_stub_dir)
+                    td_p_stub = (
+                        phase_stub_dir
+                        / "crates"
+                        / "siftrun-worker"
+                        / "src"
+                        / "test_doubles.rs"
+                    )
+                    mutated_stub = (
+                        src_p[:body_start]
+                        + stub_body
+                        + src_p[body_start + len(body_text) :]
+                    )
+                    td_p_stub.write_bytes(mutated_stub.encode("utf-8"))
+                    errs_p_stub = check_sr013_in_root(phase_stub_dir)
+                    if (
+                        len(errs_p_stub) == 1
+                        and "SR013.1" in errs_p_stub[0]
+                        and phase_label in errs_p_stub[0]
+                        and method_name in errs_p_stub[0]
+                        and "unsupported" in errs_p_stub[0]
+                    ):
+                        print(
+                            f"[PASS] SR013 self-test {phase_key} {stub_label}: {stub_label} fallback in InMemoryStore::{method_name} rejected"
+                        )
+                    else:
+                        failures += 1
+                        print(
+                            f"[FAIL] SR013 self-test {phase_key} {stub_label}: expected single SR013.1 violation for {method_name}, got {errs_p_stub}"
+                        )
+
+        hardened_phase_c_cases = (
+            (
+                "unqualified_storage_failure",
+                "upsert_asset_cache",
+                '{\n        Err(StorageFailure("unsupported".into()))\n    }',
+            ),
+            (
+                "todo_brackets",
+                "get_asset_cache",
+                "{\n        todo![]\n    }",
+            ),
+            (
+                "unimplemented_braces",
+                "search_paper_chunks_fts",
+                "{\n        unimplemented!{}\n    }",
+            ),
+            (
+                "trait_self_delegation",
+                "get_paper_doc",
+                "{\n        ExperimentStore::get_paper_doc(self, _workspace_id, _doc_id)\n    }",
+            ),
+            (
+                "ufcs_trait_delegation",
+                "list_paper_docs",
+                "{\n        <Self as ExperimentStore>::list_paper_docs(self, _workspace_id)\n    }",
+            ),
+        )
+        for case_label, method_name, stub_body in hardened_phase_c_cases:
+            hc_dir = sandbox_root / f"case_phase_c_{case_label}"
+            build_synthetic_sr013_repo(hc_dir)
+            td_hc = hc_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
+            src_hc = td_hc.read_text(encoding="utf-8")
+            fn_res = extract_fn_body(src_hc, method_name)
+            if fn_res is None:
+                failures += 1
+                print(
+                    f"[FAIL] SR013 self-test phase_c {case_label}: synthetic repo missing {method_name}"
+                )
+                continue
+            body_start, body_text = fn_res
+            mutated_hc = (
+                src_hc[:body_start] + stub_body + src_hc[body_start + len(body_text) :]
+            )
+            td_hc.write_bytes(mutated_hc.encode("utf-8"))
+            errs_hc = check_sr013_in_root(hc_dir)
+            if (
+                len(errs_hc) == 1
+                and "SR013.1" in errs_hc[0]
+                and "Phase C" in errs_hc[0]
+                and method_name in errs_hc[0]
+                and "unsupported" in errs_hc[0]
+            ):
+                print(
+                    f"[PASS] SR013 self-test phase_c {case_label}: {case_label} stub in InMemoryStore::{method_name} rejected"
+                )
+            else:
+                failures += 1
+                print(
+                    f"[FAIL] SR013 self-test phase_c {case_label}: expected single SR013.1 violation for {method_name}, got {errs_hc}"
+                )
     finally:
         rmtree_force(sandbox_root)
 
