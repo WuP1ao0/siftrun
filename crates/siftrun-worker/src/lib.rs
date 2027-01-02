@@ -8,6 +8,7 @@ pub mod gpu_lease;
 pub mod gpu_queue;
 pub mod guard_driver;
 pub mod lineage;
+pub mod paper_parser;
 pub mod runtime;
 pub mod snapshot;
 mod summary;
