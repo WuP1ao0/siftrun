@@ -426,8 +426,8 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4581,
-        "live tools/list result drifted from 4581 bytes: {}",
+        4897,
+        "live tools/list result drifted from 4897 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1283,8 +1283,8 @@ fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4581,
-        "live tools/list result drifted from 4581 bytes: {}",
+        4897,
+        "live tools/list result drifted from 4897 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1398,8 +1398,8 @@ fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), B
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4581,
-        "live tools/list result drifted from 4581 bytes: {}",
+        4897,
+        "live tools/list result drifted from 4897 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1627,8 +1627,8 @@ fn mcp_stdio_artifact_delta_and_artifacts_query_mode_end_to_end() -> Result<(), 
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4581,
-        "live tools/list result drifted from 4581 bytes: {}",
+        4897,
+        "live tools/list result drifted from 4897 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1875,7 +1875,7 @@ fn mcp_stdio_compaction_restart_repro_brief_stage3_r3_e2e() -> Result<(), Box<dy
         .get("result")
         .ok_or("missing fresh tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
-    assert_eq!(list_result_json.len(), 4581);
+    assert_eq!(list_result_json.len(), 4897);
     assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
     let listed_tools = list_result["tools"]
         .as_array()
@@ -2226,7 +2226,7 @@ fn mcp_stdio_compare_multi_run_lineage_and_external_wandb_e2e() -> Result<(), Bo
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
-    assert_eq!(list_result_json.len(), 4581);
+    assert_eq!(list_result_json.len(), 4897);
     assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
 
     let (sub_a, err_a) = client.call_tool(
@@ -2373,6 +2373,154 @@ fn mcp_stdio_compare_multi_run_lineage_and_external_wandb_e2e() -> Result<(), Bo
     let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
     assert!(exit_status.success());
     assert!(line_count >= 6);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_streaming_early_stop_guard_target_reached_and_validation_e2e()
+-> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("streaming_guard_e2e")?;
+    let python = find_python_binary().ok_or("python interpreter not found")?;
+
+    let train_script = concat!(
+        "import time\n",
+        "print('step=1 total_loss=0.90', flush=True)\n",
+        "print('step=2 total_loss=0.20', flush=True)\n",
+        "time.sleep(30)\n",
+    );
+    std::fs::write(ws.path().join("train_guard.py"), train_script)?;
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(list_result_json.len(), 4897);
+    assert!(
+        list_result_json.len() <= 5100,
+        "live tools/list {} exceeded 5100B headroom target",
+        list_result_json.len()
+    );
+    assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
+    let tools = list_result["tools"]
+        .as_array()
+        .ok_or("tools/list missing tools array")?;
+    assert_eq!(tools.len(), 4);
+    let exp_submit_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("exp_submit"))
+        .ok_or("missing exp_submit tool")?;
+    let guard_props = exp_submit_tool["inputSchema"]["properties"]["guard"]["properties"]
+        .as_object()
+        .ok_or("missing inline guard properties")?;
+    for key in [
+        "target_metric",
+        "goal",
+        "threshold",
+        "patience_steps",
+        "plateau_epsilon",
+        "nan_patience",
+    ] {
+        assert!(
+            guard_props.contains_key(key),
+            "exp_submit guard schema missing key {key}"
+        );
+    }
+
+    let (bad_env, bad_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "bad_guard_e2e",
+            "command": [python.as_str(), "train_guard.py"],
+            "target": { "kind": "local" },
+            "run_audit": false,
+            "guard": {
+                "target_metric": "   ",
+                "goal": "min",
+                "threshold": 0.25
+            }
+        }),
+    )?;
+    assert!(bad_err);
+    assert_eq!(bad_env["status"], json!("error"));
+    assert_eq!(bad_env["error"]["code"], json!("INVALID_INPUT"));
+
+    let (ws_before, ws_before_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_before_err);
+    assert_eq!(ws_before["data"]["recent_experiments"], json!([]));
+
+    let started = Instant::now();
+    let (sub_env, sub_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "guard_e2e_target",
+            "command": [python.as_str(), "train_guard.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 60,
+            "run_audit": false,
+            "wait_secs": 30,
+            "guard": {
+                "target_metric": "total_loss",
+                "goal": "min",
+                "threshold": 0.25
+            }
+        }),
+    )?;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "live stdio early stop took too long: {elapsed:?}"
+    );
+    assert!(!sub_err, "exp_submit with guard failed: {sub_env}");
+    assert_eq!(sub_env["status"], json!("ok"));
+    assert_eq!(sub_env["data"]["status"], json!("succeeded"));
+    assert_eq!(sub_env["data"]["exit_code"], json!(0));
+    assert_eq!(
+        sub_env["data"]["guard_verdict"]["trigger"],
+        json!("target_reached")
+    );
+    let observed = sub_env["data"]["guard_verdict"]["observed_value"]
+        .as_f64()
+        .ok_or("missing guard_verdict.observed_value")?;
+    assert!((observed - 0.20).abs() <= 1e-6);
+    assert_eq!(sub_env["data"]["guard_verdict"]["step"], json!(2));
+    let exp_id = sub_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp_id")?
+        .to_owned();
+
+    let (status_env, status_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "status",
+            "exp_id": exp_id
+        }),
+    )?;
+    assert!(!status_err);
+    assert_eq!(status_env["data"]["current_status"], json!("succeeded"));
+    assert_eq!(
+        status_env["data"]["guard_verdict"]["trigger"],
+        json!("target_reached")
+    );
+
+    let (summary_env, summary_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_id,
+            "mode": "summary"
+        }),
+    )?;
+    assert!(!summary_err);
+    assert_eq!(
+        summary_env["data"]["guard_verdict"]["trigger"],
+        json!("target_reached")
+    );
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 7);
     assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }

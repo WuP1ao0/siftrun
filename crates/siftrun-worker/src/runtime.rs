@@ -11,16 +11,16 @@ use siftrun_core::{
     ArtifactDelta, ArtifactEntry, ArtifactRef, AuditMode, AuditRequest, AuditSeverity,
     AuditSummary, AuditVerdict, AuditorStatus, BoundedJson, CancelToken, CaptureArtifactsSpec,
     Clock, CommandExecutor, CompressionStats, ControlAction, CoreError, DEFAULT_LOG_LIMIT,
-    DEFAULT_RECENT_LIMIT, ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination,
-    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord,
-    ExperimentStatus, ExperimentStore, ExternalRunReader, LogAndMetricsData, LogAndMetricsInput,
-    LogChunkRecord, LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink,
-    MAX_ENVELOPE_BYTES, MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT,
-    MetricPointView, MetricQuery, NewExperiment, NewLogChunk, PaperAuditor, RequestId,
-    ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS, StatusTransition, TruncationMeta,
-    WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, encode_seq_cursor,
-    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
-    validate_timeout_secs, validate_wait_secs,
+    DEFAULT_RECENT_LIMIT, EarlyStopGuard, ExecRequest, ExecTargetKind, ExecTargetSpec,
+    ExecTermination, ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId,
+    ExperimentRecord, ExperimentStatus, ExperimentStore, ExternalRunReader, ExtractedMetric,
+    GuardTrigger, GuardVerdict, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogLineView,
+    LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES, MAX_ID_LEN,
+    MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment,
+    NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS,
+    StatusTransition, TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput,
+    encode_seq_cursor, truncate_utf8_bytes, validate_env_map, validate_experiment_name,
+    validate_relative_path, validate_timeout_secs, validate_wait_secs,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
@@ -30,6 +30,10 @@ use crate::compare::{CompareExecutionContext, build_compare_data, maybe_persist_
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
+use crate::guard_driver::{
+    GuardVerdictCache, StreamingGuardEvaluator, guard_trigger_reason, is_unsupported_store_error,
+    reconstruct_guard_verdict_from_store,
+};
 use crate::snapshot::{self, MAX_PERSISTED_ARTIFACTS, SnapshotPhase, WorkspaceSnapshot};
 use crate::summary::{
     SUMMARY_CHUNK_SCAN_MIN_LIMIT, SUMMARY_ENVELOPE_FRAME_RESERVE_BYTES, SUMMARY_METRIC_SCAN_LIMIT,
@@ -330,38 +334,48 @@ struct StreamingLogSink {
     stdout_coalescer: Mutex<StreamCoalescer>,
     stderr_coalescer: Mutex<StreamCoalescer>,
     metric_dedup: Mutex<CrossChunkMetricDedup>,
+    cancel_token: CancelToken,
+    guard_evaluator: Option<Mutex<StreamingGuardEvaluator>>,
     seq: AtomicU64,
     had_output: AtomicBool,
 }
 
+struct StreamingLogSinkInit {
+    exp_id: ExperimentId,
+    store: Arc<dyn ExperimentStore>,
+    log_processor: Arc<dyn LogProcessor>,
+    clock: Arc<dyn Clock>,
+    artifact_ref: Option<ArtifactRef>,
+    raw_log_path: Option<PathBuf>,
+    framing: StreamFramingConfig,
+    cancel_token: CancelToken,
+    guard: Option<EarlyStopGuard>,
+}
+
 impl StreamingLogSink {
-    fn new(
-        exp_id: ExperimentId,
-        store: Arc<dyn ExperimentStore>,
-        log_processor: Arc<dyn LogProcessor>,
-        clock: Arc<dyn Clock>,
-        artifact_ref: Option<ArtifactRef>,
-        raw_log_path: Option<PathBuf>,
-        framing: StreamFramingConfig,
-    ) -> Self {
+    fn new(init: StreamingLogSinkInit) -> Self {
         Self {
-            exp_id,
-            store,
-            log_processor,
-            clock,
-            artifact_ref,
-            raw_log_path,
-            max_raw_artifact_bytes: framing.max_raw_artifact_bytes,
+            exp_id: init.exp_id,
+            store: init.store,
+            log_processor: init.log_processor,
+            clock: init.clock,
+            artifact_ref: init.artifact_ref,
+            raw_log_path: init.raw_log_path,
+            max_raw_artifact_bytes: init.framing.max_raw_artifact_bytes,
             raw_file: Mutex::new(RawArtifactWriterState::new()),
             stdout_coalescer: Mutex::new(StreamCoalescer::new(
-                framing.flush_bytes,
-                framing.flush_interval_ms,
+                init.framing.flush_bytes,
+                init.framing.flush_interval_ms,
             )),
             stderr_coalescer: Mutex::new(StreamCoalescer::new(
-                framing.flush_bytes,
-                framing.flush_interval_ms,
+                init.framing.flush_bytes,
+                init.framing.flush_interval_ms,
             )),
             metric_dedup: Mutex::new(CrossChunkMetricDedup::new()),
+            cancel_token: init.cancel_token,
+            guard_evaluator: init
+                .guard
+                .map(|g| Mutex::new(StreamingGuardEvaluator::new(g))),
             seq: AtomicU64::new(1),
             had_output: AtomicBool::new(false),
         }
@@ -369,6 +383,28 @@ impl StreamingLogSink {
 
     pub(crate) fn had_output(&self) -> bool {
         self.had_output.load(Ordering::Acquire)
+    }
+
+    fn guard_verdict(&self) -> Option<GuardVerdict> {
+        let evaluator = self.guard_evaluator.as_ref()?;
+        let guard = lock_unpoisoned(evaluator);
+        guard.verdict()
+    }
+
+    fn evaluate_guard_metrics(&self, metrics: &[ExtractedMetric]) {
+        if metrics.is_empty() || self.cancel_token.is_cancelled() {
+            return;
+        }
+        let Some(evaluator) = self.guard_evaluator.as_ref() else {
+            return;
+        };
+        let triggered = {
+            let mut guard = lock_unpoisoned(evaluator);
+            guard.evaluate_chunk_metrics(metrics).is_some()
+        };
+        if triggered {
+            self.cancel_token.cancel();
+        }
     }
 
     fn append_raw_artifact(&self, bytes: &[u8]) {
@@ -427,6 +463,12 @@ impl StreamingLogSink {
         }
         let processed = self.log_processor.process_chunk(stream, bytes);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let guard_metrics =
+            if self.guard_evaluator.is_some() && !processed.extracted_metrics.is_empty() {
+                processed.extracted_metrics.clone()
+            } else {
+                Vec::new()
+            };
         let filtered_metrics = if processed.extracted_metrics.is_empty() {
             Vec::new()
         } else {
@@ -452,6 +494,7 @@ impl StreamingLogSink {
                 .store
                 .record_metrics(&self.exp_id, seq, now_ms, &filtered_metrics);
         }
+        self.evaluate_guard_metrics(&guard_metrics);
     }
 
     fn coalescer_for(&self, stream: LogStream) -> &Mutex<StreamCoalescer> {
@@ -568,6 +611,7 @@ pub struct WorkerRuntime {
     runtime_env_cache: Mutex<Option<RuntimeEnvSnapshot>>,
     artifact_captures: Arc<Mutex<HashMap<ExperimentId, PendingArtifactCapture>>>,
     artifact_deltas: Arc<Mutex<ArtifactDeltaCache>>,
+    guard_verdicts: Arc<Mutex<GuardVerdictCache>>,
 }
 
 impl WorkerRuntime {
@@ -605,6 +649,7 @@ impl WorkerRuntime {
             runtime_env_cache: Mutex::new(None),
             artifact_captures: Arc::new(Mutex::new(HashMap::new())),
             artifact_deltas: Arc::new(Mutex::new(ArtifactDeltaCache::new())),
+            guard_verdicts: Arc::new(Mutex::new(GuardVerdictCache::new())),
         })
     }
 
@@ -746,6 +791,16 @@ impl WorkerRuntime {
     fn artifact_delta_for(&self, exp_id: &ExperimentId) -> Option<ArtifactDelta> {
         let guard = lock_unpoisoned(&self.artifact_deltas);
         guard.get(exp_id).cloned()
+    }
+
+    fn guard_verdict_for(&self, exp_id: &ExperimentId) -> Option<GuardVerdict> {
+        {
+            let guard = lock_unpoisoned(&self.guard_verdicts);
+            if let Some(verdict) = guard.get(exp_id) {
+                return Some(verdict);
+            }
+        }
+        reconstruct_guard_verdict_from_store(self.store.as_ref(), exp_id)
     }
 
     async fn load_artifacts_tree(&self, latest_exp_id: Option<ExperimentId>) -> Vec<ArtifactEntry> {
@@ -961,6 +1016,7 @@ impl WorkerRuntime {
         let rpc_started = Instant::now();
         input.validate()?;
         let capture_spec = input.capture_artifacts.clone();
+        let submitted_guard = input.guard.clone();
         let name = validate_experiment_name(&input.name)?.to_owned();
         if input.command.is_empty() || input.command[0].trim().is_empty() {
             return Err(CoreError::InvalidInput(
@@ -1079,6 +1135,14 @@ impl WorkerRuntime {
             return Err(err);
         }
 
+        if let Some(ref guard) = submitted_guard
+            && let Err(err) = self.store.set_experiment_guard(&record.exp_id, Some(guard))
+            && !is_unsupported_store_error(&err)
+        {
+            self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+            return Err(err);
+        }
+
         self.capture_and_record_lineage(&record).await;
 
         if blocked_by_audit_fail {
@@ -1100,6 +1164,7 @@ impl WorkerRuntime {
                     exit_code: None,
                     summary: None,
                     artifact_delta: None,
+                    guard_verdict: None,
                     next_hint: "inspect audit_summary findings before retrying".to_owned(),
                 },
                 true,
@@ -1113,7 +1178,7 @@ impl WorkerRuntime {
             capture_spec.as_ref(),
         )
         .await;
-        self.spawn_experiment_task(record.clone(), executor);
+        self.spawn_experiment_task(record.clone(), executor, submitted_guard);
 
         if wait_secs == 0 {
             return Ok((
@@ -1125,6 +1190,7 @@ impl WorkerRuntime {
                     exit_code: None,
                     summary: None,
                     artifact_delta: None,
+                    guard_verdict: None,
                     next_hint: submit_next_hint(DEFAULT_SUBMIT_NEXT_HINT, audit_unchanged),
                 },
                 degraded,
@@ -1137,6 +1203,7 @@ impl WorkerRuntime {
             .await?;
         if final_rec.status.is_terminal() {
             let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
+            let guard_verdict = self.guard_verdict_for(&final_rec.exp_id);
             let mut outer = ExpSubmitData {
                 exp_id: final_rec.exp_id.clone(),
                 status: final_rec.status,
@@ -1145,6 +1212,7 @@ impl WorkerRuntime {
                 exit_code: final_rec.exit_code,
                 summary: None,
                 artifact_delta,
+                guard_verdict,
                 next_hint: submit_next_hint(TERMINAL_NEXT_HINT, audit_unchanged),
             };
             let budget = compute_inline_summary_budget(&outer);
@@ -1161,6 +1229,7 @@ impl WorkerRuntime {
                 exit_code: None,
                 summary: None,
                 artifact_delta: None,
+                guard_verdict: None,
                 next_hint: submit_next_hint(STILL_RUNNING_NEXT_HINT, audit_unchanged),
             },
             degraded,
@@ -1175,6 +1244,11 @@ impl WorkerRuntime {
     ) -> Result<(ExpSubmitData, bool), CoreError> {
         if wait_secs == 0 {
             let audit_summary = self.store.get_latest_audit(&existing.exp_id)?;
+            let guard_verdict = if existing.status.is_terminal() {
+                self.guard_verdict_for(&existing.exp_id)
+            } else {
+                None
+            };
             return Ok((
                 ExpSubmitData {
                     exp_id: existing.exp_id,
@@ -1184,6 +1258,7 @@ impl WorkerRuntime {
                     exit_code: None,
                     summary: None,
                     artifact_delta: None,
+                    guard_verdict,
                     next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
                 },
                 false,
@@ -1197,6 +1272,7 @@ impl WorkerRuntime {
         let audit_summary = self.store.get_latest_audit(&final_rec.exp_id)?;
         if final_rec.status.is_terminal() {
             let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
+            let guard_verdict = self.guard_verdict_for(&final_rec.exp_id);
             let mut outer = ExpSubmitData {
                 exp_id: final_rec.exp_id.clone(),
                 status: final_rec.status,
@@ -1205,6 +1281,7 @@ impl WorkerRuntime {
                 exit_code: final_rec.exit_code,
                 summary: None,
                 artifact_delta,
+                guard_verdict,
                 next_hint: TERMINAL_NEXT_HINT.to_owned(),
             };
             let budget = compute_inline_summary_budget(&outer);
@@ -1220,6 +1297,7 @@ impl WorkerRuntime {
                 exit_code: None,
                 summary: None,
                 artifact_delta: None,
+                guard_verdict: None,
                 next_hint: STILL_RUNNING_NEXT_HINT.to_owned(),
             },
             false,
@@ -1470,6 +1548,11 @@ impl WorkerRuntime {
                 } else {
                     None
                 };
+                let guard_verdict = if record.status.is_terminal() {
+                    self.guard_verdict_for(&exp_id)
+                } else {
+                    None
+                };
                 let mut outer = ExpControlData {
                     action: ControlAction::Status,
                     exp_id: Some(record.exp_id),
@@ -1485,6 +1568,7 @@ impl WorkerRuntime {
                     },
                     summary: None,
                     artifact_delta,
+                    guard_verdict,
                 };
                 if attach_inline {
                     let budget = compute_inline_summary_budget(&outer);
@@ -1545,11 +1629,50 @@ impl WorkerRuntime {
                         audit_summary: None,
                         summary: None,
                         artifact_delta: None,
+                        guard_verdict: None,
                     },
                     false,
                 ))
             }
         }
+    }
+
+    fn build_cancel_response(
+        &self,
+        exp_id: ExperimentId,
+        previous_status: ExperimentStatus,
+        current: ExperimentRecord,
+        guard_verdict: Option<GuardVerdict>,
+    ) -> Result<ExpControlData, CoreError> {
+        let audit_summary = self.store.get_latest_audit(&exp_id)?;
+        let attach_inline = current.status.is_terminal();
+        let artifact_delta = if current.status.is_terminal() {
+            self.artifact_delta_for(&exp_id)
+        } else {
+            None
+        };
+        let mut outer = ExpControlData {
+            action: ControlAction::Cancel,
+            exp_id: Some(exp_id.clone()),
+            previous_status: Some(previous_status),
+            current_status: Some(current.status),
+            new_exp_id: None,
+            exit_code: current.exit_code,
+            recovered_exp_ids: Vec::new(),
+            audit_summary: if attach_inline {
+                cobudget_audit_summary_for_inline(audit_summary)
+            } else {
+                audit_summary
+            },
+            summary: None,
+            artifact_delta,
+            guard_verdict,
+        };
+        if attach_inline {
+            let budget = compute_inline_summary_budget(&outer);
+            outer.summary = self.build_inline_summary(&exp_id, Some(budget));
+        }
+        Ok(outer)
     }
 
     async fn cancel_experiment_inner(
@@ -1563,6 +1686,14 @@ impl WorkerRuntime {
             .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))?;
         let previous_status = existing.status;
         if previous_status.is_terminal() {
+            if let Some(guard_verdict) = self.guard_verdict_for(&exp_id) {
+                return self.build_cancel_response(
+                    exp_id,
+                    previous_status,
+                    existing,
+                    Some(guard_verdict),
+                );
+            }
             return Err(CoreError::InvalidStateTransition {
                 from: previous_status.to_string(),
                 to: ExperimentStatus::Cancelled.to_string(),
@@ -1620,34 +1751,12 @@ impl WorkerRuntime {
             )
             .await;
         }
-        let audit_summary = self.store.get_latest_audit(&exp_id)?;
-        let attach_inline = current.status.is_terminal();
-        let artifact_delta = if current.status.is_terminal() {
-            self.artifact_delta_for(&exp_id)
+        let guard_verdict = if current.status.is_terminal() {
+            self.guard_verdict_for(&exp_id)
         } else {
             None
         };
-        let mut outer = ExpControlData {
-            action: ControlAction::Cancel,
-            exp_id: Some(exp_id.clone()),
-            previous_status: Some(previous_status),
-            current_status: Some(current.status),
-            new_exp_id: None,
-            exit_code: current.exit_code,
-            recovered_exp_ids: Vec::new(),
-            audit_summary: if attach_inline {
-                cobudget_audit_summary_for_inline(audit_summary)
-            } else {
-                audit_summary
-            },
-            summary: None,
-            artifact_delta,
-        };
-        if attach_inline {
-            let budget = compute_inline_summary_budget(&outer);
-            outer.summary = self.build_inline_summary(&exp_id, Some(budget));
-        }
-        Ok(outer)
+        self.build_cancel_response(exp_id, previous_status, current, guard_verdict)
     }
 
     async fn retry_experiment_inner(
@@ -1669,6 +1778,11 @@ impl WorkerRuntime {
             });
         }
         let executor = self.executor_for_target(&original.target)?;
+        let inherited_guard = match self.store.get_experiment_guard(&original.exp_id) {
+            Ok(guard) => guard,
+            Err(err) if is_unsupported_store_error(&err) => None,
+            Err(err) => return Err(err),
+        };
         let existing_audit = self.store.get_latest_audit(&original.exp_id)?;
         let should_reaudit = self.config.workspace.require_audit
             || existing_audit.as_ref().is_some_and(|summary| {
@@ -1737,6 +1851,16 @@ impl WorkerRuntime {
             return Err(err);
         }
 
+        if let Some(ref guard) = inherited_guard
+            && let Err(err) = self
+                .store
+                .set_experiment_guard(&created.exp_id, Some(guard))
+            && !is_unsupported_store_error(&err)
+        {
+            self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+            return Err(err);
+        }
+
         self.capture_and_record_lineage(&created).await;
 
         if blocked_by_audit_fail {
@@ -1761,6 +1885,7 @@ impl WorkerRuntime {
                     audit_summary,
                     summary: None,
                     artifact_delta: None,
+                    guard_verdict: None,
                 },
                 true,
             ));
@@ -1768,7 +1893,7 @@ impl WorkerRuntime {
 
         self.prepare_artifact_capture(&created.exp_id, &created.command, &created.target, None)
             .await;
-        self.spawn_experiment_task(created.clone(), executor);
+        self.spawn_experiment_task(created.clone(), executor, inherited_guard);
 
         if wait_secs == 0 {
             return Ok((
@@ -1783,6 +1908,7 @@ impl WorkerRuntime {
                     audit_summary,
                     summary: None,
                     artifact_delta: None,
+                    guard_verdict: None,
                 },
                 degraded,
             ));
@@ -1795,6 +1921,11 @@ impl WorkerRuntime {
         let attach_inline = final_rec.status.is_terminal();
         let artifact_delta = if final_rec.status.is_terminal() {
             self.artifact_delta_for(&final_rec.exp_id)
+        } else {
+            None
+        };
+        let guard_verdict = if final_rec.status.is_terminal() {
+            self.guard_verdict_for(&final_rec.exp_id)
         } else {
             None
         };
@@ -1813,6 +1944,7 @@ impl WorkerRuntime {
             },
             summary: None,
             artifact_delta,
+            guard_verdict,
         };
         if attach_inline {
             let budget = compute_inline_summary_budget(&outer);
@@ -1911,6 +2043,7 @@ impl WorkerRuntime {
                     artifact_ref: None,
                     artifacts: Vec::new(),
                     compare: Some(compare_data),
+                    guard_verdict: None,
                 },
                 page_meta: None,
                 fetched_chunks: Vec::new(),
@@ -1987,6 +2120,7 @@ impl WorkerRuntime {
                     artifact_ref,
                     artifacts,
                     compare: None,
+                    guard_verdict: None,
                 },
                 page_meta: None,
                 fetched_chunks: Vec::new(),
@@ -2054,12 +2188,14 @@ impl WorkerRuntime {
                         .and_then(|list| list.into_iter().find_map(|chunk| chunk.artifact_ref))
                 });
             let max_items = usize::try_from(limit).unwrap_or(usize::MAX);
+            let guard_verdict = self.guard_verdict_for(&input.exp_id);
             let assembled = assemble_summary(SummaryAssemblyInput {
                 exp_id: &input.exp_id,
                 compression: &compression,
                 chunks: &chunks,
                 metric_records: &metric_records,
                 artifact_ref: artifact_ref.as_ref(),
+                guard_verdict: guard_verdict.as_ref(),
                 line_limit: max_items,
                 metric_limit: max_items,
                 max_data_bytes,
@@ -2075,6 +2211,7 @@ impl WorkerRuntime {
                     artifact_ref,
                     artifacts: Vec::new(),
                     compare: None,
+                    guard_verdict,
                 },
                 page_meta: None,
                 fetched_chunks: Vec::new(),
@@ -2221,6 +2358,7 @@ impl WorkerRuntime {
                 artifact_ref,
                 artifacts: Vec::new(),
                 compare: None,
+                guard_verdict: None,
             },
             page_meta,
             fetched_chunks,
@@ -2359,7 +2497,12 @@ impl WorkerRuntime {
         Ok(recovered.into_iter().collect())
     }
 
-    fn spawn_experiment_task(&self, record: ExperimentRecord, executor: Arc<dyn CommandExecutor>) {
+    fn spawn_experiment_task(
+        &self,
+        record: ExperimentRecord,
+        executor: Arc<dyn CommandExecutor>,
+        guard: Option<EarlyStopGuard>,
+    ) {
         let cancel_token = CancelToken::new();
         let finished = Arc::new(AtomicBool::new(false));
         let done = Arc::new(Notify::new());
@@ -2380,6 +2523,7 @@ impl WorkerRuntime {
         let active_tasks = Arc::clone(&self.active_tasks);
         let artifact_captures = Arc::clone(&self.artifact_captures);
         let artifact_deltas = Arc::clone(&self.artifact_deltas);
+        let guard_verdicts = Arc::clone(&self.guard_verdicts);
 
         tokio::spawn(async move {
             let _cleanup = ActiveTaskCleanup {
@@ -2429,19 +2573,21 @@ impl WorkerRuntime {
 
             let (artifact_ref, raw_log_path) =
                 build_raw_log_artifact_paths(&config, &record.exp_id);
-            let streaming_sink = Arc::new(StreamingLogSink::new(
-                record.exp_id.clone(),
-                Arc::clone(&store),
+            let streaming_sink = Arc::new(StreamingLogSink::new(StreamingLogSinkInit {
+                exp_id: record.exp_id.clone(),
+                store: Arc::clone(&store),
                 log_processor,
-                Arc::clone(&clock),
+                clock: Arc::clone(&clock),
                 artifact_ref,
                 raw_log_path,
-                StreamFramingConfig {
+                framing: StreamFramingConfig {
                     flush_bytes: config.stream_flush_bytes,
                     flush_interval_ms: config.stream_flush_interval_ms,
                     max_raw_artifact_bytes: config.max_raw_artifact_bytes,
                 },
-            ));
+                cancel_token: cancel_token.clone(),
+                guard,
+            }));
             let sink: Arc<dyn LogStreamSink> =
                 Arc::clone(&streaming_sink) as Arc<dyn LogStreamSink>;
 
@@ -2513,72 +2659,95 @@ impl WorkerRuntime {
             }
             streaming_sink.finish();
 
-            let (to_status, reason, exit_code, os_pid) = match outcome {
-                Ok(exec_outcome) => match exec_outcome.termination {
-                    ExecTermination::Cancelled => (
-                        ExperimentStatus::Cancelled,
-                        "cancelled".to_owned(),
-                        exec_outcome.exit_code,
-                        exec_outcome.os_pid,
-                    ),
-                    ExecTermination::TimedOut => (
-                        ExperimentStatus::TimedOut,
-                        "execution_timeout".to_owned(),
-                        exec_outcome.exit_code,
-                        exec_outcome.os_pid,
-                    ),
-                    ExecTermination::Completed => {
-                        if cancel_token.is_cancelled() {
-                            (
+            let triggered_verdict = streaming_sink.guard_verdict();
+            let (to_status, reason, exit_code, os_pid) =
+                if let Some(ref verdict) = triggered_verdict {
+                    let (observed_exit_code, observed_os_pid) = match &outcome {
+                        Ok(exec_outcome) => (exec_outcome.exit_code, exec_outcome.os_pid),
+                        Err(_) => (None, None),
+                    };
+                    match verdict.trigger {
+                        GuardTrigger::TargetReached => (
+                            ExperimentStatus::Succeeded,
+                            guard_trigger_reason(verdict.trigger).to_owned(),
+                            observed_exit_code.or(Some(0)),
+                            observed_os_pid,
+                        ),
+                        GuardTrigger::NonFinite | GuardTrigger::Plateau => (
+                            ExperimentStatus::Cancelled,
+                            guard_trigger_reason(verdict.trigger).to_owned(),
+                            observed_exit_code,
+                            observed_os_pid,
+                        ),
+                    }
+                } else {
+                    match outcome {
+                        Ok(exec_outcome) => match exec_outcome.termination {
+                            ExecTermination::Cancelled => (
                                 ExperimentStatus::Cancelled,
                                 "cancelled".to_owned(),
                                 exec_outcome.exit_code,
                                 exec_outcome.os_pid,
-                            )
-                        } else if exec_outcome.exit_code == Some(0) {
-                            (
-                                ExperimentStatus::Succeeded,
-                                "completed_zero_exit".to_owned(),
+                            ),
+                            ExecTermination::TimedOut => (
+                                ExperimentStatus::TimedOut,
+                                "execution_timeout".to_owned(),
                                 exec_outcome.exit_code,
                                 exec_outcome.os_pid,
-                            )
-                        } else {
-                            let code_label = exec_outcome
-                                .exit_code
-                                .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-                            (
-                                ExperimentStatus::Failed,
-                                format!("non_zero_exit:{code_label}"),
-                                exec_outcome.exit_code,
-                                exec_outcome.os_pid,
-                            )
+                            ),
+                            ExecTermination::Completed => {
+                                if cancel_token.is_cancelled() {
+                                    (
+                                        ExperimentStatus::Cancelled,
+                                        "cancelled".to_owned(),
+                                        exec_outcome.exit_code,
+                                        exec_outcome.os_pid,
+                                    )
+                                } else if exec_outcome.exit_code == Some(0) {
+                                    (
+                                        ExperimentStatus::Succeeded,
+                                        "completed_zero_exit".to_owned(),
+                                        exec_outcome.exit_code,
+                                        exec_outcome.os_pid,
+                                    )
+                                } else {
+                                    let code_label = exec_outcome
+                                        .exit_code
+                                        .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                                    (
+                                        ExperimentStatus::Failed,
+                                        format!("non_zero_exit:{code_label}"),
+                                        exec_outcome.exit_code,
+                                        exec_outcome.os_pid,
+                                    )
+                                }
+                            }
+                        },
+                        Err(CoreError::ExecutionTimeout { timeout_secs }) => (
+                            ExperimentStatus::TimedOut,
+                            format!("execution_timeout:{timeout_secs}s"),
+                            None,
+                            None,
+                        ),
+                        Err(err) => {
+                            if cancel_token.is_cancelled() {
+                                (
+                                    ExperimentStatus::Cancelled,
+                                    "cancelled".to_owned(),
+                                    None,
+                                    None,
+                                )
+                            } else {
+                                (
+                                    ExperimentStatus::Failed,
+                                    truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN),
+                                    None,
+                                    None,
+                                )
+                            }
                         }
                     }
-                },
-                Err(CoreError::ExecutionTimeout { timeout_secs }) => (
-                    ExperimentStatus::TimedOut,
-                    format!("execution_timeout:{timeout_secs}s"),
-                    None,
-                    None,
-                ),
-                Err(err) => {
-                    if cancel_token.is_cancelled() {
-                        (
-                            ExperimentStatus::Cancelled,
-                            "cancelled".to_owned(),
-                            None,
-                            None,
-                        )
-                    } else {
-                        (
-                            ExperimentStatus::Failed,
-                            truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN),
-                            None,
-                            None,
-                        )
-                    }
-                }
-            };
+                };
 
             let now_ms = clock.now_epoch_ms();
             finalize_artifact_capture(
@@ -2590,7 +2759,7 @@ impl WorkerRuntime {
                 now_ms,
             )
             .await;
-            let _ = store.transition_status(&StatusTransition {
+            match store.transition_status(&StatusTransition {
                 exp_id: record.exp_id.clone(),
                 expected_from: ExperimentStatus::Running,
                 to_status,
@@ -2598,7 +2767,18 @@ impl WorkerRuntime {
                 exit_code,
                 os_pid,
                 now_ms,
-            });
+            }) {
+                Ok(_) => {
+                    if let Some(verdict) = triggered_verdict {
+                        let mut cache = lock_unpoisoned(&guard_verdicts);
+                        cache.insert(record.exp_id.clone(), verdict);
+                    }
+                }
+                Err(CoreError::InvalidStateTransition { .. }) => {
+                    let _ = store.get_experiment(&record.exp_id);
+                }
+                Err(_) => {}
+            }
         });
     }
 

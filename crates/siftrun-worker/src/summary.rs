@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use siftrun_core::{
-    ArtifactRef, CompressionStats, ExperimentId, LogAndMetricsData, LogChunkRecord, LogLineView,
-    LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MAX_ID_LEN, MetricPointView, MetricRecord,
-    truncate_utf8_bytes,
+    ArtifactRef, CompressionStats, ExperimentId, GuardVerdict, LogAndMetricsData, LogChunkRecord,
+    LogLineView, LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MAX_ID_LEN, MetricPointView,
+    MetricRecord, truncate_utf8_bytes,
 };
 
 pub(crate) const SUMMARY_MAX_METRICS: usize = 12;
@@ -112,6 +112,7 @@ pub(crate) struct SummaryAssemblyInput<'a> {
     pub(crate) chunks: &'a [LogChunkRecord],
     pub(crate) metric_records: &'a [MetricRecord],
     pub(crate) artifact_ref: Option<&'a ArtifactRef>,
+    pub(crate) guard_verdict: Option<&'a GuardVerdict>,
     pub(crate) line_limit: usize,
     pub(crate) metric_limit: usize,
     pub(crate) max_data_bytes: Option<usize>,
@@ -158,6 +159,7 @@ pub(crate) fn assemble_summary(input: SummaryAssemblyInput<'_>) -> SummaryAssemb
         &metrics,
         anomalies_detected,
         input.artifact_ref,
+        input.guard_verdict,
     );
 
     if has_high_priority_diagnostics {
@@ -175,6 +177,7 @@ pub(crate) fn assemble_summary(input: SummaryAssemblyInput<'_>) -> SummaryAssemb
                 &metrics,
                 anomalies_detected,
                 input.artifact_ref,
+                input.guard_verdict,
             );
         }
     }
@@ -189,6 +192,7 @@ pub(crate) fn assemble_summary(input: SummaryAssemblyInput<'_>) -> SummaryAssemb
             &metrics,
             anomalies_detected,
             input.artifact_ref,
+            input.guard_verdict,
         );
     }
 
@@ -335,6 +339,7 @@ fn measure_summary_base_bytes(
     metrics: &[MetricPointView],
     anomalies_detected: usize,
     artifact_ref: Option<&ArtifactRef>,
+    guard_verdict: Option<&GuardVerdict>,
 ) -> usize {
     let skeleton = LogAndMetricsData {
         exp_id: exp_id.clone(),
@@ -346,6 +351,7 @@ fn measure_summary_base_bytes(
         artifact_ref: artifact_ref.cloned(),
         artifacts: Vec::new(),
         compare: None,
+        guard_verdict: guard_verdict.cloned(),
     };
     serde_json::to_string(&skeleton).map_or(MAX_ENVELOPE_BYTES, |s| s.len())
 }

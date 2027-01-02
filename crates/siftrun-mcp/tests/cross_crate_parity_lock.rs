@@ -3358,6 +3358,7 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -3427,6 +3428,7 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -6005,9 +6007,10 @@ fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<
         serialized.len(),
         siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES
     );
-    assert_eq!(siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES, 4_900);
+    assert_eq!(siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES, 5_200);
     assert!(serialized.contains("include_artifacts_tree"));
     assert!(serialized.contains("capture_artifacts"));
+    assert!(serialized.contains("guard"));
     assert!(serialized.contains("artifacts"));
     assert!(serialized.contains("compare"));
     assert!(serialized.contains("compare_exp_ids"));
@@ -6031,6 +6034,7 @@ fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<
             globs: vec!["**/*.json".to_owned()],
             max_entries: Some(8),
         }),
+        guard: None,
     };
     submit.validate()?;
     submit.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
@@ -6048,6 +6052,7 @@ struct ParityInMemoryState {
     metrics: HashMap<ExperimentId, Vec<MetricRecord>>,
     artifacts: Vec<(ExperimentId, ArtifactEntry, i64, u64)>,
     run_lineages: BTreeMap<ExperimentId, siftrun_core::RunLineage>,
+    experiment_guards: HashMap<ExperimentId, siftrun_core::EarlyStopGuard>,
     next_event_id: i64,
     next_metric_id: i64,
     next_artifact_id: u64,
@@ -6457,6 +6462,44 @@ impl ExperimentStore for InMemoryStore {
     ) -> Result<Option<siftrun_core::RunLineage>, CoreError> {
         let guard = lock_parity_store(&self.state);
         Ok(guard.run_lineages.get(exp_id).cloned())
+    }
+
+    fn set_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+        guard: Option<&siftrun_core::EarlyStopGuard>,
+    ) -> Result<(), CoreError> {
+        if let Some(g) = guard {
+            g.validate()?;
+        }
+        let mut state = lock_parity_store(&self.state);
+        if !state.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        match guard {
+            Some(g) => {
+                state.experiment_guards.insert(exp_id.clone(), g.clone());
+            }
+            None => {
+                state.experiment_guards.remove(exp_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<siftrun_core::EarlyStopGuard>, CoreError> {
+        let state = lock_parity_store(&self.state);
+        if !state.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(state.experiment_guards.get(exp_id).cloned())
     }
 }
 
@@ -6979,5 +7022,204 @@ fn phase_b_compare_multi_run_sqlite_and_in_memory_parity_lock() -> Result<(), Bo
         sqlite_brief.best_runs[0].git_head.as_deref(),
         Some("0123456789ab")
     );
+    Ok(())
+}
+
+#[test]
+fn phase_b_experiment_guard_sqlite_and_in_memory_parity_lock() -> Result<(), Box<dyn Error>> {
+    use siftrun_core::{EarlyStopGuard, ErrorCode, GuardGoal};
+
+    let ws = TempWorkspace::new("guard_store_parity_lock")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let sqlite_store = SqliteExperimentStore::open(&db_path)?;
+    let memory_store = InMemoryStore::new();
+    let workspace_id = WorkspaceId::new("default")?;
+
+    let ws_rec = WorkspaceRecord {
+        workspace_id: workspace_id.clone(),
+        root_path: ws.path().to_string_lossy().into_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_700_010_000_000,
+        updated_at_ms: 1_700_010_000_000,
+    };
+    sqlite_store.ensure_workspace(&ws_rec)?;
+    memory_store.ensure_workspace(&ws_rec)?;
+
+    let exp_id = ExperimentId::new("exp_guard_parity_01")?;
+    let new_exp = NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id,
+        name: "guard_parity_run".to_owned(),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: 1_700_010_000_100,
+    };
+    sqlite_store.create_experiment(&new_exp)?;
+    memory_store.create_experiment(&new_exp)?;
+
+    assert_eq!(sqlite_store.get_experiment_guard(&exp_id)?, None);
+    assert_eq!(memory_store.get_experiment_guard(&exp_id)?, None);
+
+    let min_guard = EarlyStopGuard {
+        target_metric: "total_loss".to_owned(),
+        goal: GuardGoal::Min,
+        threshold: 0.25,
+        patience_steps: 10,
+        plateau_epsilon: 1e-4,
+        nan_patience: 5,
+    };
+    sqlite_store.set_experiment_guard(&exp_id, Some(&min_guard))?;
+    memory_store.set_experiment_guard(&exp_id, Some(&min_guard))?;
+    assert_eq!(
+        sqlite_store.get_experiment_guard(&exp_id)?,
+        Some(min_guard.clone())
+    );
+    assert_eq!(
+        memory_store.get_experiment_guard(&exp_id)?,
+        Some(min_guard.clone())
+    );
+
+    let max_guard = EarlyStopGuard {
+        target_metric: "val_acc".to_owned(),
+        goal: GuardGoal::Max,
+        threshold: 0.91,
+        patience_steps: 8,
+        plateau_epsilon: 1e-3,
+        nan_patience: 3,
+    };
+    sqlite_store.set_experiment_guard(&exp_id, Some(&max_guard))?;
+    memory_store.set_experiment_guard(&exp_id, Some(&max_guard))?;
+    assert_eq!(
+        sqlite_store.get_experiment_guard(&exp_id)?,
+        Some(max_guard.clone())
+    );
+    assert_eq!(
+        memory_store.get_experiment_guard(&exp_id)?,
+        Some(max_guard.clone())
+    );
+
+    let invalid_guards = [
+        EarlyStopGuard {
+            threshold: f64::NAN,
+            ..min_guard.clone()
+        },
+        EarlyStopGuard {
+            threshold: f64::INFINITY,
+            ..min_guard.clone()
+        },
+        EarlyStopGuard {
+            target_metric: "   ".to_owned(),
+            ..min_guard.clone()
+        },
+        EarlyStopGuard {
+            target_metric: "loss\n".to_owned(),
+            ..min_guard.clone()
+        },
+        EarlyStopGuard {
+            plateau_epsilon: -1e-4,
+            ..min_guard.clone()
+        },
+        EarlyStopGuard {
+            patience_steps: 0,
+            ..min_guard.clone()
+        },
+        EarlyStopGuard {
+            nan_patience: 0,
+            ..min_guard
+        },
+    ];
+    for invalid in &invalid_guards {
+        assert_eq!(
+            sqlite_store
+                .set_experiment_guard(&exp_id, Some(invalid))
+                .err()
+                .map(|err| err.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        assert_eq!(
+            memory_store
+                .set_experiment_guard(&exp_id, Some(invalid))
+                .err()
+                .map(|err| err.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        assert_eq!(
+            sqlite_store.get_experiment_guard(&exp_id)?,
+            Some(max_guard.clone())
+        );
+        assert_eq!(
+            memory_store.get_experiment_guard(&exp_id)?,
+            Some(max_guard.clone())
+        );
+    }
+
+    let missing_id = ExperimentId::new("exp_guard_missing_99")?;
+    assert_eq!(
+        sqlite_store
+            .get_experiment_guard(&missing_id)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        memory_store
+            .get_experiment_guard(&missing_id)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        sqlite_store
+            .set_experiment_guard(&missing_id, Some(&max_guard))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_guard(&missing_id, Some(&max_guard))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        sqlite_store
+            .set_experiment_guard(&missing_id, None)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_guard(&missing_id, None)
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        sqlite_store
+            .set_experiment_guard(&missing_id, Some(&invalid_guards[0]))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_guard(&missing_id, Some(&invalid_guards[0]))
+            .err()
+            .map(|err| err.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    sqlite_store.set_experiment_guard(&exp_id, None)?;
+    memory_store.set_experiment_guard(&exp_id, None)?;
+    assert_eq!(sqlite_store.get_experiment_guard(&exp_id)?, None);
+    assert_eq!(memory_store.get_experiment_guard(&exp_id)?, None);
     Ok(())
 }

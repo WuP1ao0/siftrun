@@ -10,14 +10,15 @@ use std::time::Duration;
 use siftrun_core::{
     AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditFinding,
     AuditMode, AuditRequest, AuditSeverity, AuditSummary, AuditVerdict, CompressionStats,
-    ControlAction, CoreError, ENVELOPE_VERSION, EnvelopeStatus, ErrorCode, ExecTargetSpec,
-    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentStatus,
-    ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
-    LogQueryMode, LogStream, MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS,
-    MetricQuery, MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor,
-    ReproBookmark, ReproBookmarkKind, RequestId, ResponseEnvelope, StatusTransition, SystemClock,
-    WorkspaceConfig, WorkspaceId, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput,
-    truncate_utf8_bytes,
+    ControlAction, CoreError, DEFAULT_GUARD_NAN_PATIENCE, DEFAULT_GUARD_PATIENCE_STEPS,
+    DEFAULT_GUARD_PLATEAU_EPSILON, ENVELOPE_VERSION, EarlyStopGuard, EnvelopeStatus, ErrorCode,
+    ExecTargetSpec, ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId,
+    ExperimentStatus, ExperimentStore, ExtractedMetric, GuardGoal, GuardTrigger, GuardVerdict,
+    LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogLineView, LogQueryMode, LogStream,
+    MAX_AUDIT_FINDINGS_INLINE, MAX_ENVELOPE_BYTES, MAX_WAIT_SECS, MetricPointView, MetricQuery,
+    MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, ReproBookmark,
+    ReproBookmarkKind, RequestId, ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig,
+    WorkspaceId, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, truncate_utf8_bytes,
 };
 use tokio::sync::Notify;
 
@@ -39,9 +40,9 @@ use crate::summary::{
 };
 use crate::test_doubles::{
     FakeClock, FakeExecutor, FakeLogProcessor, FakeRouteOutcome, InMemoryStore,
-    JsonCompactingLogProcessor, ObservingTerminalStore, PassingAuditorStub, SlowTimeoutAuditorStub,
-    SwitchableAuditMode, SwitchableAuditorStub, UnavailableAuditorStub, UncoordMetricLogProcessor,
-    WarningAuditorStub,
+    JsonCompactingLogProcessor, LiveSubprocessExecutor, ObservingTerminalStore, PassingAuditorStub,
+    SlowTimeoutAuditorStub, SwitchableAuditMode, SwitchableAuditorStub, UnavailableAuditorStub,
+    UncoordMetricLogProcessor, WarningAuditorStub, find_python_binary, is_process_alive,
 };
 
 struct TempWorkspace {
@@ -93,6 +94,7 @@ fn sample_submit_input(name: &str, idempotency_key: Option<&str>) -> ExpSubmitIn
         idempotency_key: idempotency_key.map(str::to_owned),
         wait_secs: None,
         capture_artifacts: None,
+        guard: None,
     }
 }
 
@@ -2539,6 +2541,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                         idempotency_key: None,
                         wait_secs: None,
                         capture_artifacts: None,
+                        guard: None,
                     },
                 )
                 .await;
@@ -7094,6 +7097,7 @@ fn assemble_summary_bounded_envelope(
         chunks,
         metric_records: &[],
         artifact_ref: None,
+        guard_verdict: None,
         line_limit,
         metric_limit: 12,
         max_data_bytes: None,
@@ -7108,6 +7112,7 @@ fn assemble_summary_bounded_envelope(
         artifact_ref: None,
         artifacts: Vec::new(),
         compare: None,
+        guard_verdict: None,
     };
     let env = ResponseEnvelope::ok("log_and_metrics", RequestId::new("req_c13_summary")?, data);
     let bounded = env.into_bounded_json();
@@ -8224,6 +8229,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         chunks: &[fatal_chunk],
         metric_records: &metric_records,
         artifact_ref: None,
+        guard_verdict: None,
         line_limit: 12,
         metric_limit: 12,
         max_data_bytes: Some(cap),
@@ -8238,6 +8244,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         artifact_ref: None,
         artifacts: Vec::new(),
         compare: None,
+        guard_verdict: None,
     };
     let tight_len = serde_json::to_string(&tight_data)?.len();
     assert!(tight_len <= cap);
@@ -8272,6 +8279,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         chunks: &[ok_chunk],
         metric_records: &metric_records,
         artifact_ref: None,
+        guard_verdict: None,
         line_limit: 12,
         metric_limit: 12,
         max_data_bytes: Some(nonfatal_cap),
@@ -8286,6 +8294,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         artifact_ref: None,
         artifacts: Vec::new(),
         compare: None,
+        guard_verdict: None,
     };
     let nonfatal_len = serde_json::to_string(&nonfatal_data)?.len();
     assert!(nonfatal_len <= nonfatal_cap);
@@ -9404,6 +9413,7 @@ fn long_fatal_line_preserves_head_and_tail_within_512_bytes_in_summary()
         chunks: &chunks,
         metric_records: &[],
         artifact_ref: None,
+        guard_verdict: None,
         line_limit: 8,
         metric_limit: 4,
         max_data_bytes: Some(3_000),
@@ -9512,6 +9522,7 @@ fn archive_fatal_lines_survive_distinct_teardown_chatter_in_assemble_summary()
         chunks: &[chunk],
         metric_records: &[],
         artifact_ref: None,
+        guard_verdict: None,
         line_limit: 8,
         metric_limit: 4,
         max_data_bytes: Some(2_000),
@@ -9552,6 +9563,7 @@ fn archive_fatal_lines_survive_distinct_teardown_chatter_in_assemble_summary()
             chunks: &[c],
             metric_records: &[],
             artifact_ref: None,
+            guard_verdict: None,
             line_limit: 6,
             metric_limit: 4,
             max_data_bytes: Some(2_000),
@@ -17064,6 +17076,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             exit_code: Some(0),
             summary: None,
             artifact_delta: Some(big_delta.clone()),
+            guard_verdict: None,
             next_hint: "completed".to_owned(),
         },
     )
@@ -17101,6 +17114,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             audit_summary: None,
             summary: None,
             artifact_delta: Some(big_delta),
+            guard_verdict: None,
         },
     )
     .into_bounded_json();
@@ -17145,6 +17159,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             ))?),
             artifacts,
             compare: None,
+            guard_verdict: None,
         },
     )
     .into_bounded_json();
@@ -19621,6 +19636,7 @@ fn exp_submit_captures_lineage_populates_repro_brief_git_head_and_degrades_on_un
                     idempotency_key: None,
                     wait_secs: Some(10),
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -19759,6 +19775,7 @@ fn compare_mode_two_and_four_runs_deltas_zero_baseline_non_finite_and_hyperparam
                             idempotency_key: None,
                             wait_secs: Some(10),
                             capture_artifacts: None,
+                            guard: None,
                         },
                     )
                     .await;
@@ -20779,4 +20796,966 @@ fn compare_overflow_artifact_blocks_unix_symlink_directory_and_file_escape()
     assert!(!outside_target.exists());
     assert!(std::fs::read_dir(&file_victim.path)?.next().is_none());
     Ok(())
+}
+
+#[test]
+fn streaming_guard_target_reached_live_subprocess_succeeds_early_and_reaps_child()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let python = find_python_binary().ok_or("python binary required for live guard test")?;
+        let temp = TempWorkspace::new("guard_target_reached")?;
+        let script_path = temp.path.join("train_target.py");
+        std::fs::write(
+            &script_path,
+            concat!(
+                "import time\n",
+                "print('step=1 loss=0.90', flush=True)\n",
+                "print('step=2 loss=0.20', flush=True)\n",
+                "time.sleep(30)\n",
+            ),
+        )?;
+
+        let store = Arc::new(InMemoryStore::new());
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::new(LiveSubprocessExecutor::new()) as Arc<dyn siftrun_core::CommandExecutor>
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config,
+        )?;
+
+        let guard = EarlyStopGuard {
+            target_metric: "loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.25,
+            patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
+            plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
+            nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+        };
+        let started = std::time::Instant::now();
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_guard_target")?,
+                ExpSubmitInput {
+                    name: "guard_target_run".to_owned(),
+                    command: vec![python, "train_target.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(30),
+                    capture_artifacts: None,
+                    guard: Some(guard.clone()),
+                },
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "target_reached guard took too long: {elapsed:?}"
+        );
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let data = submit_env.data.ok_or("missing submit data")?;
+        assert_eq!(data.status, ExperimentStatus::Succeeded);
+        assert_eq!(data.exit_code, Some(0));
+        let verdict = data
+            .guard_verdict
+            .ok_or("missing guard_verdict on submit")?;
+        assert_eq!(verdict.trigger, GuardTrigger::TargetReached);
+        assert_eq!(verdict.step, Some(2));
+        let observed = verdict.observed_value.ok_or("missing observed_value")?;
+        assert!((observed - 0.20).abs() < 1e-9);
+
+        let exp_id = data.exp_id;
+        assert_eq!(store.get_experiment_guard(&exp_id)?, Some(guard));
+        let stored = store
+            .get_experiment(&exp_id)?
+            .ok_or("missing stored experiment")?;
+        assert_eq!(stored.status, ExperimentStatus::Succeeded);
+        let pid = stored.os_pid.ok_or("missing child os_pid")?;
+        assert!(
+            !is_process_alive(pid),
+            "child pid {pid} still alive after early stop"
+        );
+
+        let events = store.list_experiment_events(&exp_id)?;
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.to_status == ExperimentStatus::Succeeded
+                    && ev.reason == "guard.target_reached")
+        );
+
+        let status_env = runtime
+            .control_experiment(
+                RequestId::new("req_guard_target_status")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert_eq!(status_env.status, EnvelopeStatus::Ok);
+        assert_eq!(
+            status_env
+                .data
+                .and_then(|d| d.guard_verdict)
+                .map(|v| v.trigger),
+            Some(GuardTrigger::TargetReached)
+        );
+
+        let summary_env = runtime.query_log_and_metrics(
+            RequestId::new("req_guard_target_summary")?,
+            LogAndMetricsInput {
+                exp_id: exp_id.clone(),
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(10),
+                compare_exp_ids: None,
+                external_runs: None,
+            },
+        );
+        assert_eq!(summary_env.status, EnvelopeStatus::Ok);
+        assert_eq!(
+            summary_env
+                .data
+                .and_then(|d| d.guard_verdict)
+                .map(|v| v.trigger),
+            Some(GuardTrigger::TargetReached)
+        );
+
+        let ws_env = runtime
+            .workspace_status(
+                RequestId::new("req_guard_target_brief")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        let brief = ws_env
+            .data
+            .and_then(|d| d.repro_brief)
+            .ok_or("missing repro_brief")?;
+        assert!(
+            !brief.open_failures.iter().any(|f| f.exp_id == exp_id),
+            "target_reached succeeded run must not appear in open_failures"
+        );
+        assert!(brief.best_runs.iter().any(|r| r.exp_id == exp_id));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn streaming_guard_non_finite_live_subprocess_cancels_surfaces_brief_and_retry_inherits_guard()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let python = find_python_binary().ok_or("python binary required for live guard test")?;
+        let temp = TempWorkspace::new("guard_non_finite")?;
+        let script_path = temp.path.join("train_nan.py");
+        std::fs::write(
+            &script_path,
+            concat!(
+                "import time\n",
+                "print('step=1 loss=nan', flush=True)\n",
+                "print('step=2 loss=nan', flush=True)\n",
+                "print('step=3 loss=nan', flush=True)\n",
+                "time.sleep(30)\n",
+            ),
+        )?;
+
+        let store = Arc::new(InMemoryStore::new());
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::new(LiveSubprocessExecutor::new()) as Arc<dyn siftrun_core::CommandExecutor>
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config,
+        )?;
+
+        let guard = EarlyStopGuard {
+            target_metric: "loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.10,
+            patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
+            plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
+            nan_patience: 3,
+        };
+        let started = std::time::Instant::now();
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_guard_nan")?,
+                ExpSubmitInput {
+                    name: "guard_nan_run".to_owned(),
+                    command: vec![python, "train_nan.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(30),
+                    capture_artifacts: None,
+                    guard: Some(guard.clone()),
+                },
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "non_finite guard took too long: {elapsed:?}"
+        );
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let data = submit_env.data.ok_or("missing submit data")?;
+        assert_eq!(data.status, ExperimentStatus::Cancelled);
+        let verdict = data.guard_verdict.ok_or("missing guard_verdict")?;
+        assert_eq!(verdict.trigger, GuardTrigger::NonFinite);
+        assert_eq!(verdict.observed_value, None);
+        assert_eq!(verdict.step, Some(3));
+
+        let exp_id = data.exp_id;
+        let stored = store
+            .get_experiment(&exp_id)?
+            .ok_or("missing stored nan run")?;
+        let pid = stored.os_pid.ok_or("missing child pid")?;
+        assert!(!is_process_alive(pid), "child pid {pid} still alive");
+
+        let events = store.list_experiment_events(&exp_id)?;
+        assert!(events.iter().any(
+            |ev| ev.to_status == ExperimentStatus::Cancelled && ev.reason == "guard.non_finite"
+        ));
+
+        let ws_env = runtime
+            .workspace_status(
+                RequestId::new("req_guard_nan_brief")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        let brief = ws_env
+            .data
+            .and_then(|d| d.repro_brief)
+            .ok_or("missing repro_brief")?;
+        let failure = brief
+            .open_failures
+            .iter()
+            .find(|f| f.exp_id == exp_id)
+            .ok_or("expected guard.non_finite run in repro_brief.open_failures")?;
+        assert_eq!(failure.reason_code, "guard.non_finite");
+
+        let retry_started = std::time::Instant::now();
+        let retry_env = runtime
+            .control_experiment(
+                RequestId::new("req_guard_nan_retry")?,
+                ExpControlInput {
+                    action: ControlAction::Retry,
+                    exp_id: Some(exp_id),
+                    reason: None,
+                    wait_secs: Some(30),
+                },
+            )
+            .await;
+        assert!(
+            retry_started.elapsed() < Duration::from_secs(5),
+            "retried run with inherited guard took too long"
+        );
+        assert_eq!(retry_env.status, EnvelopeStatus::Ok);
+        let retry_data = retry_env.data.ok_or("missing retry data")?;
+        assert_eq!(retry_data.current_status, Some(ExperimentStatus::Cancelled));
+        let retry_verdict = retry_data
+            .guard_verdict
+            .ok_or("missing guard_verdict on retried run")?;
+        assert_eq!(retry_verdict.trigger, GuardTrigger::NonFinite);
+        let new_exp_id = retry_data.new_exp_id.ok_or("missing retry new_exp_id")?;
+        assert_eq!(store.get_experiment_guard(&new_exp_id)?, Some(guard));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn streaming_guard_plateau_live_subprocess_cancels_early_and_surfaces_in_brief()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let python = find_python_binary().ok_or("python binary required for live guard test")?;
+        let temp = TempWorkspace::new("guard_plateau")?;
+        let script_path = temp.path.join("train_plateau.py");
+        std::fs::write(
+            &script_path,
+            concat!(
+                "import time\n",
+                "for s in range(1, 26):\n",
+                "    print(f'step={s} loss=0.5000', flush=True)\n",
+                "time.sleep(30)\n",
+            ),
+        )?;
+
+        let store = Arc::new(InMemoryStore::new());
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::new(LiveSubprocessExecutor::new()) as Arc<dyn siftrun_core::CommandExecutor>
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config,
+        )?;
+
+        let guard = EarlyStopGuard {
+            target_metric: "loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.10,
+            patience_steps: 5,
+            plateau_epsilon: 1e-4,
+            nan_patience: 5,
+        };
+        let started = std::time::Instant::now();
+        let submit_env = runtime
+            .submit_experiment(
+                RequestId::new("req_guard_plateau")?,
+                ExpSubmitInput {
+                    name: "guard_plateau_run".to_owned(),
+                    command: vec![python.clone(), "train_plateau.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(30),
+                    capture_artifacts: None,
+                    guard: Some(guard),
+                },
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "plateau guard took too long"
+        );
+        assert_eq!(submit_env.status, EnvelopeStatus::Ok);
+        let data = submit_env.data.ok_or("missing submit data")?;
+        assert_eq!(data.status, ExperimentStatus::Cancelled);
+        let verdict = data.guard_verdict.ok_or("missing plateau guard_verdict")?;
+        assert_eq!(verdict.trigger, GuardTrigger::Plateau);
+
+        let exp_id = data.exp_id;
+        let stored = store
+            .get_experiment(&exp_id)?
+            .ok_or("missing stored plateau run")?;
+        let pid = stored.os_pid.ok_or("missing child pid")?;
+        assert!(!is_process_alive(pid), "child pid {pid} still alive");
+
+        let events = store.list_experiment_events(&exp_id)?;
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.to_status == ExperimentStatus::Cancelled
+                    && ev.reason == "guard.plateau")
+        );
+
+        let ws_env = runtime
+            .workspace_status(
+                RequestId::new("req_guard_plateau_brief")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        let brief = ws_env
+            .data
+            .and_then(|d| d.repro_brief)
+            .ok_or("missing repro_brief")?;
+        assert!(
+            brief
+                .open_failures
+                .iter()
+                .any(|f| f.exp_id == exp_id && f.reason_code == "guard.plateau")
+        );
+
+        let ok_script = temp.path.join("train_ok.py");
+        std::fs::write(&ok_script, "print('step=1 loss=0.05', flush=True)\n")?;
+        let ok_env = runtime
+            .submit_experiment(
+                RequestId::new("req_guard_plateau_supersede")?,
+                ExpSubmitInput {
+                    name: "guard_plateau_run".to_owned(),
+                    command: vec![python, "train_ok.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(10),
+                    capture_artifacts: None,
+                    guard: None,
+                },
+            )
+            .await;
+        assert_eq!(ok_env.status, EnvelopeStatus::Ok);
+        assert_eq!(
+            ok_env.data.as_ref().map(|d| d.status),
+            Some(ExperimentStatus::Succeeded)
+        );
+
+        let ws_after = runtime
+            .workspace_status(
+                RequestId::new("req_guard_plateau_brief_after")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        let brief_after = ws_after
+            .data
+            .and_then(|d| d.repro_brief)
+            .ok_or("missing post-supersede repro_brief")?;
+        assert!(
+            !brief_after.open_failures.iter().any(|f| f.exp_id == exp_id),
+            "later Succeeded run of same name must supersede guard.plateau failure"
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn streaming_guard_concurrent_cancel_race_settles_without_panic_or_fsm_error()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("guard_cancel_race")?;
+        let store = Arc::new(InMemoryStore::new());
+        let config = make_config(temp.path.clone(), false, 1_000)?.with_stream_flush_bytes(16);
+
+        let emitted = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::new(FakeExecutor::emit_then_wait_for_release(
+                vec![(
+                    LogStream::Stdout,
+                    b"step=1 loss=0.90\nstep=2 loss=0.20\n".to_vec(),
+                )],
+                Arc::clone(&emitted),
+                Arc::clone(&release),
+                Some(0),
+                7701,
+            )) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config.clone(),
+        )?;
+
+        let guard = EarlyStopGuard {
+            target_metric: "loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.25,
+            patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
+            plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
+            nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+        };
+
+        let sub_env = runtime
+            .submit_experiment(
+                RequestId::new("req_race_user_wins_sub")?,
+                ExpSubmitInput {
+                    name: "race_user_wins".to_owned(),
+                    command: vec!["python".to_owned(), "train.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(0),
+                    capture_artifacts: None,
+                    guard: Some(guard.clone()),
+                },
+            )
+            .await;
+        assert_eq!(sub_env.status, EnvelopeStatus::Ok);
+        let user_win_id = sub_env.data.ok_or("missing sub data")?.exp_id;
+
+        tokio::time::timeout(Duration::from_secs(2), emitted.notified()).await?;
+        store.transition_status(&StatusTransition {
+            exp_id: user_win_id.clone(),
+            expected_from: ExperimentStatus::Running,
+            to_status: ExperimentStatus::Cancelled,
+            reason: "user_cancel_won_first".to_owned(),
+            exit_code: None,
+            os_pid: Some(7701),
+            now_ms: 1_700_009_000_000,
+        })?;
+        release.notify_waiters();
+        let settled = runtime.wait_for_experiment(&user_win_id).await?;
+        assert_eq!(settled.status, ExperimentStatus::Cancelled);
+        let events = store.list_experiment_events(&user_win_id)?;
+        assert!(events.iter().any(|ev| ev.reason == "user_cancel_won_first"));
+        assert!(!events.iter().any(|ev| ev.reason == "guard.target_reached"));
+
+        let guard_win_runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::new(FakeExecutor::completing(
+                vec![(
+                    LogStream::Stdout,
+                    b"step=1 loss=0.90\nstep=2 loss=0.20\n".to_vec(),
+                )],
+                Some(0),
+                Some(7702),
+            )) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config.clone(),
+        )?;
+        let gw_sub = guard_win_runtime
+            .submit_experiment(
+                RequestId::new("req_race_guard_wins_sub")?,
+                ExpSubmitInput {
+                    name: "race_guard_wins".to_owned(),
+                    command: vec!["python".to_owned(), "train.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(10),
+                    capture_artifacts: None,
+                    guard: Some(guard.clone()),
+                },
+            )
+            .await;
+        assert_eq!(gw_sub.status, EnvelopeStatus::Ok);
+        let gw_id = gw_sub.data.ok_or("missing gw sub data")?.exp_id;
+
+        let late_cancel = guard_win_runtime
+            .control_experiment(
+                RequestId::new("req_race_guard_wins_cancel")?,
+                ExpControlInput {
+                    action: ControlAction::Cancel,
+                    exp_id: Some(gw_id),
+                    reason: Some("late_user_cancel".to_owned()),
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert_eq!(late_cancel.status, EnvelopeStatus::Ok);
+        let cancel_data = late_cancel.data.ok_or("missing idempotent cancel data")?;
+        assert_eq!(
+            cancel_data.current_status,
+            Some(ExperimentStatus::Succeeded)
+        );
+        assert_eq!(
+            cancel_data.guard_verdict.map(|v| v.trigger),
+            Some(GuardTrigger::TargetReached)
+        );
+
+        let python = find_python_binary().ok_or("python binary required for race test")?;
+        let race_script = temp.path.join("train_race.py");
+        std::fs::write(
+            &race_script,
+            concat!(
+                "import time\n",
+                "print('step=1 loss=0.90', flush=True)\n",
+                "print('step=2 loss=0.20', flush=True)\n",
+                "time.sleep(30)\n",
+            ),
+        )?;
+        let live_runtime = Arc::new(WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::new(LiveSubprocessExecutor::new()) as Arc<dyn siftrun_core::CommandExecutor>
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(SystemClock),
+            config,
+        )?);
+        let live_sub = live_runtime
+            .submit_experiment(
+                RequestId::new("req_race_live_sub")?,
+                ExpSubmitInput {
+                    name: "race_live".to_owned(),
+                    command: vec![python, "train_race.py".to_owned()],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(0),
+                    capture_artifacts: None,
+                    guard: Some(guard),
+                },
+            )
+            .await;
+        assert_eq!(live_sub.status, EnvelopeStatus::Ok);
+        let live_id = live_sub.data.ok_or("missing live sub data")?.exp_id;
+
+        let rt_cancel = Arc::clone(&live_runtime);
+        let rt_wait = Arc::clone(&live_runtime);
+        let cancel_id = live_id.clone();
+        let wait_id = live_id.clone();
+        let cancel_req_id = RequestId::new("req_race_live_cancel")?;
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            rt_cancel
+                .control_experiment(
+                    cancel_req_id,
+                    ExpControlInput {
+                        action: ControlAction::Cancel,
+                        exp_id: Some(cancel_id),
+                        reason: Some("simultaneous_cancel".to_owned()),
+                        wait_secs: None,
+                    },
+                )
+                .await
+        });
+        let final_rec = rt_wait.wait_for_experiment(&wait_id).await?;
+        let cancel_env = cancel_handle.await?;
+        assert!(matches!(
+            final_rec.status,
+            ExperimentStatus::Succeeded | ExperimentStatus::Cancelled
+        ));
+        assert_eq!(cancel_env.status, EnvelopeStatus::Ok);
+        let cancel_cur = cancel_env.data.and_then(|d| d.current_status);
+        assert_eq!(cancel_cur, Some(final_rec.status));
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn streaming_guard_invalid_config_rejected_before_create_experiment() -> Result<(), Box<dyn Error>>
+{
+    run_async(async {
+        let temp = TempWorkspace::new("guard_invalid_reject")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8801)));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let ws_id = config.workspace.workspace_id.clone();
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_009_100_000)),
+            config,
+        )?;
+
+        let invalid_guards = [
+            EarlyStopGuard {
+                target_metric: "loss".to_owned(),
+                goal: GuardGoal::Min,
+                threshold: f64::NAN,
+                patience_steps: 10,
+                plateau_epsilon: 1e-4,
+                nan_patience: 5,
+            },
+            EarlyStopGuard {
+                target_metric: "loss".to_owned(),
+                goal: GuardGoal::Min,
+                threshold: f64::INFINITY,
+                patience_steps: 10,
+                plateau_epsilon: 1e-4,
+                nan_patience: 5,
+            },
+            EarlyStopGuard {
+                target_metric: "   ".to_owned(),
+                goal: GuardGoal::Min,
+                threshold: 0.25,
+                patience_steps: 10,
+                plateau_epsilon: 1e-4,
+                nan_patience: 5,
+            },
+            EarlyStopGuard {
+                target_metric: "loss".to_owned(),
+                goal: GuardGoal::Min,
+                threshold: 0.25,
+                patience_steps: 0,
+                plateau_epsilon: 1e-4,
+                nan_patience: 5,
+            },
+            EarlyStopGuard {
+                target_metric: "loss".to_owned(),
+                goal: GuardGoal::Min,
+                threshold: 0.25,
+                patience_steps: 10,
+                plateau_epsilon: -0.01,
+                nan_patience: 5,
+            },
+            EarlyStopGuard {
+                target_metric: "loss".to_owned(),
+                goal: GuardGoal::Min,
+                threshold: 0.25,
+                patience_steps: 10,
+                plateau_epsilon: 1e-4,
+                nan_patience: 0,
+            },
+        ];
+
+        for (idx, bad_guard) in invalid_guards.into_iter().enumerate() {
+            let mut input = sample_submit_input(&format!("invalid_guard_{idx}"), None);
+            input.run_audit = Some(false);
+            input.guard = Some(bad_guard);
+            let env = runtime
+                .submit_experiment(RequestId::new(format!("req_inv_guard_{idx}"))?, input)
+                .await;
+            assert_eq!(env.status, EnvelopeStatus::Error);
+            assert_eq!(env.error.map(|err| err.code), Some(ErrorCode::InvalidInput));
+        }
+
+        assert!(store.list_experiments(&ws_id, 50)?.is_empty());
+        assert_eq!(executor.invocation_count(), 0);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn streaming_guard_verdict_survives_envelope_shrink_within_4096_bytes() -> Result<(), Box<dyn Error>>
+{
+    let exp_id = ExperimentId::new("exp_guard_envelope_4k")?;
+    let artifact = ArtifactRef::new("artifacts/exp_guard_envelope_4k.raw.log")?;
+    let verdict = GuardVerdict {
+        trigger: GuardTrigger::TargetReached,
+        observed_value: Some(0.18),
+        step: Some(4),
+        message: "metric loss reached target <= 0.25 with value 0.18".to_owned(),
+    };
+
+    let mut huge_lines = Vec::new();
+    for i in 0..100u64 {
+        huge_lines.push(LogLineView {
+            seq: i + 1,
+            stream: LogStream::Stdout,
+            text: format!("step={i} payload={}", "A".repeat(90)),
+        });
+    }
+    let mut huge_metrics = Vec::new();
+    for i in 0..30i64 {
+        huge_metrics.push(MetricPointView {
+            name: format!("m_{i}"),
+            step: Some(i),
+            epoch: None,
+            value_f64: Some(0.5 + i as f64 * 0.01),
+            special_value: None,
+            unit: None,
+            is_anomaly: false,
+        });
+    }
+    let huge_summary = LogAndMetricsData {
+        exp_id: exp_id.clone(),
+        mode: LogQueryMode::Summary,
+        compression: CompressionStats::from_totals(100_000, 12_000, false),
+        log_lines: huge_lines,
+        metrics: huge_metrics,
+        anomalies_detected: 0,
+        artifact_ref: Some(artifact),
+        artifacts: Vec::new(),
+        compare: None,
+        guard_verdict: Some(verdict.clone()),
+    };
+
+    let log_bounded = ResponseEnvelope::ok(
+        "log_and_metrics",
+        RequestId::new("req_guard_log_4k")?,
+        huge_summary.clone(),
+    )
+    .into_bounded_json();
+    assert!(log_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_log: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(log_bounded.as_str())?;
+    assert!(parsed_log.truncated);
+    assert_eq!(
+        parsed_log.data.and_then(|d| d.guard_verdict),
+        Some(verdict.clone())
+    );
+
+    let submit_bounded = ResponseEnvelope::ok(
+        "exp_submit",
+        RequestId::new("req_guard_sub_4k")?,
+        ExpSubmitData {
+            exp_id: exp_id.clone(),
+            status: ExperimentStatus::Succeeded,
+            deduplicated: false,
+            audit_summary: None,
+            exit_code: Some(0),
+            summary: Some(huge_summary.clone()),
+            artifact_delta: None,
+            guard_verdict: Some(verdict.clone()),
+            next_hint: "completed".to_owned(),
+        },
+    )
+    .into_bounded_json();
+    assert!(submit_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_submit: ResponseEnvelope<ExpSubmitData> =
+        serde_json::from_str(submit_bounded.as_str())?;
+    assert!(parsed_submit.truncated);
+    assert_eq!(
+        parsed_submit.data.and_then(|d| d.guard_verdict),
+        Some(verdict.clone())
+    );
+
+    let control_bounded = ResponseEnvelope::ok(
+        "exp_control",
+        RequestId::new("req_guard_ctl_4k")?,
+        ExpControlData {
+            action: ControlAction::Status,
+            exp_id: Some(exp_id),
+            previous_status: Some(ExperimentStatus::Running),
+            current_status: Some(ExperimentStatus::Succeeded),
+            new_exp_id: None,
+            exit_code: Some(0),
+            recovered_exp_ids: Vec::new(),
+            audit_summary: None,
+            summary: Some(huge_summary),
+            artifact_delta: None,
+            guard_verdict: Some(verdict.clone()),
+        },
+    )
+    .into_bounded_json();
+    assert!(control_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed_control: ResponseEnvelope<ExpControlData> =
+        serde_json::from_str(control_bounded.as_str())?;
+    assert!(parsed_control.truncated);
+    assert_eq!(
+        parsed_control.data.and_then(|d| d.guard_verdict),
+        Some(verdict)
+    );
+    Ok(())
+}
+
+#[test]
+fn streaming_guard_verdict_reconstructs_after_restart_and_observing_store_delegates_guard()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("guard_restart_fallback")?;
+        let inner_store = Arc::new(InMemoryStore::new());
+        let observing_store = Arc::new(ObservingTerminalStore::new(
+            Arc::clone(&inner_store),
+            temp.path.clone(),
+        ));
+        let config = make_config(temp.path.clone(), false, 1_000)?.with_stream_flush_bytes(16);
+
+        let runtime_1 = WorkerRuntime::new(
+            Arc::clone(&observing_store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::new(FakeExecutor::completing(
+                vec![(
+                    LogStream::Stdout,
+                    b"step=1 loss=0.80\nstep=2 loss=0.19\n".to_vec(),
+                )],
+                Some(0),
+                Some(8812),
+            )) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_009_200_000)),
+            config.clone(),
+        )?;
+
+        let guard = EarlyStopGuard {
+            target_metric: "loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.25,
+            patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
+            plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
+            nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+        };
+        let mut input = sample_submit_input("restart_guard_run", None);
+        input.run_audit = Some(false);
+        input.wait_secs = Some(10);
+        input.guard = Some(guard.clone());
+        let sub = runtime_1
+            .submit_experiment(RequestId::new("req_restart_sub")?, input)
+            .await;
+        assert_eq!(sub.status, EnvelopeStatus::Ok);
+        let exp_id = sub.data.ok_or("missing sub data")?.exp_id;
+        assert_eq!(observing_store.get_experiment_guard(&exp_id)?, Some(guard));
+
+        let runtime_2 = WorkerRuntime::new(
+            Arc::clone(&observing_store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8813)))
+                    as Arc<dyn siftrun_core::CommandExecutor>,
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_009_205_000)),
+            config,
+        )?;
+        let status_env = runtime_2
+            .control_experiment(
+                RequestId::new("req_restart_status")?,
+                ExpControlInput {
+                    action: ControlAction::Status,
+                    exp_id: Some(exp_id.clone()),
+                    reason: None,
+                    wait_secs: None,
+                },
+            )
+            .await;
+        assert_eq!(status_env.status, EnvelopeStatus::Ok);
+        let status_verdict = status_env
+            .data
+            .and_then(|d| d.guard_verdict)
+            .ok_or("expected reconstructed guard_verdict after restart")?;
+        assert_eq!(status_verdict.trigger, GuardTrigger::TargetReached);
+        assert_eq!(status_verdict.step, Some(2));
+        let observed = status_verdict
+            .observed_value
+            .ok_or("missing reconstructed observed_value")?;
+        assert!((observed - 0.19).abs() < 1e-9);
+
+        let summary_env = runtime_2.query_log_and_metrics(
+            RequestId::new("req_restart_summary")?,
+            LogAndMetricsInput {
+                exp_id,
+                mode: LogQueryMode::Summary,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: Some(10),
+                compare_exp_ids: None,
+                external_runs: None,
+            },
+        );
+        assert_eq!(summary_env.status, EnvelopeStatus::Ok);
+        assert_eq!(
+            summary_env
+                .data
+                .and_then(|d| d.guard_verdict)
+                .map(|v| v.trigger),
+            Some(GuardTrigger::TargetReached)
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
 }

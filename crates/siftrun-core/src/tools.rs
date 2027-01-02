@@ -7,6 +7,7 @@ use crate::constants::MAX_WAIT_SECS;
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome, truncate_utf8_bytes};
 use crate::error::CoreError;
 use crate::exec::{ExecTargetSpec, LogStream};
+use crate::guard::{EarlyStopGuard, GuardVerdict};
 use crate::ids::{ArtifactRef, ExperimentId, WorkspaceId, validate_relative_path};
 use crate::lineage::{CompareData, MAX_COMPARE_EXPERIMENTS, MAX_EXTERNAL_RUNS_PER_COMPARE};
 use crate::log::{CompressionStats, LogLineView, MetricPointView};
@@ -127,7 +128,7 @@ impl EnvelopeShrinkable for WorkspaceStatusData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExpSubmitInput {
     pub name: String,
     pub command: Vec<String>,
@@ -142,12 +143,17 @@ pub struct ExpSubmitInput {
     pub wait_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_artifacts: Option<CaptureArtifactsSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<EarlyStopGuard>,
 }
 
 impl ExpSubmitInput {
     pub fn validate(&self) -> Result<(), CoreError> {
         if let Some(spec) = &self.capture_artifacts {
             spec.validate()?;
+        }
+        if let Some(guard) = &self.guard {
+            guard.validate()?;
         }
         Ok(())
     }
@@ -166,6 +172,8 @@ pub struct ExpSubmitData {
     pub summary: Option<LogAndMetricsData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_delta: Option<ArtifactDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_verdict: Option<GuardVerdict>,
     pub next_hint: String,
 }
 
@@ -189,6 +197,9 @@ impl EnvelopeShrinkable for ExpSubmitData {
                 next_cursor: None,
                 artifact_ref: None,
             });
+        }
+        if let Some(outcome) = shrink_guard_verdict(&mut self.guard_verdict, None) {
+            return Some(outcome);
         }
         None
     }
@@ -248,6 +259,8 @@ pub struct ExpControlData {
     pub summary: Option<LogAndMetricsData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_delta: Option<ArtifactDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_verdict: Option<GuardVerdict>,
 }
 
 impl EnvelopeShrinkable for ExpControlData {
@@ -265,8 +278,13 @@ impl EnvelopeShrinkable for ExpControlData {
                 artifact_ref: None,
             });
         }
-        if let Some(summary) = self.audit_summary.as_mut() {
-            return shrink_audit_summary(summary);
+        if let Some(summary) = self.audit_summary.as_mut()
+            && let Some(outcome) = shrink_audit_summary(summary)
+        {
+            return Some(outcome);
+        }
+        if let Some(outcome) = shrink_guard_verdict(&mut self.guard_verdict, None) {
+            return Some(outcome);
         }
         None
     }
@@ -395,6 +413,8 @@ pub struct LogAndMetricsData {
     pub artifacts: Vec<ArtifactEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<CompareData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_verdict: Option<GuardVerdict>,
 }
 
 impl EnvelopeShrinkable for LogAndMetricsData {
@@ -454,6 +474,11 @@ impl EnvelopeShrinkable for LogAndMetricsData {
                 next_cursor: None,
                 artifact_ref: self.artifact_ref.clone(),
             });
+        }
+        if let Some(outcome) =
+            shrink_guard_verdict(&mut self.guard_verdict, self.artifact_ref.clone())
+        {
+            return Some(outcome);
         }
         None
     }
@@ -524,6 +549,30 @@ fn shrink_audit_summary(summary: &mut AuditSummary) -> Option<ShrinkOutcome> {
             omitted_delta: 0,
             next_cursor: None,
             artifact_ref: None,
+        });
+    }
+    None
+}
+
+fn shrink_guard_verdict(
+    verdict: &mut Option<GuardVerdict>,
+    artifact_ref: Option<ArtifactRef>,
+) -> Option<ShrinkOutcome> {
+    if let Some(inner) = verdict.as_mut()
+        && inner.message.len() > 120
+    {
+        inner.message = truncate_utf8_bytes(&inner.message, 120);
+        return Some(ShrinkOutcome {
+            omitted_delta: 0,
+            next_cursor: None,
+            artifact_ref,
+        });
+    }
+    if verdict.take().is_some() {
+        return Some(ShrinkOutcome {
+            omitted_delta: 1,
+            next_cursor: None,
+            artifact_ref,
         });
     }
     None

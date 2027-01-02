@@ -203,6 +203,7 @@ fn r01_timeout_kill() -> Result<(), Box<dyn Error>> {
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -245,6 +246,7 @@ fn r02_manual_cancel() -> Result<(), Box<dyn Error>> {
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -373,6 +375,7 @@ fn r04_auditor_missing_degrade() -> Result<(), Box<dyn Error>> {
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -416,6 +419,7 @@ fn r05_auditor_timeout_degrade() -> Result<(), Box<dyn Error>> {
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;
@@ -462,6 +466,7 @@ fn r06_envelope_overflow_guard() -> Result<(), Box<dyn Error>> {
                     idempotency_key: None,
                     wait_secs: None,
                     capture_artifacts: None,
+                    guard: None,
                 },
             )
             .await;

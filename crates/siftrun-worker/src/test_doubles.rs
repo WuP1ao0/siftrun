@@ -1,20 +1,23 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use siftrun_core::{
     AUDIT_SUMMARY_SCHEMA_VERSION, ArtifactEntry, AuditFinding, AuditRequest, AuditSeverity,
     AuditSummary, AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError,
-    ExecOutcome, ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief,
+    EarlyStopGuard, ExecOutcome, ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief,
     ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
     ExtractedMetric, LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MAX_LOG_LIMIT,
     MetricQuery, MetricRecord, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
     ReproBookmark, RunLineage, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
 };
+use tokio::io::AsyncReadExt;
 
 const MAX_PHASE_A_ITEM_LIMIT: u32 = 512;
 use tokio::sync::Notify;
@@ -421,6 +424,7 @@ struct StoreState {
     bookmarks: Vec<StoredReproBookmark>,
     next_bookmark_id: i64,
     run_lineages: BTreeMap<ExperimentId, RunLineage>,
+    experiment_guards: HashMap<ExperimentId, EarlyStopGuard>,
 }
 
 pub(crate) struct InMemoryStore {
@@ -1204,6 +1208,44 @@ impl ExperimentStore for InMemoryStore {
         items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         Ok(items)
     }
+
+    fn set_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+        guard: Option<&EarlyStopGuard>,
+    ) -> Result<(), CoreError> {
+        if let Some(g) = guard {
+            g.validate()?;
+        }
+        let mut state = lock_guard(&self.state);
+        if !state.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        match guard {
+            Some(g) => {
+                state.experiment_guards.insert(exp_id.clone(), g.clone());
+            }
+            None => {
+                state.experiment_guards.remove(exp_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<EarlyStopGuard>, CoreError> {
+        let state = lock_guard(&self.state);
+        if !state.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(state.experiment_guards.get(exp_id).cloned())
+    }
 }
 
 #[derive(Clone)]
@@ -1985,6 +2027,21 @@ impl ExperimentStore for ObservingTerminalStore {
     ) -> Result<Vec<ExperimentRecord>, CoreError> {
         self.inner.list_queued_experiments(workspace_id, limit)
     }
+
+    fn set_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+        guard: Option<&EarlyStopGuard>,
+    ) -> Result<(), CoreError> {
+        self.inner.set_experiment_guard(exp_id, guard)
+    }
+
+    fn get_experiment_guard(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<EarlyStopGuard>, CoreError> {
+        self.inner.get_experiment_guard(exp_id)
+    }
 }
 
 pub(crate) struct UncoordMetricLogProcessor;
@@ -2061,5 +2118,245 @@ impl LogProcessor for UncoordMetricLogProcessor {
             has_fatal_trace,
             extracted_metrics: metrics,
         }
+    }
+}
+
+pub(crate) fn find_python_binary() -> Option<String> {
+    let candidates = if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    };
+    for candidate in candidates {
+        let ok = std::process::Command::new(candidate)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if ok {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        let filter = format!("PID eq {pid}");
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .stdin(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()
+        else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout.contains(&format!("\"{pid}\""))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+async fn kill_and_reap_test_child(child: &mut tokio::process::Child, fallback_pid: Option<u32>) {
+    let target_pid = child.id().or(fallback_pid).filter(|&pid| pid > 0);
+    #[cfg(unix)]
+    if let Some(pgid) = target_pid {
+        let target = format!("-{pgid}");
+        let _ = tokio::process::Command::new("kill")
+            .args(["-TERM", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    if let Some(pid) = target_pid {
+        let pid_arg = pid.to_string();
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid_arg, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .await;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = target_pid;
+
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+pub(crate) struct LiveSubprocessExecutor;
+
+impl LiveSubprocessExecutor {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl CommandExecutor for LiveSubprocessExecutor {
+    fn target_kind(&self) -> ExecTargetKind {
+        ExecTargetKind::Local
+    }
+
+    fn execute<'a>(
+        &'a self,
+        request: &'a ExecRequest,
+        cancel: CancelToken,
+        sink: Arc<dyn LogStreamSink>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExecOutcome, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            let start = Instant::now();
+            if request.command.is_empty() {
+                return Err(CoreError::InvalidInput("empty command".to_owned()));
+            }
+            let cwd = if request.cwd_rel == "." {
+                request.workspace_root.clone()
+            } else {
+                request.workspace_root.join(&request.cwd_rel)
+            };
+            let mut cmd = tokio::process::Command::new(&request.command[0]);
+            cmd.args(&request.command[1..])
+                .current_dir(&cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .env("PYTHONUNBUFFERED", "1");
+            #[cfg(unix)]
+            cmd.process_group(0);
+            for (k, v) in &request.env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| CoreError::ExecutionFailure(format!("spawn failed: {err}")))?;
+            let os_pid = child.id();
+            if let Some(pid) = os_pid {
+                sink.on_pid(pid);
+            }
+            let stdout_task = child.stdout.take().map(|mut reader| {
+                let sink_clone = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => sink_clone.on_chunk(LogStream::Stdout, &buf[..n]),
+                        }
+                    }
+                })
+            });
+            let stderr_task = child.stderr.take().map(|mut reader| {
+                let sink_clone = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => sink_clone.on_chunk(LogStream::Stderr, &buf[..n]),
+                        }
+                    }
+                })
+            });
+
+            enum WaitOutcome {
+                Exited(std::io::Result<std::process::ExitStatus>),
+                Cancelled,
+                TimedOut,
+            }
+
+            let wait_outcome = {
+                let mut wait_fut = pin!(child.wait());
+                let mut cancel_fut = pin!(cancel.cancelled());
+                let mut timeout_fut = pin!(tokio::time::sleep(Duration::from_secs(
+                    request.timeout_secs
+                )));
+                std::future::poll_fn(|cx| {
+                    if let Poll::Ready(res) = wait_fut.as_mut().poll(cx) {
+                        return Poll::Ready(WaitOutcome::Exited(res));
+                    }
+                    if cancel_fut.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(WaitOutcome::Cancelled);
+                    }
+                    if timeout_fut.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(WaitOutcome::TimedOut);
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+
+            let (termination, exit_code, drain_limit) = match wait_outcome {
+                WaitOutcome::Exited(Ok(status)) => (
+                    ExecTermination::Completed,
+                    status.code(),
+                    Duration::from_secs(2),
+                ),
+                WaitOutcome::Exited(Err(err)) => {
+                    kill_and_reap_test_child(&mut child, os_pid).await;
+                    return Err(CoreError::ExecutionFailure(format!("wait failed: {err}")));
+                }
+                WaitOutcome::Cancelled => {
+                    kill_and_reap_test_child(&mut child, os_pid).await;
+                    (ExecTermination::Cancelled, None, Duration::from_millis(250))
+                }
+                WaitOutcome::TimedOut => {
+                    kill_and_reap_test_child(&mut child, os_pid).await;
+                    (ExecTermination::TimedOut, None, Duration::from_millis(250))
+                }
+            };
+
+            for task in [stdout_task, stderr_task].into_iter().flatten() {
+                let mut handle = task;
+                if tokio::time::timeout(drain_limit, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+
+            Ok(ExecOutcome {
+                exit_code,
+                os_pid,
+                termination,
+                duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+        })
     }
 }

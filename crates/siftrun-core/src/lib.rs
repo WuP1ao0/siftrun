@@ -134,6 +134,7 @@ mod tests {
             artifact_ref: Some(artifact.clone()),
             artifacts: Vec::new(),
             compare: None,
+            guard_verdict: None,
         };
 
         let bounded = ResponseEnvelope::ok("log_and_metrics", req_id, data).into_bounded_json();
@@ -567,6 +568,7 @@ mod tests {
             exit_code: None,
             summary: None,
             artifact_delta: None,
+            guard_verdict: None,
             next_hint: "poll".to_owned(),
         };
         let submit_json = serde_json::to_string(&submit)?;
@@ -574,6 +576,7 @@ mod tests {
         assert!(!submit_json.contains("\"audit_summary\""));
         assert!(!submit_json.contains("\"exit_code\""));
         assert!(!submit_json.contains("\"summary\""));
+        assert!(!submit_json.contains("\"guard_verdict\""));
         assert_eq!(serde_json::from_str::<ExpSubmitData>(&submit_json)?, submit);
 
         let control = ExpControlData {
@@ -587,6 +590,7 @@ mod tests {
             audit_summary: None,
             summary: None,
             artifact_delta: None,
+            guard_verdict: None,
         };
         let control_json = serde_json::to_string(&control)?;
         assert!(!control_json.contains("\"previous_status\""));
@@ -595,6 +599,7 @@ mod tests {
         assert!(!control_json.contains("\"recovered_exp_ids\""));
         assert!(!control_json.contains("\"audit_summary\""));
         assert!(!control_json.contains("\"summary\""));
+        assert!(!control_json.contains("\"guard_verdict\""));
         assert_eq!(
             serde_json::from_str::<ExpControlData>(&control_json)?,
             control
@@ -610,11 +615,13 @@ mod tests {
             artifact_ref: None,
             artifacts: Vec::new(),
             compare: None,
+            guard_verdict: None,
         };
         let log_json = serde_json::to_string(&log_data)?;
         assert!(log_json.contains("\"log_lines\":[]"));
         assert!(log_json.contains("\"metrics\":[]"));
         assert!(!log_json.contains("\"artifact_ref\""));
+        assert!(!log_json.contains("\"guard_verdict\""));
         assert_eq!(
             serde_json::from_str::<LogAndMetricsData>(&log_json)?,
             log_data
@@ -667,6 +674,7 @@ mod tests {
             artifact_ref: Some(artifact.clone()),
             artifacts: Vec::new(),
             compare: None,
+            guard_verdict: None,
         };
 
         let submit_data = ExpSubmitData {
@@ -677,6 +685,7 @@ mod tests {
             exit_code: Some(1),
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
+            guard_verdict: None,
             next_hint: "completed; inline summary included".to_owned(),
         };
         let submit_bounded =
@@ -703,6 +712,7 @@ mod tests {
             audit_summary: None,
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
+            guard_verdict: None,
         };
         let control_bounded = ResponseEnvelope::ok(
             "exp_control",
@@ -748,6 +758,7 @@ mod tests {
             exit_code: Some(1),
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
+            guard_verdict: None,
             next_hint: "H".repeat(240),
         };
         let extreme_submit_bounded = ResponseEnvelope::ok(
@@ -779,6 +790,7 @@ mod tests {
             audit_summary: Some(heavy_audit),
             summary: Some(huge_summary),
             artifact_delta: None,
+            guard_verdict: None,
         };
         let extreme_control_bounded = ResponseEnvelope::ok(
             "exp_control",
@@ -797,6 +809,182 @@ mod tests {
                 .and_then(|m| m.artifact_ref),
             Some(artifact)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exp_submit_input_validates_guard_and_shrink_preserves_guard_verdict_until_late_step()
+    -> Result<(), Box<dyn Error>> {
+        let valid_guard = EarlyStopGuard {
+            target_metric: "total_loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.25,
+            patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
+            plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
+            nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+        };
+        let mut input = ExpSubmitInput {
+            name: "guarded_run".to_owned(),
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: None,
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: Some(60),
+            run_audit: Some(false),
+            idempotency_key: None,
+            wait_secs: Some(30),
+            capture_artifacts: None,
+            guard: Some(valid_guard.clone()),
+        };
+        input.validate()?;
+
+        for bad_guard in [
+            EarlyStopGuard {
+                threshold: f64::NAN,
+                ..valid_guard.clone()
+            },
+            EarlyStopGuard {
+                threshold: f64::INFINITY,
+                ..valid_guard.clone()
+            },
+            EarlyStopGuard {
+                target_metric: "   ".to_owned(),
+                ..valid_guard.clone()
+            },
+            EarlyStopGuard {
+                patience_steps: 0,
+                ..valid_guard.clone()
+            },
+            EarlyStopGuard {
+                plateau_epsilon: -1e-4,
+                ..valid_guard.clone()
+            },
+            EarlyStopGuard {
+                nan_patience: 0,
+                ..valid_guard
+            },
+        ] {
+            input.guard = Some(bad_guard);
+            assert_eq!(
+                input.validate().err().map(|err| err.code()),
+                Some(ErrorCode::InvalidInput)
+            );
+        }
+
+        let exp_id = ExperimentId::new("exp_guard_shrink_01")?;
+        let artifact = ArtifactRef::new("artifacts/exp_guard_shrink_01.raw.log")?;
+        let verdict = GuardVerdict {
+            trigger: GuardTrigger::TargetReached,
+            observed_value: Some(0.20),
+            step: Some(2),
+            message: format!("target reached: {}", "M".repeat(200)),
+        };
+
+        let mut log_data = LogAndMetricsData {
+            exp_id: exp_id.clone(),
+            mode: LogQueryMode::Summary,
+            compression: CompressionStats::from_totals(10_000, 1_000, false),
+            log_lines: vec![LogLineView {
+                seq: 1,
+                stream: LogStream::Stdout,
+                text: "line1".to_owned(),
+            }],
+            metrics: vec![MetricPointView {
+                name: "loss".to_owned(),
+                step: Some(2),
+                epoch: None,
+                value_f64: Some(0.20),
+                special_value: None,
+                unit: None,
+                is_anomaly: false,
+            }],
+            anomalies_detected: 0,
+            artifact_ref: Some(artifact.clone()),
+            artifacts: Vec::new(),
+            compare: None,
+            guard_verdict: Some(verdict.clone()),
+        };
+        assert!(log_data.shrink_step().is_some());
+        assert!(log_data.log_lines.is_empty());
+        assert!(log_data.guard_verdict.is_some());
+        assert!(log_data.shrink_step().is_some());
+        assert!(log_data.metrics.is_empty());
+        assert!(log_data.guard_verdict.is_some());
+        let trunc_step = log_data
+            .shrink_step()
+            .ok_or("expected verdict message shrink")?;
+        assert_eq!(trunc_step.omitted_delta, 0);
+        assert!(
+            log_data
+                .guard_verdict
+                .as_ref()
+                .is_some_and(|v| v.message.len() <= 120)
+        );
+        let drop_step = log_data.shrink_step().ok_or("expected verdict drop")?;
+        assert_eq!(drop_step.omitted_delta, 1);
+        assert!(log_data.guard_verdict.is_none());
+        assert!(log_data.shrink_step().is_none());
+
+        let mut submit_data = ExpSubmitData {
+            exp_id: exp_id.clone(),
+            status: ExperimentStatus::Succeeded,
+            deduplicated: false,
+            audit_summary: None,
+            exit_code: Some(0),
+            summary: None,
+            artifact_delta: None,
+            guard_verdict: Some(verdict.clone()),
+            next_hint: "H".repeat(120),
+        };
+        assert!(submit_data.shrink_step().is_some());
+        assert!(submit_data.next_hint.len() <= 80);
+        assert!(submit_data.guard_verdict.is_some());
+        assert!(submit_data.shrink_step().is_some());
+        assert!(
+            submit_data
+                .guard_verdict
+                .as_ref()
+                .is_some_and(|v| v.message.len() <= 120)
+        );
+        assert!(submit_data.shrink_step().is_some());
+        assert!(submit_data.guard_verdict.is_none());
+        assert!(submit_data.shrink_step().is_none());
+
+        let mut control_data = ExpControlData {
+            action: ControlAction::Status,
+            exp_id: Some(exp_id),
+            previous_status: Some(ExperimentStatus::Running),
+            current_status: Some(ExperimentStatus::Succeeded),
+            new_exp_id: None,
+            exit_code: Some(0),
+            recovered_exp_ids: vec![ExperimentId::new("exp_rec_01")?],
+            audit_summary: Some(AuditSummary {
+                schema_version: AUDIT_SUMMARY_SCHEMA_VERSION,
+                auditor_id: "stub".to_owned(),
+                auditor_version: None,
+                verdict: AuditVerdict::Pass,
+                findings_total: 0,
+                findings: Vec::new(),
+                degraded_reason: None,
+                duration_ms: 1,
+            }),
+            summary: None,
+            artifact_delta: None,
+            guard_verdict: Some(verdict),
+        };
+        assert!(control_data.shrink_step().is_some());
+        assert!(control_data.recovered_exp_ids.is_empty());
+        assert!(control_data.guard_verdict.is_some());
+        assert!(control_data.shrink_step().is_some());
+        assert!(
+            control_data
+                .guard_verdict
+                .as_ref()
+                .is_some_and(|v| v.message.len() <= 120)
+        );
+        assert!(control_data.shrink_step().is_some());
+        assert!(control_data.guard_verdict.is_none());
+        assert!(control_data.shrink_step().is_none());
         Ok(())
     }
 }
