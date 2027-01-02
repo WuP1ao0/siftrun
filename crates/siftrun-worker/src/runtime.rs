@@ -24,6 +24,7 @@ use siftrun_core::{
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
+use crate::brief::build_repro_brief;
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
@@ -861,6 +862,24 @@ impl WorkerRuntime {
         } else {
             None
         };
+        let repro_brief = if input.include_repro_brief == Some(true) {
+            let store = Arc::clone(&self.store);
+            let brief_workspace_id = workspace_id.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                build_repro_brief(store.as_ref(), &brief_workspace_id)
+            })
+            .await;
+            match outcome {
+                Ok(brief) => Some(brief?),
+                Err(join_err) => {
+                    return Err(CoreError::StorageFailure(format!(
+                        "repro brief blocking task failed: {join_err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         let data = WorkspaceStatusData {
             workspace_id: workspace_id.clone(),
             sqlite_schema_version,
@@ -870,6 +889,7 @@ impl WorkerRuntime {
             recent_experiments,
             runtime_env,
             artifacts_tree,
+            repro_brief,
         };
         Ok((data, degraded))
     }

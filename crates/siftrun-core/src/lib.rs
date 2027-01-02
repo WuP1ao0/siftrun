@@ -355,6 +355,7 @@ mod tests {
             recent_limit: Some(5),
             include_runtime_env: None,
             include_artifacts_tree: None,
+            include_repro_brief: None,
         };
         let empty_input_json = serde_json::to_string(&empty_input)?;
         assert!(!empty_input_json.contains("include_runtime_env"));
@@ -362,6 +363,7 @@ mod tests {
             recent_limit: Some(5),
             include_runtime_env: Some(true),
             include_artifacts_tree: None,
+            include_repro_brief: None,
         };
         let populated_input_json = serde_json::to_string(&populated_input)?;
         assert!(populated_input_json.contains("\"include_runtime_env\":true"));
@@ -391,6 +393,7 @@ mod tests {
             recent_experiments: Vec::new(),
             runtime_env: None,
             artifacts_tree: None,
+            repro_brief: None,
         };
         let empty_data_json = serde_json::to_string(&empty_data)?;
         assert!(!empty_data_json.contains("runtime_env"));

@@ -32,6 +32,9 @@ pub struct WorkspaceStatusArgs {
     #[serde(default)]
     #[schemars(description = "Include bounded artifact tree (default false).")]
     pub include_artifacts_tree: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Include <=800B compaction brief (default false).")]
+    pub include_repro_brief: Option<bool>,
 }
 
 impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
@@ -40,6 +43,7 @@ impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
             recent_limit: args.recent_limit,
             include_runtime_env: args.include_runtime_env,
             include_artifacts_tree: args.include_artifacts_tree,
+            include_repro_brief: args.include_repro_brief,
         }
     }
 }
@@ -571,6 +575,19 @@ mod tests {
                 .and_then(Value::as_array)
                 .is_some_and(|types| types.contains(&json!("boolean")))
         );
+        let brief_prop = &workspace_status_tool.input_schema["properties"]["include_repro_brief"];
+        let brief_desc = brief_prop
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("include_repro_brief missing description")?;
+        assert!(brief_desc.contains("compaction brief"));
+        assert!(brief_desc.len() <= 60);
+        assert!(
+            brief_prop
+                .get("type")
+                .and_then(Value::as_array)
+                .is_some_and(|types| types.contains(&json!("boolean")))
+        );
         let capture_prop = &exp_submit.input_schema["properties"]["capture_artifacts"];
         let capture_desc = capture_prop
             .get("description")
@@ -635,7 +652,7 @@ mod tests {
         assert_eq!(submit_required.len(), 2);
 
         let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
-        assert_eq!(serialized.len(), 4236);
+        assert_eq!(serialized.len(), 4351);
         assert!(
             serialized.len() <= MAX_TOOLS_LIST_BYTES,
             "tools/list serialized bytes {} exceeded limit {}",
@@ -741,6 +758,15 @@ mod tests {
         let ws_tree_input = WorkspaceStatusInput::from(ws_tree);
         assert_eq!(ws_tree_input.include_artifacts_tree, Some(true));
         assert_eq!(ws_tree_input.include_runtime_env, None);
+        assert_eq!(ws_tree_input.include_repro_brief, None);
+
+        let ws_brief: WorkspaceStatusArgs =
+            serde_json::from_value(json!({ "include_repro_brief": true }))?;
+        assert_eq!(ws_brief.include_repro_brief, Some(true));
+        let ws_brief_input = WorkspaceStatusInput::from(ws_brief);
+        assert_eq!(ws_brief_input.include_repro_brief, Some(true));
+        assert_eq!(ws_brief_input.include_runtime_env, None);
+        assert_eq!(ws_brief_input.include_artifacts_tree, None);
 
         let submit_capture: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "capture",
@@ -908,6 +934,7 @@ mod tests {
         );
         assert!(instructions.contains("wait_secs<=45"));
         assert!(instructions.contains("include_runtime_env"));
+        assert!(instructions.contains("include_repro_brief"));
         assert!(instructions.contains("audit"));
     }
 

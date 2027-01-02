@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::artifacts::{ArtifactDelta, ArtifactEntry, CaptureArtifactsSpec};
 use crate::audit::{AuditSummary, AuditorStatus};
+use crate::brief::ReproBrief;
 use crate::constants::MAX_WAIT_SECS;
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome, truncate_utf8_bytes};
 use crate::error::CoreError;
@@ -60,9 +61,11 @@ pub struct WorkspaceStatusInput {
     pub include_runtime_env: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_artifacts_tree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_repro_brief: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceStatusData {
     pub workspace_id: WorkspaceId,
     pub sqlite_schema_version: u32,
@@ -74,6 +77,8 @@ pub struct WorkspaceStatusData {
     pub runtime_env: Option<RuntimeEnvSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts_tree: Option<Vec<ArtifactEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_brief: Option<ReproBrief>,
 }
 
 impl EnvelopeShrinkable for WorkspaceStatusData {
@@ -97,6 +102,13 @@ impl EnvelopeShrinkable for WorkspaceStatusData {
                 });
             }
             self.artifacts_tree = None;
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
+        }
+        if self.repro_brief.take().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
                 next_cursor: None,
