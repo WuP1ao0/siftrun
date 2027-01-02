@@ -1905,7 +1905,10 @@ fn mcp_stdio_compaction_restart_repro_brief_stage3_r3_e2e() -> Result<(), Box<dy
         "repro_brief exceeded 800B: {}",
         brief_json.len()
     );
-    assert_eq!(repro_brief["generated_from_schema"], json!(2));
+    assert_eq!(
+        repro_brief["generated_from_schema"],
+        json!(SQLITE_SCHEMA_VERSION)
+    );
     let best_runs = repro_brief["best_runs"]
         .as_array()
         .ok_or("repro_brief missing best_runs")?;
