@@ -11,6 +11,7 @@ pub mod gpu_queue;
 pub mod guard_driver;
 pub mod lineage;
 pub mod paper_parser;
+pub mod paper_service;
 pub mod runtime;
 pub mod snapshot;
 mod summary;
