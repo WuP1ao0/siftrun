@@ -2050,10 +2050,864 @@ fn unrelated_worker_streams() {
     finally:
         rmtree_force(sandbox_root)
 
-    if failures > 0:
-        print(f"sr012 self-test failed with {failures} failure(s)")
+    sr0125_rc = run_sr0125_self_test()
+    if failures > 0 or sr0125_rc != 0:
+        print(f"sr012 self-test failed with {failures} failure(s) (sr0125_rc={sr0125_rc})")
         return 1
-    print("sr012 self-test passed: baseline clean + all 4 negative regression cases rejected")
+    print(
+        "sr012 self-test passed: baseline clean + all 4 negative regression cases rejected + SR012.5 self-test passed"
+    )
+    return 0
+
+
+SR0125_AUX_FTS_TABLES = (
+    "run_artifacts_fts",
+    "paper_chunks_fts",
+)
+
+SR0125_REQUIRED_FTS_TABLES = (
+    "run_artifacts_fts",
+)
+
+SR0125_SUBSTRING_FALLBACK_RE = re.compile(r"\binstr\s*\(\s*lower\s*\(", re.IGNORECASE)
+SR0125_ESCAPE_FTS5_RE = re.compile(r"\bescape_fts5_query\s*\(")
+SR0125_EXTRACT_TERMS_RE = re.compile(r"\bextract_search_terms\s*\(")
+SR0125_FORMAT_FTS5_RE = re.compile(r"\bformat_fts5_query\s*\(")
+SR0125_LOCAL_CALL_RE = re.compile(
+    r"(?:\bself\s*\.\s*|\bSelf\s*::\s*|\bSqliteExperimentStore\s*::\s*|(?<![.\w:]))([A-Za-z_][A-Za-z0-9_]*)(?:\s*::\s*<[^;{}()]*>)?\s*\("
+)
+
+
+def find_cfg_test_spans(code: str) -> list[tuple[int, int]]:
+    pattern = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+    spans: list[tuple[int, int]] = []
+    n = len(code)
+    pos = 0
+    while True:
+        match = pattern.search(code, pos)
+        if not match:
+            break
+        idx = match.end()
+        while idx < n and code[idx] not in "{;":
+            idx += 1
+        if idx >= n:
+            break
+        if code[idx] == ";":
+            spans.append((match.start(), idx + 1))
+            pos = idx + 1
+            continue
+        depth = 0
+        end = idx
+        while end < n:
+            if code[end] == "{":
+                depth += 1
+            elif code[end] == "}":
+                depth -= 1
+                if depth == 0:
+                    end += 1
+                    break
+            end += 1
+        spans.append((match.start(), end))
+        pos = end
+    return spans
+
+
+def strip_cfg_test_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    chars = list(text)
+    n = len(chars)
+    for start, end in spans:
+        for k in range(start, min(end, n)):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
+
+
+def decode_rust_quoted_string(source: str, quote_pos: int) -> tuple[str, int]:
+    n = len(source)
+    k = quote_pos + 1
+    out: list[str] = []
+    while k < n:
+        ch = source[k]
+        if ch == "\\":
+            if k + 1 >= n:
+                break
+            nxt = source[k + 1]
+            if nxt in ("\n", "\r"):
+                k += 2
+                if nxt == "\r" and k < n and source[k] == "\n":
+                    k += 1
+                while k < n and source[k] in (" ", "\t"):
+                    k += 1
+                continue
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == '"':
+                out.append('"')
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append("\\")
+                out.append(nxt)
+            k += 2
+            continue
+        if ch == '"':
+            return "".join(out), k + 1
+        out.append(ch)
+        k += 1
+    return "".join(out), n
+
+
+def extract_rust_string_literals(source: str) -> list[str]:
+    literals: list[str] = []
+    n = len(source)
+    i = 0
+
+    def find_char_end(quote_pos: int) -> int | None:
+        k = quote_pos + 1
+        if k >= n:
+            return None
+        if source[k] == "\\":
+            k += 1
+            if k >= n:
+                return None
+            esc = source[k]
+            k += 1
+            if esc == "u" and k < n and source[k] == "{":
+                close = source.find("}", k)
+                if close < 0:
+                    return None
+                k = close + 1
+            elif esc == "x":
+                k += 2
+        else:
+            if source[k] in ("'", "\n", "\r"):
+                return None
+            k += 1
+        if k < n and source[k] == "'":
+            return k + 1
+        return None
+
+    def try_raw_string(start: int, prefix_len: int) -> int | None:
+        j = start + prefix_len
+        hashes = 0
+        while j < n and source[j] == "#":
+            hashes += 1
+            j += 1
+        if j >= n or source[j] != '"':
+            return None
+        end_delim = '"' + ("#" * hashes)
+        close = source.find(end_delim, j + 1)
+        if close < 0:
+            literals.append(source[j + 1 :])
+            return n
+        literals.append(source[j + 1 : close])
+        return close + len(end_delim)
+
+    while i < n:
+        ch = source[i]
+        prev_is_ident = i > 0 and is_ident_char(source[i - 1])
+        if not prev_is_ident and ch in ("r", "b", "c"):
+            if ch in ("b", "c") and source.startswith(ch + "r", i):
+                end = try_raw_string(i, 2)
+                if end is not None:
+                    i = end
+                    continue
+            if ch == "r":
+                end = try_raw_string(i, 1)
+                if end is not None:
+                    i = end
+                    continue
+            if source.startswith(('b"', 'c"'), i):
+                decoded, end = decode_rust_quoted_string(source, i + 1)
+                literals.append(decoded)
+                i = end
+                continue
+            if source.startswith("b'", i):
+                end = find_char_end(i + 1)
+                if end is not None:
+                    i = end
+                    continue
+        if ch == '"':
+            decoded, end = decode_rust_quoted_string(source, i)
+            literals.append(decoded)
+            i = end
+            continue
+        if ch == "'":
+            end = find_char_end(i)
+            if end is not None:
+                i = end
+                continue
+        i += 1
+    return literals
+
+
+def extract_impl_spans(prod_code: str) -> list[tuple[int, int, bool]]:
+    spans: list[tuple[int, int, bool]] = []
+    n = len(prod_code)
+    for match in re.finditer(r"\bimpl\b", prod_code):
+        prev_idx = match.start() - 1
+        while prev_idx >= 0 and prod_code[prev_idx].isspace():
+            prev_idx -= 1
+        if prev_idx >= 0 and prod_code[prev_idx] not in ";{}]":
+            continue
+        idx = match.end()
+        angle = 0
+        paren = 0
+        bracket = 0
+        saw_top_level_for = False
+        while idx < n:
+            ch = prod_code[idx]
+            if ch == "<":
+                if idx + 1 < n and prod_code[idx + 1] == "=":
+                    idx += 2
+                    continue
+                angle += 1
+            elif ch == ">":
+                if idx > 0 and prod_code[idx - 1] == "-":
+                    idx += 1
+                    continue
+                angle = max(0, angle - 1)
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == ";" and angle == 0 and paren == 0 and bracket == 0:
+                break
+            elif ch == "{" and angle == 0 and paren == 0 and bracket == 0:
+                block = extract_balanced_block(prod_code, idx, "{", "}")
+                if block is not None:
+                    spans.append((idx, block[1], saw_top_level_for))
+                break
+            elif (
+                angle == 0
+                and paren == 0
+                and bracket == 0
+                and prod_code.startswith("for", idx)
+                and (idx == 0 or not is_ident_char(prod_code[idx - 1]))
+                and (idx + 3 >= n or not is_ident_char(prod_code[idx + 3]))
+            ):
+                saw_top_level_for = True
+            idx += 1
+    return spans
+
+
+def extract_module_str_consts(
+    prod_code: str, prod_no_comments: str
+) -> dict[str, list[str]]:
+    consts: dict[str, list[str]] = {}
+    pat = re.compile(
+        r"\bconst\s+([A-Z_][A-Z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*="
+    )
+    n = len(prod_code)
+    for match in pat.finditer(prod_code):
+        name = match.group(1)
+        rhs_start = match.end()
+        idx = rhs_start
+        paren = 0
+        bracket = 0
+        brace = 0
+        while idx < n:
+            ch = prod_code[idx]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                lits = extract_rust_string_literals(
+                    prod_no_comments[rhs_start:idx]
+                )
+                if lits:
+                    consts[name] = lits
+                break
+            idx += 1
+    return consts
+
+
+def extract_store_production_functions(
+    prod_code: str, prod_no_comments: str
+) -> list[dict]:
+    impl_spans = extract_impl_spans(prod_code)
+    str_consts = extract_module_str_consts(prod_code, prod_no_comments)
+    funcs: list[dict] = []
+    occupied_spans: list[tuple[int, int]] = []
+    n = len(prod_code)
+    pat = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*")
+
+    for match in pat.finditer(prod_code):
+        fn_start = match.start()
+        if any(start < fn_start < end for start, end in occupied_spans):
+            continue
+        fn_name = match.group(1)
+        idx = match.end()
+        while idx < n and prod_code[idx].isspace():
+            idx += 1
+        if idx < n and prod_code[idx] == "<":
+            angle_end = find_matching_close_angle_forward(prod_code, idx)
+            if angle_end is None:
+                continue
+            idx = angle_end
+        while idx < n and prod_code[idx].isspace():
+            idx += 1
+        if idx >= n or prod_code[idx] != "(":
+            continue
+        params = extract_balanced_block(prod_code, idx, "(", ")")
+        if params is None:
+            continue
+        j = params[1]
+        paren = 0
+        bracket = 0
+        while j < n:
+            ch = prod_code[j]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{" and paren == 0 and bracket == 0:
+                body = extract_balanced_block(prod_code, j, "{", "}")
+                if body is not None:
+                    body_text, body_end = body
+                    occupied_spans.append((j, body_end))
+                    prefix_start = fn_start - 1
+                    while prefix_start >= 0 and prod_code[prefix_start] not in ";{}]":
+                        prefix_start -= 1
+                    prefix_text = prod_code[prefix_start + 1 : fn_start]
+                    is_pub = bool(re.search(r"\bpub\b", prefix_text))
+                    is_trait_impl = any(
+                        is_trait and imp_start < fn_start < imp_end
+                        for imp_start, imp_end, is_trait in impl_spans
+                    )
+                    literals = extract_rust_string_literals(
+                        prod_no_comments[j:body_end]
+                    )
+                    if str_consts:
+                        for const_name, const_lits in str_consts.items():
+                            if re.search(rf"\b{re.escape(const_name)}\b", body_text):
+                                literals.extend(const_lits)
+                    funcs.append(
+                        {
+                            "idx": len(funcs),
+                            "name": fn_name,
+                            "fn_start": fn_start,
+                            "body_start": j,
+                            "body_end": body_end,
+                            "body_code": body_text,
+                            "literals": literals,
+                            "is_externally_callable": is_pub or is_trait_impl,
+                        }
+                    )
+                break
+            elif ch == ";" and paren == 0 and bracket == 0:
+                break
+            j += 1
+    return funcs
+
+
+def sql_queries_fts_table(literals: list[str], table: str) -> bool:
+    if not literals:
+        return False
+    joined = "\n".join(literals)
+    if re.search(rf"\b{re.escape(table)}\s+MATCH\b", joined, re.IGNORECASE):
+        return True
+    if re.search(
+        rf"\bSELECT\b[^;]*\b(?:FROM|JOIN)\s+{re.escape(table)}\b",
+        joined,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def has_inline_non_fts_substring_fallback(literals: list[str], table: str) -> bool:
+    if not literals:
+        return False
+    joined = "\n".join(literals)
+    if not SR0125_SUBSTRING_FALLBACK_RE.search(joined):
+        return False
+    segments = re.split(r"(?i)(?=\bSELECT\b)", joined)
+    for seg in segments:
+        if not re.match(r"(?i)\s*SELECT\b", seg):
+            continue
+        if not SR0125_SUBSTRING_FALLBACK_RE.search(seg):
+            continue
+        if re.search(rf"\b{re.escape(table)}\b", seg, re.IGNORECASE):
+            continue
+        if re.search(r"\bMATCH\b", seg, re.IGNORECASE):
+            continue
+        return True
+    return False
+
+
+def sr0125_reachable_has_escaping(funcs: list[dict], reachable: set[int]) -> bool:
+    has_escape = False
+    has_extract = False
+    has_format = False
+    for idx in reachable:
+        body_code = funcs[idx]["body_code"]
+        if SR0125_ESCAPE_FTS5_RE.search(body_code):
+            has_escape = True
+        if SR0125_EXTRACT_TERMS_RE.search(body_code):
+            has_extract = True
+        if SR0125_FORMAT_FTS5_RE.search(body_code):
+            has_format = True
+    return has_escape or (has_extract and has_format)
+
+
+def sr0125_reachable_has_substring_fallback(
+    funcs: list[dict], reachable: set[int], table: str
+) -> bool:
+    for idx in reachable:
+        literals = funcs[idx]["literals"]
+        if not literals:
+            continue
+        if sql_queries_fts_table(literals, table):
+            if has_inline_non_fts_substring_fallback(literals, table):
+                return True
+        else:
+            joined = "\n".join(literals)
+            if SR0125_SUBSTRING_FALLBACK_RE.search(joined) and not re.search(
+                r"\bMATCH\b", joined, re.IGNORECASE
+            ):
+                return True
+    return False
+
+
+def check_sr0125_in_root(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    store_path = root / "crates" / "siftrun-store" / "src" / "store.rs"
+    if not store_path.is_file():
+        return ["[FAIL] SR012.5 crates/siftrun-store/src/store.rs: missing store.rs"]
+
+    raw = store_path.read_text(encoding="utf-8")
+    no_comments_literals = strip_rust_comments_literals(raw)
+    cfg_spans = find_cfg_test_spans(no_comments_literals)
+    prod_code = strip_cfg_test_spans(no_comments_literals, cfg_spans)
+    prod_no_comments = strip_cfg_test_spans(strip_rust_comments(raw), cfg_spans)
+
+    funcs = extract_store_production_functions(prod_code, prod_no_comments)
+    name_to_indices: dict[str, list[int]] = {}
+    for fn in funcs:
+        name_to_indices.setdefault(fn["name"], []).append(fn["idx"])
+
+    callees: dict[int, set[int]] = {fn["idx"]: set() for fn in funcs}
+    callers: dict[int, set[int]] = {fn["idx"]: set() for fn in funcs}
+    for fn in funcs:
+        src_idx = fn["idx"]
+        for call_match in SR0125_LOCAL_CALL_RE.finditer(fn["body_code"]):
+            callee_name = call_match.group(1)
+            for dst_idx in name_to_indices.get(callee_name, ()):
+                if dst_idx != src_idx:
+                    callees[src_idx].add(dst_idx)
+                    callers[dst_idx].add(src_idx)
+
+    def forward_reachable(start_idx: int) -> set[int]:
+        visited: set[int] = {start_idx}
+        stack = [start_idx]
+        while stack:
+            cur = stack.pop()
+            for nxt in callees[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        return visited
+
+    def reverse_reachable(seed_indices: set[int]) -> set[int]:
+        visited = set(seed_indices)
+        stack = list(seed_indices)
+        while stack:
+            cur = stack.pop()
+            for prev in callers[cur]:
+                if prev not in visited:
+                    visited.add(prev)
+                    stack.append(prev)
+        return visited
+
+    for table in SR0125_AUX_FTS_TABLES:
+        direct_indices = {
+            fn["idx"] for fn in funcs if sql_queries_fts_table(fn["literals"], table)
+        }
+        if not direct_indices:
+            if table in SR0125_REQUIRED_FTS_TABLES:
+                violations.append(
+                    f"[FAIL] SR012.5 crates/siftrun-store/src/store.rs: missing production query for required auxiliary FTS5 table {table}"
+                )
+            continue
+
+        reaching = reverse_reachable(direct_indices)
+        entry_indices: set[int] = {
+            idx
+            for idx in reaching
+            if funcs[idx]["is_externally_callable"] or not callers[idx]
+        }
+        covered_direct: set[int] = set()
+        for entry_idx in entry_indices:
+            covered_direct.update(forward_reachable(entry_idx) & direct_indices)
+        for uncovered_idx in direct_indices - covered_direct:
+            entry_indices.add(uncovered_idx)
+
+        for entry_idx in sorted(entry_indices, key=lambda idx: funcs[idx]["fn_start"]):
+            entry_fn = funcs[entry_idx]
+            reachable = forward_reachable(entry_idx)
+            lineno = prod_code.count("\n", 0, entry_fn["fn_start"]) + 1
+            if not sr0125_reachable_has_escaping(funcs, reachable):
+                violations.append(
+                    f"[FAIL] SR012.5 crates/siftrun-store/src/store.rs:{lineno}: fn {entry_fn['name']} queries {table} without invoking FTS5 escaping (escape_fts5_query or extract_search_terms + format_fts5_query)"
+                )
+            if not sr0125_reachable_has_substring_fallback(funcs, reachable, table):
+                violations.append(
+                    f"[FAIL] SR012.5 crates/siftrun-store/src/store.rs:{lineno}: fn {entry_fn['name']} queries {table} without an explicit non-FTS substring fallback (instr(lower(...)))"
+                )
+
+    return violations
+
+
+def check_sr0125() -> list[str]:
+    return check_sr0125_in_root(REPO_ROOT)
+
+
+def build_synthetic_sr0125_repo(root: pathlib.Path, extra_methods: str = "", extra_helpers: str = "") -> None:
+    store_source = """impl ExperimentStore for SqliteExperimentStore {
+    fn search_logs_fts(&self, exp_id: &ExperimentId, query: &str) -> Result<Vec<LogChunkRecord>, CoreError> {
+        let terms = extract_search_terms(query);
+        let Some(_escaped) = format_fts5_query(&terms) else {
+            return Ok(Vec::new());
+        };
+        let _ = build_fallback_sql_plan(exp_id, &terms);
+        Ok(Vec::new())
+    }
+
+    fn search_run_artifacts_fts(
+        &self,
+        workspace_id: &WorkspaceId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let terms = extract_search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(escaped_query) = format_fts5_query(&terms) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock_conn()?;
+        let mut rows = query_run_artifacts_fts(&conn, workspace_id, &escaped_query, &terms, limit as usize)?;
+        let fallback_rows = query_run_artifacts_fallback(&conn, workspace_id, &terms, limit as usize)?;
+        rows.extend(fallback_rows);
+        Ok(rows)
+    }
+__EXTRA_METHODS__
+}
+
+fn query_run_artifacts_fts(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    escaped_query: &str,
+    _terms: &[String],
+    _limit: usize,
+) -> Result<Vec<ArtifactEntry>, CoreError> {
+    let sql = "SELECT a.artifact_id \
+               FROM run_artifacts_fts \
+               INNER JOIN run_artifacts a ON a.artifact_id = run_artifacts_fts.rowid \
+               WHERE run_artifacts_fts MATCH ?1 AND a.workspace_id = ?2;";
+    let _ = (conn, workspace_id, escaped_query, sql);
+    Ok(Vec::new())
+}
+
+fn query_run_artifacts_fallback(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    terms: &[String],
+    _limit: usize,
+) -> Result<Vec<ArtifactEntry>, CoreError> {
+    let mut sql = String::from("SELECT a.artifact_id FROM run_artifacts a WHERE a.workspace_id = ?1");
+    for _term in terms {
+        sql.push_str(" AND (instr(lower(COALESCE(a.text_excerpt, '')), lower(?2)) > 0 OR instr(lower(a.path_rel), lower(?2)) > 0)");
+    }
+    let _ = (conn, workspace_id, sql);
+    Ok(Vec::new())
+}
+
+fn build_fallback_sql_plan(_exp_id: &ExperimentId, _terms: &[String]) -> String {
+    String::from("SELECT chunk_id FROM log_chunks WHERE exp_id = ?1 AND instr(lower(content_text), ?2) > 0")
+}
+__EXTRA_HELPERS__
+"""
+    rendered = store_source.replace("__EXTRA_METHODS__", extra_methods).replace(
+        "__EXTRA_HELPERS__", extra_helpers
+    )
+    dest = root / "crates" / "siftrun-store" / "src" / "store.rs"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(rendered.encode("utf-8"))
+
+
+def run_sr0125_self_test() -> int:
+    sandbox_root = pathlib.Path(tempfile.mkdtemp(prefix="siftrun_sr0125_selftest_"))
+    failures = 0
+    store_rel = pathlib.Path("crates") / "siftrun-store" / "src" / "store.rs"
+    try:
+        real_errs = check_sr0125_in_root(REPO_ROOT)
+        if real_errs:
+            failures += 1
+            print(f"[FAIL] SR012.5 self-test 1a (intact repo): expected 0 violations, got {real_errs}")
+        else:
+            print("[PASS] SR012.5 self-test 1a: intact repository crates/siftrun-store/src/store.rs passes SR012.5")
+
+        base_dir = sandbox_root / "baseline"
+        build_synthetic_sr0125_repo(base_dir)
+        base_errs = check_sr0125_in_root(base_dir)
+        if base_errs:
+            failures += 1
+            print(f"[FAIL] SR012.5 self-test 1b (synthetic baseline): expected 0 violations, got {base_errs}")
+        else:
+            print("[PASS] SR012.5 self-test 1b: clean synthetic store.rs baseline passes SR012.5")
+
+        def run_case(
+            name: str,
+            expected_fragments: tuple[str, ...] | None,
+            transform=None,
+            extra_methods: str = "",
+            extra_helpers: str = "",
+        ) -> None:
+            nonlocal failures
+            case_dir = sandbox_root / name
+            build_synthetic_sr0125_repo(
+                case_dir, extra_methods=extra_methods, extra_helpers=extra_helpers
+            )
+            if transform is not None:
+                target = case_dir / store_rel
+                original = target.read_text(encoding="utf-8")
+                target.write_bytes(transform(original).encode("utf-8"))
+            errs = check_sr0125_in_root(case_dir)
+            if expected_fragments is None:
+                if errs:
+                    failures += 1
+                    print(f"[FAIL] SR012.5 self-test {name}: expected clean pass, got {errs}")
+                else:
+                    print(f"[PASS] SR012.5 self-test {name}: valid case passes SR012.5")
+            else:
+                matched = any(
+                    all(frag in err for frag in expected_fragments) for err in errs
+                )
+                if matched:
+                    print(f"[PASS] SR012.5 self-test {name}: rejected with SR012.5")
+                else:
+                    failures += 1
+                    print(
+                        f"[FAIL] SR012.5 self-test {name}: expected SR012.5 containing {expected_fragments}, got {errs}"
+                    )
+
+        run_case(
+            "2a_remove_instr_lower_from_artifact_fallback",
+            ("SR012.5", "search_run_artifacts_fts", "run_artifacts_fts", "instr(lower"),
+            transform=lambda src: src.replace(
+                '        sql.push_str(" AND (instr(lower(COALESCE(a.text_excerpt, \'\')), lower(?2)) > 0 OR instr(lower(a.path_rel), lower(?2)) > 0)");\n',
+                '        sql.push_str(" AND a.path_rel = ?2");\n',
+            ),
+        )
+        run_case(
+            "2b_remove_fallback_call_from_search_run_artifacts_fts",
+            ("SR012.5", "search_run_artifacts_fts", "run_artifacts_fts", "instr(lower"),
+            transform=lambda src: src.replace(
+                "        let fallback_rows = query_run_artifacts_fallback(&conn, workspace_id, &terms, limit as usize)?;\n        rows.extend(fallback_rows);\n",
+                "",
+            ),
+        )
+        run_case(
+            "3a_remove_escaping_and_terms_from_search_run_artifacts_fts",
+            ("SR012.5", "search_run_artifacts_fts", "run_artifacts_fts", "escaping"),
+            transform=lambda src: src.replace(
+                "        let terms = extract_search_terms(query);\n"
+                "        if terms.is_empty() {\n"
+                "            return Ok(Vec::new());\n"
+                "        }\n"
+                "        let Some(escaped_query) = format_fts5_query(&terms) else {\n"
+                "            return Ok(Vec::new());\n"
+                "        };\n",
+                "        let terms = vec![query.to_owned()];\n"
+                "        let escaped_query = query.to_owned();\n",
+            ),
+        )
+        run_case(
+            "3b_remove_only_format_fts5_query_from_search_run_artifacts_fts",
+            ("SR012.5", "search_run_artifacts_fts", "run_artifacts_fts", "escaping"),
+            transform=lambda src: src.replace(
+                "        let Some(escaped_query) = format_fts5_query(&terms) else {\n"
+                "            return Ok(Vec::new());\n"
+                "        };\n",
+                "        let escaped_query = query.to_owned();\n",
+            ),
+        )
+        run_case(
+            "4a_broken_paper_chunks_fts_without_fallback",
+            ("SR012.5", "search_paper_chunks_fts", "paper_chunks_fts", "instr(lower"),
+            extra_methods="""
+    fn search_paper_chunks_fts(&self, query: &str) -> Result<Vec<String>, CoreError> {
+        let Some(escaped) = escape_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+        let fts_sql = "SELECT chunk_id FROM paper_chunks_fts WHERE paper_chunks_fts MATCH ?1;";
+        let _ = (escaped, fts_sql);
+        Ok(Vec::new())
+    }""",
+        )
+        run_case(
+            "4b_broken_paper_chunks_fts_without_escaping",
+            ("SR012.5", "search_paper_chunks_fts", "paper_chunks_fts", "escaping"),
+            extra_methods="""
+    fn search_paper_chunks_fts(&self, query: &str) -> Result<Vec<String>, CoreError> {
+        let fts_sql = "SELECT chunk_id FROM paper_chunks_fts WHERE paper_chunks_fts MATCH ?1;";
+        let fallback_sql = "SELECT chunk_id FROM paper_chunks WHERE instr(lower(content), lower(?1)) > 0;";
+        let _ = (query, fts_sql, fallback_sql);
+        Ok(Vec::new())
+    }""",
+        )
+        run_case(
+            "4c_broken_paper_chunks_fts_inline_postfilter_only",
+            ("SR012.5", "search_paper_chunks_fts", "paper_chunks_fts", "instr(lower"),
+            extra_methods="""
+    fn search_paper_chunks_fts(&self, query: &str) -> Result<Vec<String>, CoreError> {
+        let Some(escaped) = escape_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut fts_sql = String::from("SELECT chunk_id FROM paper_chunks_fts WHERE paper_chunks_fts MATCH ?1");
+        fts_sql.push_str(" AND instr(lower(content), lower(?2)) > 0");
+        let _ = (escaped, fts_sql);
+        Ok(Vec::new())
+    }""",
+        )
+        run_case(
+            "5a_valid_inline_paper_chunks_fts",
+            None,
+            extra_methods="""
+    fn search_paper_chunks_fts(&self, query: &str) -> Result<Vec<String>, CoreError> {
+        let Some(escaped) = escape_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+        let fts_sql = "SELECT chunk_id FROM paper_chunks_fts WHERE paper_chunks_fts MATCH ?1;";
+        let fallback_sql = "SELECT chunk_id FROM paper_chunks WHERE instr(lower(content), lower(?1)) > 0;";
+        let _ = (escaped, fts_sql, fallback_sql);
+        Ok(Vec::new())
+    }""",
+        )
+        run_case(
+            "5b_valid_split_helper_paper_chunks_fts",
+            None,
+            extra_methods="""
+    fn search_paper_chunks_fts(&self, query: &str) -> Result<Vec<String>, CoreError> {
+        let terms = extract_search_terms(query);
+        let Some(escaped) = format_fts5_query(&terms) else {
+            return Ok(Vec::new());
+        };
+        let mut rows = query_paper_chunks_fts(&escaped)?;
+        if rows.is_empty() {
+            rows = query_paper_chunks_fallback(&terms)?;
+        }
+        Ok(rows)
+    }""",
+            extra_helpers="""
+fn query_paper_chunks_fts(escaped: &str) -> Result<Vec<String>, CoreError> {
+    let sql = "SELECT p.chunk_id FROM paper_chunks_fts INNER JOIN paper_chunks p ON p.id = paper_chunks_fts.rowid WHERE paper_chunks_fts MATCH ?1;";
+    let _ = (escaped, sql);
+    Ok(Vec::new())
+}
+
+fn query_paper_chunks_fallback(terms: &[String]) -> Result<Vec<String>, CoreError> {
+    let mut sql = String::from("SELECT p.chunk_id FROM paper_chunks p WHERE 1 = 1");
+    for _term in terms {
+        sql.push_str(" AND instr(lower(p.content), lower(?1)) > 0");
+    }
+    let _ = sql;
+    Ok(Vec::new())
+}""",
+        )
+        run_case(
+            "6a_comment_only_instr_lower_decoy_on_artifacts",
+            ("SR012.5", "search_run_artifacts_fts", "run_artifacts_fts", "instr(lower"),
+            transform=lambda src: src.replace(
+                '        sql.push_str(" AND (instr(lower(COALESCE(a.text_excerpt, \'\')), lower(?2)) > 0 OR instr(lower(a.path_rel), lower(?2)) > 0)");\n',
+                '        // instr(lower(COALESCE(a.text_excerpt, \'\')), lower(?2)) > 0\n'
+                '        /* "SELECT a.artifact_id FROM run_artifacts a WHERE instr(lower(a.path_rel), lower(?2)) > 0" */\n'
+                '        sql.push_str(" AND a.path_rel = ?2");\n',
+            ),
+        )
+        run_case(
+            "6b_comment_and_string_escape_decoy_on_artifacts",
+            ("SR012.5", "search_run_artifacts_fts", "run_artifacts_fts", "escaping"),
+            transform=lambda src: src.replace(
+                "        let terms = extract_search_terms(query);\n"
+                "        if terms.is_empty() {\n"
+                "            return Ok(Vec::new());\n"
+                "        }\n"
+                "        let Some(escaped_query) = format_fts5_query(&terms) else {\n"
+                "            return Ok(Vec::new());\n"
+                "        };\n",
+                "        // escape_fts5_query(query)\n"
+                '        let _decoy = "escape_fts5_query(query) extract_search_terms(query) format_fts5_query(&terms)";\n'
+                "        let terms = vec![query.to_owned()];\n"
+                "        let escaped_query = query.to_owned();\n",
+            ),
+        )
+        run_case(
+            "6c_comment_only_instr_lower_decoy_on_paper_chunks",
+            ("SR012.5", "search_paper_chunks_fts", "paper_chunks_fts", "instr(lower"),
+            extra_methods="""
+    fn search_paper_chunks_fts(&self, query: &str) -> Result<Vec<String>, CoreError> {
+        let Some(escaped) = escape_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+        let fts_sql = "SELECT chunk_id FROM paper_chunks_fts WHERE paper_chunks_fts MATCH ?1;";
+        // let fallback_sql = "SELECT chunk_id FROM paper_chunks WHERE instr(lower(content), lower(?1)) > 0;";
+        let _ = (escaped, fts_sql);
+        Ok(Vec::new())
+    }""",
+        )
+        run_case(
+            "6d_cfg_test_raw_paper_chunks_fts_ignored",
+            None,
+            extra_helpers="""
+#[cfg(test)]
+mod tests {
+    fn raw_fts_integrity_test(conn: &Connection) {
+        let _brace_a = '}';
+        let _brace_b = "{";
+        let _sql = "SELECT COUNT(*) FROM paper_chunks_fts WHERE paper_chunks_fts MATCH '\\"foo\\"'";
+        let _ = conn;
+    }
+}""",
+        )
+    finally:
+        rmtree_force(sandbox_root)
+
+    if failures > 0:
+        print(f"sr0125 self-test failed with {failures} failure(s)")
+        return 1
+    print(
+        "sr0125 self-test passed: intact store.rs + synthetic baseline clean + all SR012.5 positive and negative cases verified"
+    )
     return 0
 
 
@@ -2069,6 +2923,10 @@ SR013_PHASE_B_STORE_METHODS = (
     "record_run_lineage",
     "get_run_lineage",
     "list_queued_experiments",
+    "set_experiment_gpu_policy",
+    "get_experiment_gpu_policy",
+    "set_experiment_guard",
+    "get_experiment_guard",
 )
 
 
@@ -2352,6 +3210,36 @@ impl ExperimentStore for InMemoryStore {
     ) -> Result<Vec<ExperimentRecord>, CoreError> {
         Ok(Vec::new())
     }
+
+    fn set_experiment_gpu_policy(
+        &self,
+        _exp_id: &ExperimentId,
+        _policy: Option<&GpuPolicy>,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn get_experiment_gpu_policy(
+        &self,
+        _exp_id: &ExperimentId,
+    ) -> Result<Option<GpuPolicy>, CoreError> {
+        Ok(None)
+    }
+
+    fn set_experiment_guard(
+        &self,
+        _exp_id: &ExperimentId,
+        _guard: Option<&EarlyStopGuard>,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn get_experiment_guard(
+        &self,
+        _exp_id: &ExperimentId,
+    ) -> Result<Option<EarlyStopGuard>, CoreError> {
+        Ok(None)
+    }
 }
 """,
         "crates/siftrun-worker/src/summary.rs": """
@@ -2620,6 +3508,15 @@ def run_sr013_self_test() -> int:
                 f"[FAIL] SR013 self-test phase_a stub: expected SR013.1 unsupported fallback violation, got {errs_stub}"
             )
 
+        real_sr013_errs = check_sr013_in_root(REPO_ROOT)
+        if real_sr013_errs:
+            failures += 1
+            print(
+                f"[FAIL] SR013 self-test intact repo: expected 0 violations, got {real_sr013_errs}"
+            )
+        else:
+            print("[PASS] SR013 self-test intact repo: repository passes SR013")
+
         for method_name in SR013_PHASE_B_STORE_METHODS:
             phase_b_dir = sandbox_root / f"case_phase_b_missing_{method_name}"
             build_synthetic_sr013_repo(phase_b_dir)
@@ -2652,31 +3549,47 @@ def run_sr013_self_test() -> int:
                     f"[FAIL] SR013 self-test phase_b: expected single SR013.1 missing Phase B method violation for {method_name}, got {errs_pb}"
                 )
 
-            phase_b_stub_dir = sandbox_root / f"case_phase_b_unsupported_{method_name}"
-            build_synthetic_sr013_repo(phase_b_stub_dir)
-            td_pb_stub = phase_b_stub_dir / "crates" / "siftrun-worker" / "src" / "test_doubles.rs"
-            mutated_stub = (
-                src_pb[:body_start]
-                + '{\n        Err(CoreError::StorageFailure("unsupported".to_owned()))\n    }'
-                + src_pb[body_start + len(body_text) :]
-            )
-            td_pb_stub.write_bytes(mutated_stub.encode("utf-8"))
-            errs_pb_stub = check_sr013_in_root(phase_b_stub_dir)
-            if (
-                len(errs_pb_stub) == 1
-                and "SR013.1" in errs_pb_stub[0]
-                and "Phase B" in errs_pb_stub[0]
-                and method_name in errs_pb_stub[0]
-                and "unsupported" in errs_pb_stub[0]
+            for stub_label, stub_body in (
+                (
+                    "unsupported",
+                    '{\n        Err(CoreError::StorageFailure("unsupported".to_owned()))\n    }',
+                ),
+                ("todo", "{\n        todo!()\n    }"),
+                ("unimplemented", "{\n        unimplemented!()\n    }"),
             ):
-                print(
-                    f"[PASS] SR013 self-test phase_b stub: returning unsupported fallback in InMemoryStore::{method_name} rejected"
+                phase_b_stub_dir = (
+                    sandbox_root / f"case_phase_b_{stub_label}_{method_name}"
                 )
-            else:
-                failures += 1
-                print(
-                    f"[FAIL] SR013 self-test phase_b stub: expected single SR013.1 unsupported fallback violation for {method_name}, got {errs_pb_stub}"
+                build_synthetic_sr013_repo(phase_b_stub_dir)
+                td_pb_stub = (
+                    phase_b_stub_dir
+                    / "crates"
+                    / "siftrun-worker"
+                    / "src"
+                    / "test_doubles.rs"
                 )
+                mutated_stub = (
+                    src_pb[:body_start]
+                    + stub_body
+                    + src_pb[body_start + len(body_text) :]
+                )
+                td_pb_stub.write_bytes(mutated_stub.encode("utf-8"))
+                errs_pb_stub = check_sr013_in_root(phase_b_stub_dir)
+                if (
+                    len(errs_pb_stub) == 1
+                    and "SR013.1" in errs_pb_stub[0]
+                    and "Phase B" in errs_pb_stub[0]
+                    and method_name in errs_pb_stub[0]
+                    and "unsupported" in errs_pb_stub[0]
+                ):
+                    print(
+                        f"[PASS] SR013 self-test phase_b {stub_label}: {stub_label} fallback in InMemoryStore::{method_name} rejected"
+                    )
+                else:
+                    failures += 1
+                    print(
+                        f"[FAIL] SR013 self-test phase_b {stub_label}: expected single SR013.1 violation for {method_name}, got {errs_pb_stub}"
+                    )
     finally:
         rmtree_force(sandbox_root)
 
@@ -5089,6 +6002,9 @@ def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[1] == "--sr012-self-test":
         return run_sr012_self_test()
 
+    if len(argv) == 2 and argv[1] == "--sr0125-self-test":
+        return run_sr0125_self_test()
+
     if len(argv) == 2 and argv[1] == "--sr013-self-test":
         return run_sr013_self_test()
 
@@ -5119,6 +6035,7 @@ def main(argv: list[str]) -> int:
         ("SR010", "Cargo.lock tracked and clean", check_sr010),
         ("SR011", "Immutable eval and governance lock", check_sr011),
         ("SR012", "Multi-stream log_chunks UNIQUE(exp_id, stream, seq) invariant", check_sr012),
+        ("SR012.5", "Auxiliary FTS5 escaping and explicit substring fallback invariant", check_sr0125),
         ("SR013", "InMemoryStore (seq, chunk_id) SQLite parity and linear-time assertion scan invariant", check_sr013),
         ("SR014", "Multiword metric prose-lead and log-level anti-FP invariant", check_sr014),
         ("SR015", "Audit cache, signature, and single-flight invariant", check_sr015),
@@ -5138,7 +6055,9 @@ def main(argv: list[str]) -> int:
     if total_failures > 0:
         print(f"arch_lint failed with {total_failures} violation(s)")
         return 1
-    print("arch_lint passed: all 16 rules (SR001-SR016) 16/16 green")
+    print(
+        f"arch_lint passed: all {len(checks)} checks (SR001-SR016 including SR012.5) {len(checks)}/{len(checks)} green"
+    )
     return 0
 
 
