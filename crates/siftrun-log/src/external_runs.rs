@@ -6,57 +6,24 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use siftrun_core::{MAX_EXTERNAL_RUN_BYTES, MAX_HYPERPARAMS_COUNT, truncate_utf8_bytes};
+pub use siftrun_core::{MAX_HYPERPARAM_VALUE_BYTES, crc32c, masked_crc32c};
 
 use crate::ansi;
 use crate::extract_metrics;
 
-pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = MAX_EXTERNAL_RUN_BYTES as u64;
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 pub const MAX_TFEVENTS_FILES: usize = 64;
+pub const MAX_EXTERNAL_SERIES: usize = 512;
 
 pub const MAX_WANDB_SUMMARY_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_WANDB_CONFIG_BYTES: u64 = 256 * 1024;
 pub const MAX_WANDB_OUTPUT_LOG_TAIL_BYTES: u64 = 64 * 1024;
-pub const MAX_HYPERPARAMS: usize = 32;
-pub const MAX_HYPERPARAM_VALUE_BYTES: usize = 64;
+pub const MAX_HYPERPARAMS: usize = MAX_HYPERPARAMS_COUNT;
 
-const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
-const CRC32C_MASK_DELTA: u32 = 0xA282_EAD8;
 const TFEVENTS_FILE_PREFIX: &str = "events.out.tfevents.";
 const MEMORY_SOURCE_LABEL: &str = "<memory>";
-
-const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
-
-const fn build_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut idx = 0usize;
-    while idx < 256 {
-        let mut crc = idx as u32;
-        let mut bit = 0u8;
-        while bit < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (CRC32C_POLY_REFLECTED & mask);
-            bit += 1;
-        }
-        table[idx] = crc;
-        idx += 1;
-    }
-    table
-}
-
-pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
-    }
-    !crc
-}
-
-pub fn masked_crc32c(data: &[u8]) -> u32 {
-    let crc = crc32c(data);
-    crc.rotate_right(15).wrapping_add(CRC32C_MASK_DELTA)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +120,56 @@ impl ExternalRunParseResult {
     }
 }
 
+enum MetricSample {
+    Value(f64),
+    NonFinite,
+}
+
+enum MetricRecordOutcome {
+    Recorded,
+    InvalidTag,
+    SeriesCapReached,
+}
+
+fn sanitize_metric_tag(raw: &str) -> Option<&str> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn record_metric_sample(
+    metrics: &mut BTreeMap<String, ExternalMetricSeries>,
+    raw_tag: &str,
+    sample: MetricSample,
+    step: Option<i64>,
+) -> MetricRecordOutcome {
+    let Some(tag) = sanitize_metric_tag(raw_tag) else {
+        return MetricRecordOutcome::InvalidTag;
+    };
+    if let Some(existing) = metrics.get_mut(tag) {
+        match sample {
+            MetricSample::Value(value) => existing.record_value(value, step),
+            MetricSample::NonFinite => existing.record_non_finite(),
+        }
+        return MetricRecordOutcome::Recorded;
+    }
+    if metrics.len() >= MAX_EXTERNAL_SERIES {
+        return MetricRecordOutcome::SeriesCapReached;
+    }
+    let mut series = ExternalMetricSeries::new(tag.to_owned());
+    match sample {
+        MetricSample::Value(value) => series.record_value(value, step),
+        MetricSample::NonFinite => series.record_non_finite(),
+    }
+    metrics.insert(tag.to_owned(), series);
+    MetricRecordOutcome::Recorded
+}
+
 #[derive(Default)]
 struct TfeventsAccumulator {
     metrics: BTreeMap<String, ExternalMetricSeries>,
@@ -171,14 +188,23 @@ impl TfeventsAccumulator {
 
     fn record_event(&mut self, event: DecodedEvent) {
         for (tag, value) in event.scalars {
-            if tag.is_empty() {
-                continue;
+            match record_metric_sample(
+                &mut self.metrics,
+                &tag,
+                MetricSample::Value(f64::from(value)),
+                event.step,
+            ) {
+                MetricRecordOutcome::Recorded => {}
+                MetricRecordOutcome::InvalidTag => {
+                    self.skipped_records = self.skipped_records.saturating_add(1);
+                    self.push_reason("invalid metric tag skipped");
+                }
+                MetricRecordOutcome::SeriesCapReached => {
+                    self.truncated = true;
+                    self.skipped_records = self.skipped_records.saturating_add(1);
+                    self.push_reason("external metric series cardinality cap reached");
+                }
             }
-            let entry = self
-                .metrics
-                .entry(tag.clone())
-                .or_insert_with(|| ExternalMetricSeries::new(tag));
-            entry.record_value(f64::from(value), event.step);
         }
     }
 
@@ -724,9 +750,9 @@ fn decode_summary_value_protobuf(data: &[u8]) -> Result<Option<(String, f32)>, &
         }
     }
 
-    match (tag, simple_value) {
-        (Some(tag_str), Some(val)) if !tag_str.is_empty() => Ok(Some((tag_str, val))),
-        _ => Ok(None),
+    match simple_value {
+        Some(val) => Ok(Some((tag.unwrap_or_default(), val))),
+        None => Ok(None),
     }
 }
 
@@ -846,9 +872,26 @@ pub fn read_wandb_offline_dir(path: &Path) -> ExternalRunParseResult {
                         truncated = true;
                         push_unique_reason(&mut reasons, "wandb-summary.json exceeded byte cap");
                     }
-                    if let Err(err_reason) = parse_wandb_summary_bytes(&bytes, &mut metrics) {
-                        skipped_records = skipped_records.saturating_add(1);
-                        push_unique_reason(&mut reasons, err_reason);
+                    match parse_wandb_summary_bytes(&bytes, &mut metrics) {
+                        Ok(stats) => {
+                            skipped_records = skipped_records.saturating_add(stats.skipped_records);
+                            if stats.truncated {
+                                truncated = true;
+                            }
+                            if stats.invalid_tags {
+                                push_unique_reason(&mut reasons, "invalid metric tag skipped");
+                            }
+                            if stats.series_cap_reached {
+                                push_unique_reason(
+                                    &mut reasons,
+                                    "external metric series cardinality cap reached",
+                                );
+                            }
+                        }
+                        Err(err_reason) => {
+                            skipped_records = skipped_records.saturating_add(1);
+                            push_unique_reason(&mut reasons, err_reason);
+                        }
                     }
                 }
                 Err(_) => {
@@ -885,12 +928,20 @@ pub fn read_wandb_offline_dir(path: &Path) -> ExternalRunParseResult {
                     } else {
                         decoded.as_ref()
                     };
-                    let hit_hp_cap = parse_wandb_config_yaml(config_text, &mut hyperparams);
-                    if hit_hp_cap {
+                    let config_stats = parse_wandb_config_yaml(config_text, &mut hyperparams);
+                    if config_stats.hit_cap {
                         truncated = true;
                         push_unique_reason(
                             &mut reasons,
                             "config.yaml hyperparam count cap reached",
+                        );
+                    }
+                    if config_stats.skipped_entries > 0 {
+                        skipped_records =
+                            skipped_records.saturating_add(config_stats.skipped_entries);
+                        push_unique_reason(
+                            &mut reasons,
+                            "config.yaml contained invalid hyperparam entries",
                         );
                     }
                 }
@@ -930,16 +981,32 @@ pub fn read_wandb_offline_dir(path: &Path) -> ExternalRunParseResult {
                             .collect();
                         let extracted = extract_metrics(&normalized_lines);
                         for metric in extracted {
-                            if metric.name.is_empty() {
-                                continue;
-                            }
-                            let entry = metrics
-                                .entry(metric.name.clone())
-                                .or_insert_with(|| ExternalMetricSeries::new(metric.name));
-                            if let Some(val) = metric.value_f64 {
-                                entry.record_value(val, metric.step);
+                            let sample = if let Some(val) = metric.value_f64 {
+                                MetricSample::Value(val)
                             } else if metric.special_value.is_some() {
-                                entry.record_non_finite();
+                                MetricSample::NonFinite
+                            } else {
+                                continue;
+                            };
+                            match record_metric_sample(
+                                &mut metrics,
+                                &metric.name,
+                                sample,
+                                metric.step,
+                            ) {
+                                MetricRecordOutcome::Recorded => {}
+                                MetricRecordOutcome::InvalidTag => {
+                                    skipped_records = skipped_records.saturating_add(1);
+                                    push_unique_reason(&mut reasons, "invalid metric tag skipped");
+                                }
+                                MetricRecordOutcome::SeriesCapReached => {
+                                    truncated = true;
+                                    skipped_records = skipped_records.saturating_add(1);
+                                    push_unique_reason(
+                                        &mut reasons,
+                                        "external metric series cardinality cap reached",
+                                    );
+                                }
                             }
                         }
                         if !metrics.is_empty() {
@@ -1050,10 +1117,18 @@ fn read_wandb_output_log_tail(path: &Path, meta_len: u64) -> io::Result<(String,
     Ok((body.to_owned(), was_tailed))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WandbSummaryParseStats {
+    skipped_records: u64,
+    truncated: bool,
+    invalid_tags: bool,
+    series_cap_reached: bool,
+}
+
 fn parse_wandb_summary_bytes(
     bytes: &[u8],
     metrics: &mut BTreeMap<String, ExternalMetricSeries>,
-) -> Result<(), &'static str> {
+) -> Result<WandbSummaryParseStats, &'static str> {
     let parsed: JsonValue =
         serde_json::from_slice(bytes).map_err(|_| "invalid json in wandb-summary.json")?;
     let Some(obj) = parsed.as_object() else {
@@ -1061,9 +1136,10 @@ fn parse_wandb_summary_bytes(
     };
 
     let step = obj.get("_step").and_then(json_number_to_step);
+    let mut stats = WandbSummaryParseStats::default();
 
     for (key, value) in obj {
-        if key.is_empty() || key.starts_with('_') {
+        if key.starts_with('_') {
             continue;
         }
         let JsonValue::Number(num) = value else {
@@ -1072,13 +1148,24 @@ fn parse_wandb_summary_bytes(
         let Some(val_f64) = num.as_f64() else {
             continue;
         };
-        let entry = metrics
-            .entry(key.clone())
-            .or_insert_with(|| ExternalMetricSeries::new(key.clone()));
-        entry.record_value(val_f64, step);
+        if !key.chars().any(char::is_control) && key.trim().starts_with('_') {
+            continue;
+        }
+        match record_metric_sample(metrics, key, MetricSample::Value(val_f64), step) {
+            MetricRecordOutcome::Recorded => {}
+            MetricRecordOutcome::InvalidTag => {
+                stats.skipped_records = stats.skipped_records.saturating_add(1);
+                stats.invalid_tags = true;
+            }
+            MetricRecordOutcome::SeriesCapReached => {
+                stats.truncated = true;
+                stats.skipped_records = stats.skipped_records.saturating_add(1);
+                stats.series_cap_reached = true;
+            }
+        }
     }
 
-    Ok(())
+    Ok(stats)
 }
 
 fn json_number_to_step(value: &JsonValue) -> Option<i64> {
@@ -1106,11 +1193,93 @@ fn trim_trailing_partial_line(text: &str) -> &str {
     }
 }
 
-fn parse_wandb_config_yaml(text: &str, hyperparams: &mut BTreeMap<String, String>) -> bool {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WandbConfigParseStats {
+    hit_cap: bool,
+    skipped_entries: u64,
+}
+
+enum YamlKeyCheck {
+    Valid(String),
+    IgnoredInternal,
+    Invalid,
+}
+
+fn split_yaml_key_value(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    if bytes.first() == Some(&b'"') {
+        let mut idx = 1usize;
+        let mut escaped = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let key_end = idx + 1;
+                let rest = line[key_end..].trim_start_matches(' ');
+                let after_colon = rest.strip_prefix(':')?;
+                return Some((&line[..key_end], after_colon));
+            }
+            idx += 1;
+        }
+        return None;
+    }
+    if bytes.first() == Some(&b'\'') {
+        let mut idx = 1usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\'' {
+                if bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 2;
+                    continue;
+                }
+                let key_end = idx + 1;
+                let rest = line[key_end..].trim_start_matches(' ');
+                let after_colon = rest.strip_prefix(':')?;
+                return Some((&line[..key_end], after_colon));
+            }
+            idx += 1;
+        }
+        return None;
+    }
+    line.split_once(':')
+}
+
+fn sanitize_yaml_key(raw_key: &str) -> YamlKeyCheck {
+    if raw_key.chars().any(char::is_control) {
+        return YamlKeyCheck::Invalid;
+    }
+    let decoded = unquote_yaml_scalar(raw_key);
+    if decoded.chars().any(char::is_control) {
+        return YamlKeyCheck::Invalid;
+    }
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return YamlKeyCheck::Invalid;
+    }
+    if trimmed.starts_with('_') || trimmed == "wandb_version" {
+        return YamlKeyCheck::IgnoredInternal;
+    }
+    YamlKeyCheck::Valid(trimmed.to_owned())
+}
+
+fn sanitize_yaml_value(raw_val: &str) -> Option<String> {
+    let decoded = unquote_yaml_scalar(raw_val);
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn parse_wandb_config_yaml(
+    text: &str,
+    hyperparams: &mut BTreeMap<String, String>,
+) -> WandbConfigParseStats {
     let mut current_top_key: Option<String> = None;
     let mut skip_section = false;
     let mut nested_value_indent: Option<usize> = None;
-    let mut hit_cap = false;
+    let mut stats = WandbConfigParseStats::default();
 
     for raw_line in text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -1129,21 +1298,31 @@ fn parse_wandb_config_yaml(text: &str, hyperparams: &mut BTreeMap<String, String
             skip_section = false;
             nested_value_indent = None;
 
-            let Some((raw_key, raw_rest)) = line.split_once(':') else {
+            let Some((raw_key, raw_rest)) = split_yaml_key_value(line) else {
                 continue;
             };
-            let key = unquote_yaml_scalar(raw_key.trim());
-            if key.is_empty() || key.starts_with('_') || key == "wandb_version" {
-                skip_section = true;
-                continue;
-            }
+            let key = match sanitize_yaml_key(raw_key) {
+                YamlKeyCheck::Valid(valid_key) => valid_key,
+                YamlKeyCheck::IgnoredInternal => {
+                    skip_section = true;
+                    continue;
+                }
+                YamlKeyCheck::Invalid => {
+                    stats.skipped_entries = stats.skipped_entries.saturating_add(1);
+                    skip_section = true;
+                    continue;
+                }
+            };
             let rest = strip_yaml_inline_comment(raw_rest).trim();
             if rest.is_empty() {
                 current_top_key = Some(key);
             } else if !matches!(rest, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-                let val = unquote_yaml_scalar(rest);
+                let Some(val) = sanitize_yaml_value(rest) else {
+                    stats.skipped_entries = stats.skipped_entries.saturating_add(1);
+                    continue;
+                };
                 if insert_hyperparam(hyperparams, key, val) {
-                    hit_cap = true;
+                    stats.hit_cap = true;
                 }
             }
             continue;
@@ -1163,7 +1342,7 @@ fn parse_wandb_config_yaml(text: &str, hyperparams: &mut BTreeMap<String, String
         let Some(top_key) = current_top_key.as_ref() else {
             continue;
         };
-        let Some((sub_key_raw, sub_rest_raw)) = trimmed.split_once(':') else {
+        let Some((sub_key_raw, sub_rest_raw)) = split_yaml_key_value(trimmed) else {
             continue;
         };
         if unquote_yaml_scalar(sub_key_raw.trim()) != "value" {
@@ -1174,14 +1353,18 @@ fn parse_wandb_config_yaml(text: &str, hyperparams: &mut BTreeMap<String, String
             nested_value_indent = Some(indent);
             continue;
         }
-        let val = unquote_yaml_scalar(sub_rest);
+        let Some(val) = sanitize_yaml_value(sub_rest) else {
+            stats.skipped_entries = stats.skipped_entries.saturating_add(1);
+            current_top_key = None;
+            continue;
+        };
         if insert_hyperparam(hyperparams, top_key.clone(), val) {
-            hit_cap = true;
+            stats.hit_cap = true;
         }
         current_top_key = None;
     }
 
-    hit_cap
+    stats
 }
 
 fn insert_hyperparam(
@@ -1195,17 +1378,6 @@ fn insert_hyperparam(
     let truncated_val = truncate_utf8_bytes(&value, MAX_HYPERPARAM_VALUE_BYTES);
     hyperparams.insert(key, truncated_val);
     false
-}
-
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    input[..end].to_owned()
 }
 
 fn strip_yaml_inline_comment(raw: &str) -> &str {
@@ -1242,6 +1414,19 @@ fn strip_yaml_inline_comment(raw: &str) -> &str {
     raw
 }
 
+fn decode_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut probe = chars.clone();
+    let mut value = 0u32;
+    for _ in 0..digits {
+        let ch = probe.next()?;
+        let digit = ch.to_digit(16)?;
+        value = (value << 4) | digit;
+    }
+    let decoded = char::from_u32(value)?;
+    *chars = probe;
+    Some(decoded)
+}
+
 fn unquote_yaml_scalar(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -1253,8 +1438,32 @@ fn unquote_yaml_scalar(raw: &str) -> String {
                 match chars.next() {
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
                     Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
                     Some('t') => out.push('\t'),
+                    Some('0') => out.push('\0'),
+                    Some('a') => out.push('\u{0007}'),
+                    Some('b') => out.push('\u{0008}'),
+                    Some('v') => out.push('\u{000B}'),
+                    Some('f') => out.push('\u{000C}'),
+                    Some('e') => out.push('\u{001B}'),
+                    Some('x') => {
+                        if let Some(decoded) = decode_hex_escape(&mut chars, 2) {
+                            out.push(decoded);
+                        } else {
+                            out.push('\\');
+                            out.push('x');
+                        }
+                    }
+                    Some('u') => {
+                        if let Some(decoded) = decode_hex_escape(&mut chars, 4) {
+                            out.push(decoded);
+                        } else {
+                            out.push('\\');
+                            out.push('u');
+                        }
+                    }
                     Some(other) => {
                         out.push('\\');
                         out.push(other);
@@ -2083,6 +2292,338 @@ mod tests {
             cap_res.hyperparams.get("lr").map(String::as_str),
             Some("0.001")
         );
+        Ok(())
+    }
+
+    fn to_core_external_run_summary(
+        res: &ExternalRunParseResult,
+    ) -> siftrun_core::ExternalRunSummary {
+        let format = match res.format {
+            Some(ExternalRunFormat::Tfevents) => "tfevents",
+            Some(ExternalRunFormat::WandbOffline) => "wandb_offline",
+            None => "unknown",
+        };
+        let status = match res.status {
+            ExternalRunStatus::Ok => "ok",
+            ExternalRunStatus::Degraded => "degraded",
+            ExternalRunStatus::Unavailable => "unavailable",
+        };
+        let metrics = res
+            .metrics
+            .values()
+            .map(|series| siftrun_core::ExternalRunMetric {
+                tag: series.tag.clone(),
+                min_value: series.min,
+                max_value: series.max,
+                last_value: series.last,
+                last_step: series.last_step,
+                count: series.count,
+            })
+            .collect();
+        siftrun_core::ExternalRunSummary {
+            path: res.source_path.clone(),
+            format: format.to_owned(),
+            status: status.to_owned(),
+            metrics,
+            hyperparams: res.hyperparams.clone(),
+            skipped_records: res.skipped_records,
+            degraded_note: res.reason.clone(),
+        }
+    }
+
+    #[test]
+    fn core_crc32c_and_constants_parity_with_siftrun_core() {
+        assert_eq!(MAX_TOTAL_BYTES, siftrun_core::MAX_EXTERNAL_RUN_BYTES as u64);
+        assert_eq!(MAX_HYPERPARAMS, siftrun_core::MAX_HYPERPARAMS_COUNT);
+        assert_eq!(
+            MAX_HYPERPARAM_VALUE_BYTES,
+            siftrun_core::MAX_HYPERPARAM_VALUE_BYTES
+        );
+        assert_eq!(MAX_EXTERNAL_SERIES, 512);
+
+        let zero_u64 = 0u64.to_le_bytes();
+        let twelve_u64 = 12u64.to_le_bytes();
+        let zeros_32 = [0u8; 32];
+        let ones_32 = [0xFFu8; 32];
+        let samples: [&[u8]; 7] = [
+            b"",
+            b"123456789",
+            &zeros_32,
+            &ones_32,
+            &zero_u64,
+            &twelve_u64,
+            b"hello world!",
+        ];
+        for sample in samples {
+            assert_eq!(crc32c(sample), siftrun_core::crc32c(sample));
+            assert_eq!(masked_crc32c(sample), siftrun_core::masked_crc32c(sample));
+        }
+
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(masked_crc32c(b"123456789"), 0xC78A_B0E5);
+        assert_eq!(masked_crc32c(&zero_u64), 0x0798_0329);
+        assert_eq!(masked_crc32c(&twelve_u64), 0x0AFE_C8F4);
+        assert_eq!(masked_crc32c(b"hello world!"), 0x5171_7E6E);
+    }
+
+    #[test]
+    fn wandb_config_yaml_rejects_control_and_whitespace_only_keys_and_values()
+    -> Result<(), Box<dyn Error>> {
+        let yaml = concat!(
+            "wandb_version: 1\n",
+            "_wandb:\n",
+            "  value:\n",
+            "    cli_version: 0.17.0\n",
+            "\"   \": 1\n",
+            "'   ': 2\n",
+            "\"\": 3\n",
+            "\"bad\\nkey\": 4\n",
+            "\"bad\\tkey\": 5\n",
+            "\"bad\\rkey\": 6\n",
+            "\"bad\\0key\": 7\n",
+            "\"trail\\n\": 8\n",
+            "\"\\tlead\": 9\n",
+            "\"hex\\x1bkey\": 10\n",
+            "\"uni\\u0007key\": 11\n",
+            "raw\ttab: 12\n",
+            "\"nested\\nkey\":\n",
+            "  desc: null\n",
+            "  value: 99\n",
+            "bad_inline_nl: \"line1\\nline2\"\n",
+            "bad_inline_tab: \"a\\tb\"\n",
+            "bad_inline_nul: \"a\\0b\"\n",
+            "bad_nested_val:\n",
+            "  desc: null\n",
+            "  value: \"bad\\rval\"\n",
+            "lr: 0.001\n",
+            "\"  padded_key  \": \"clean_val\"\n",
+            "\"colon:key\": \"ok\"\n",
+            "nested_ok:\n",
+            "  desc: \"valid\"\n",
+            "  value: 42\n"
+        );
+
+        let mut direct_hp = BTreeMap::new();
+        let stats = parse_wandb_config_yaml(yaml, &mut direct_hp);
+        assert!(!stats.hit_cap);
+        assert_eq!(stats.skipped_entries, 17);
+        assert_eq!(direct_hp.len(), 4);
+        assert_eq!(direct_hp.get("lr").map(String::as_str), Some("0.001"));
+        assert_eq!(
+            direct_hp.get("padded_key").map(String::as_str),
+            Some("clean_val")
+        );
+        assert_eq!(direct_hp.get("colon:key").map(String::as_str), Some("ok"));
+        assert_eq!(direct_hp.get("nested_ok").map(String::as_str), Some("42"));
+
+        let temp = TempDirGuard::new("wandb_yaml_sanitize")?;
+        let files_dir = temp.path().join("files");
+        std::fs::create_dir(&files_dir)?;
+        std::fs::write(files_dir.join("config.yaml"), yaml)?;
+        std::fs::write(
+            files_dir.join("wandb-summary.json"),
+            "{\"_step\": 5, \"train/loss\": 0.42}",
+        )?;
+
+        let res = read_wandb_offline_dir(temp.path());
+        assert_eq!(res.format, Some(ExternalRunFormat::WandbOffline));
+        assert_eq!(res.status, ExternalRunStatus::Degraded);
+        assert_eq!(res.skipped_records, 17);
+        assert_eq!(res.hyperparams, direct_hp);
+        to_core_external_run_summary(&res).validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_whitespace_and_control_metric_tags_in_tfevents_and_wandb()
+    -> Result<(), Box<dyn Error>> {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_000_001.0,
+            10,
+            &[
+                ("train/loss", 1.25),
+                ("", 9.0),
+                ("   ", 8.0),
+                ("bad\ntag", 7.0),
+                ("bad\ttag", 6.0),
+                ("bad\0tag", 5.0),
+                ("  padded/acc  ", 0.9),
+            ],
+        )));
+
+        let tf_res = parse_tfevents_bytes(&stream);
+        assert_eq!(tf_res.status, ExternalRunStatus::Degraded);
+        assert_eq!(tf_res.skipped_records, 5);
+        assert!(!tf_res.truncated);
+        assert_eq!(tf_res.metrics.len(), 2);
+        assert!(tf_res.metrics.contains_key("train/loss"));
+        assert!(tf_res.metrics.contains_key("padded/acc"));
+        to_core_external_run_summary(&tf_res).validate()?;
+
+        let summary_json = concat!(
+            "{",
+            "\"_step\": 10,",
+            "\"val/loss\": 0.4,",
+            "\"\": 1.0,",
+            "\"   \": 2.0,",
+            "\"bad\\ntag\": 3.0,",
+            "\"bad\\ttag\": 4.0,",
+            "\"  trimmed/acc  \": 0.9",
+            "}"
+        );
+        let mut wb_metrics = BTreeMap::new();
+        let wb_stats = parse_wandb_summary_bytes(summary_json.as_bytes(), &mut wb_metrics)
+            .map_err(|err| err.to_owned())?;
+        assert_eq!(wb_stats.skipped_records, 4);
+        assert!(wb_stats.invalid_tags);
+        assert!(!wb_stats.truncated);
+        assert!(!wb_stats.series_cap_reached);
+        assert_eq!(wb_metrics.len(), 2);
+        assert!(wb_metrics.contains_key("val/loss"));
+        assert!(wb_metrics.contains_key("trimmed/acc"));
+
+        let temp = TempDirGuard::new("wandb_bad_tags")?;
+        std::fs::write(temp.path().join("wandb-summary.json"), summary_json)?;
+        let wb_res = read_wandb_offline_dir(temp.path());
+        assert_eq!(wb_res.status, ExternalRunStatus::Degraded);
+        assert_eq!(wb_res.skipped_records, 4);
+        assert_eq!(wb_res.metrics.len(), 2);
+        to_core_external_run_summary(&wb_res).validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn tfevents_enforces_per_run_series_cardinality_cap_while_updating_existing_series()
+    -> Result<(), Box<dyn Error>> {
+        let total_unique = MAX_EXTERNAL_SERIES + 88;
+        let mut stream = Vec::new();
+
+        for idx in 0..total_unique {
+            let tag = format!("tag_{idx:04}");
+            let event = encode_scalar_event(
+                1_700_000_000.0 + idx as f64,
+                1,
+                &[(tag.as_str(), idx as f32)],
+            );
+            stream.extend_from_slice(&wrap_tfrecord(&event));
+        }
+
+        stream.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_001_000.0,
+            2,
+            &[("tag_0000", 0.25), ("tag_0511", 9.5)],
+        )));
+        stream.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_001_001.0,
+            3,
+            &[("tag_0000", f32::NAN)],
+        )));
+        stream.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_001_002.0,
+            4,
+            &[("tag_0000", 5.0)],
+        )));
+        stream.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_001_003.0,
+            5,
+            &[("tag_late_unseen", 1.0)],
+        )));
+
+        let res = parse_tfevents_bytes(&stream);
+        assert_eq!(res.format, Some(ExternalRunFormat::Tfevents));
+        assert_eq!(res.status, ExternalRunStatus::Degraded);
+        assert!(res.truncated);
+        assert_eq!(res.metrics.len(), MAX_EXTERNAL_SERIES);
+        assert_eq!(res.skipped_records, 89);
+        assert!(!res.metrics.contains_key("tag_0512"));
+        assert!(!res.metrics.contains_key("tag_late_unseen"));
+
+        let first = res.metrics.get("tag_0000").ok_or("missing tag_0000")?;
+        assert_eq!(first.count, 3);
+        assert_eq!(first.non_finite_count, 1);
+        assert_eq!(first.last_step, Some(4));
+        assert!(approx_eq(first.min.ok_or("min")?, 0.0, 1e-6));
+        assert!(approx_eq(first.max.ok_or("max")?, 5.0, 1e-6));
+        assert!(approx_eq(first.last.ok_or("last")?, 5.0, 1e-6));
+
+        let last_kept = res.metrics.get("tag_0511").ok_or("missing tag_0511")?;
+        assert_eq!(last_kept.count, 2);
+        assert_eq!(last_kept.last_step, Some(2));
+        assert!(approx_eq(last_kept.min.ok_or("min")?, 9.5, 1e-6));
+        assert!(approx_eq(last_kept.max.ok_or("max")?, 511.0, 1e-6));
+        assert!(approx_eq(last_kept.last.ok_or("last")?, 9.5, 1e-6));
+
+        to_core_external_run_summary(&res).validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn wandb_summary_and_output_log_enforce_per_run_series_cardinality_cap()
+    -> Result<(), Box<dyn Error>> {
+        let total_unique = MAX_EXTERNAL_SERIES + 88;
+        let mut json = String::from("{\"_step\": 1");
+        for idx in 0..total_unique {
+            let _ = write!(json, ",\"m_{idx:04}\": {idx}.0");
+        }
+        json.push('}');
+
+        let mut direct_metrics = BTreeMap::new();
+        let first_stats = parse_wandb_summary_bytes(json.as_bytes(), &mut direct_metrics)
+            .map_err(|err| err.to_owned())?;
+        assert_eq!(direct_metrics.len(), MAX_EXTERNAL_SERIES);
+        assert!(first_stats.truncated);
+        assert!(first_stats.series_cap_reached);
+        assert_eq!(first_stats.skipped_records, 88);
+        assert!(!direct_metrics.contains_key("m_0512"));
+
+        let update_json = "{\"_step\": 9, \"m_0000\": 99.5, \"z_unseen\": 1.0}";
+        let second_stats = parse_wandb_summary_bytes(update_json.as_bytes(), &mut direct_metrics)
+            .map_err(|err| err.to_owned())?;
+        assert_eq!(direct_metrics.len(), MAX_EXTERNAL_SERIES);
+        assert!(second_stats.truncated);
+        assert!(second_stats.series_cap_reached);
+        assert_eq!(second_stats.skipped_records, 1);
+        assert!(!direct_metrics.contains_key("z_unseen"));
+
+        let updated = direct_metrics.get("m_0000").ok_or("missing m_0000")?;
+        assert_eq!(updated.count, 2);
+        assert_eq!(updated.last_step, Some(9));
+        assert!(approx_eq(updated.min.ok_or("min")?, 0.0, 1e-6));
+        assert!(approx_eq(updated.max.ok_or("max")?, 99.5, 1e-6));
+        assert!(approx_eq(updated.last.ok_or("last")?, 99.5, 1e-6));
+
+        let summary_temp = TempDirGuard::new("wandb_summary_cap")?;
+        std::fs::write(summary_temp.path().join("wandb-summary.json"), &json)?;
+        let summary_res = read_wandb_offline_dir(summary_temp.path());
+        assert_eq!(summary_res.status, ExternalRunStatus::Degraded);
+        assert!(summary_res.truncated);
+        assert_eq!(summary_res.metrics.len(), MAX_EXTERNAL_SERIES);
+        assert_eq!(summary_res.skipped_records, 88);
+        to_core_external_run_summary(&summary_res).validate()?;
+
+        let log_temp = TempDirGuard::new("wandb_output_log_cap")?;
+        let mut output_log = String::new();
+        for idx in 0..(MAX_EXTERNAL_SERIES + 28) {
+            let _ = writeln!(output_log, "step=1 m{idx:03}=1.5");
+        }
+        output_log.push_str("step=2 m000=0.25\n");
+        assert!(output_log.len() < MAX_WANDB_OUTPUT_LOG_TAIL_BYTES as usize);
+        std::fs::write(log_temp.path().join("output.log"), &output_log)?;
+
+        let log_res = read_wandb_offline_dir(log_temp.path());
+        assert_eq!(log_res.status, ExternalRunStatus::Degraded);
+        assert!(log_res.truncated);
+        assert_eq!(log_res.metrics.len(), MAX_EXTERNAL_SERIES);
+        assert_eq!(log_res.skipped_records, 28);
+        assert!(!log_res.metrics.contains_key("m512"));
+        let log_first = log_res.metrics.get("m000").ok_or("missing m000")?;
+        assert_eq!(log_first.count, 2);
+        assert_eq!(log_first.last_step, Some(2));
+        assert!(approx_eq(log_first.min.ok_or("min")?, 0.25, 1e-6));
+        assert!(approx_eq(log_first.max.ok_or("max")?, 1.5, 1e-6));
+        assert!(approx_eq(log_first.last.ok_or("last")?, 0.25, 1e-6));
+        to_core_external_run_summary(&log_res).validate()?;
         Ok(())
     }
 }
