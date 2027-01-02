@@ -6,6 +6,7 @@ use crate::constants::SQLITE_SCHEMA_VERSION;
 use crate::error::CoreError;
 use crate::exec::{ExecTargetSpec, LogStream};
 use crate::ids::{ArtifactRef, ExperimentId, WorkspaceId};
+use crate::lineage::RunLineage;
 use crate::log::{CompressionStats, ExtractedMetric, MetricSpecialValue};
 use crate::status::{ExperimentStatus, StatusCounts};
 
@@ -267,6 +268,22 @@ pub trait ExperimentStore: Send + Sync {
         _workspace_id: &WorkspaceId,
         _limit: u32,
     ) -> Result<Vec<ReproBookmark>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn record_run_lineage(&self, _lineage: &RunLineage) -> Result<(), CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn get_run_lineage(&self, _exp_id: &ExperimentId) -> Result<Option<RunLineage>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn list_queued_experiments(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _limit: u32,
+    ) -> Result<Vec<ExperimentRecord>, CoreError> {
         Err(CoreError::StorageFailure("unsupported".to_owned()))
     }
 }

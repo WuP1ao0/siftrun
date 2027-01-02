@@ -1,3 +1,8 @@
+use std::collections::BTreeMap;
+
+use crate::constants::{MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS_COUNT};
+use crate::envelope::truncate_utf8_bytes;
+
 const ROUND_CONSTANTS: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -77,6 +82,32 @@ const INITIAL_STATE: [u32; 8] = [
 ];
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+const CRC32C_POLY_REFLECTED: u32 = 0x82f6_3b78;
+const CRC32C_MASK_DELTA: u32 = 0xa282_ead8;
+const VOLATILE_ENV_KEYS: [&str; 5] = ["PWD", "SHLVL", "_", "COLUMNS", "LINES"];
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        let mut crc = idx as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY_REFLECTED;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[idx] = crc;
+        idx += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
 
 #[derive(Debug, Clone)]
 pub struct Sha256 {
@@ -172,6 +203,167 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        let idx = ((crc ^ u32::from(byte)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+pub fn masked_crc32c(data: &[u8]) -> u32 {
+    crc32c(data)
+        .rotate_right(15)
+        .wrapping_add(CRC32C_MASK_DELTA)
+}
+
+fn is_volatile_env_key(key: &str) -> bool {
+    VOLATILE_ENV_KEYS.contains(&key)
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn update_canonical_env(hasher: &mut Sha256, env: &BTreeMap<String, String>) {
+    let filtered_count = env
+        .keys()
+        .filter(|key| !is_volatile_env_key(key.as_str()))
+        .count();
+    hasher.update(&(filtered_count as u64).to_be_bytes());
+    for (key, value) in env {
+        if is_volatile_env_key(key.as_str()) {
+            continue;
+        }
+        update_len_prefixed(hasher, key.as_bytes());
+        update_len_prefixed(hasher, value.as_bytes());
+    }
+}
+
+pub fn canonical_env_fingerprint(env: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"siftrun.env.v1\0");
+    update_canonical_env(&mut hasher, env);
+    hasher.finalize_hex()
+}
+
+pub fn canonical_command_fingerprint(
+    command: &[String],
+    cwd_rel: &str,
+    env: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"siftrun.command.v1\0");
+    update_len_prefixed(&mut hasher, cwd_rel.as_bytes());
+    hasher.update(&(command.len() as u64).to_be_bytes());
+    for arg in command {
+        update_len_prefixed(&mut hasher, arg.as_bytes());
+    }
+    update_canonical_env(&mut hasher, env);
+    hasher.finalize_hex()
+}
+
+fn looks_like_negative_number(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let starts_numeric = match bytes.first() {
+        Some(byte) if byte.is_ascii_digit() => true,
+        Some(b'.') => bytes.get(1).is_some_and(u8::is_ascii_digit),
+        _ => false,
+    };
+    starts_numeric && token.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_flag_token(token: &str) -> bool {
+    if !token.starts_with('-') || token == "-" {
+        return false;
+    }
+    !looks_like_negative_number(token)
+}
+
+fn is_valid_long_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('-')
+        && !key
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '=')
+}
+
+fn is_valid_short_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+}
+
+fn record_hyperparam(out: &mut BTreeMap<String, String>, key: &str, raw_value: &str) {
+    if raw_value.chars().any(char::is_control) {
+        return;
+    }
+    if !out.contains_key(key) && out.len() >= MAX_HYPERPARAMS_COUNT {
+        return;
+    }
+    let capped = truncate_utf8_bytes(raw_value, MAX_HYPERPARAM_VALUE_BYTES);
+    out.insert(key.to_owned(), capped);
+}
+
+pub fn extract_hyperparams(command: &[String]) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::new();
+    let mut idx = 0usize;
+    while idx < command.len() {
+        let token = command[idx].as_str();
+        if let Some(rest) = token.strip_prefix("--") {
+            if let Some((key, value)) = rest.split_once('=') {
+                if is_valid_long_key(key) {
+                    record_hyperparam(&mut params, key, value);
+                }
+                idx += 1;
+            } else if is_valid_long_key(rest) {
+                if let Some(next) = command.get(idx + 1)
+                    && !is_flag_token(next.as_str())
+                {
+                    record_hyperparam(&mut params, rest, next.as_str());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        } else if let Some(rest) = token.strip_prefix('-')
+            && !rest.is_empty()
+            && !looks_like_negative_number(token)
+        {
+            if let Some((key, value)) = rest.split_once('=') {
+                if is_valid_short_key(key) {
+                    record_hyperparam(&mut params, key, value);
+                }
+                idx += 1;
+            } else if is_valid_short_key(rest) {
+                if let Some(next) = command.get(idx + 1)
+                    && !is_flag_token(next.as_str())
+                {
+                    record_hyperparam(&mut params, rest, next.as_str());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    params
+}
+
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut schedule = [0u32; 64];
     for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
@@ -227,7 +419,13 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sha256, sha256_hex};
+    use std::collections::BTreeMap;
+
+    use super::{
+        Sha256, canonical_command_fingerprint, canonical_env_fingerprint, crc32c,
+        extract_hyperparams, masked_crc32c, sha256_hex,
+    };
+    use crate::constants::{MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS_COUNT};
 
     fn streaming_hex(data: &[u8], chunk_size: usize) -> String {
         let mut hasher = Sha256::new();
@@ -351,5 +549,163 @@ mod tests {
             hasher.update(&chunk);
         }
         assert_eq!(hasher.finalize_hex(), expected);
+    }
+
+    #[test]
+    fn crc32c_and_masked_crc32c_match_rfc3720_and_tfrecord_vectors() {
+        assert_eq!(crc32c(b""), 0x0000_0000);
+        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+        assert_eq!(crc32c(&[0u8; 32]), 0x8a91_36aa);
+        assert_eq!(crc32c(&[0xffu8; 32]), 0x62a8_ab43);
+
+        let ascending: Vec<u8> = (0u8..32u8).collect();
+        assert_eq!(crc32c(&ascending), 0x46dd_794e);
+
+        let descending: Vec<u8> = (0u8..32u8).rev().collect();
+        assert_eq!(crc32c(&descending), 0x113f_db5c);
+
+        assert_eq!(masked_crc32c(b""), 0xa282_ead8);
+        assert_eq!(masked_crc32c(b"123456789"), 0xc78a_b0e5);
+        assert_eq!(masked_crc32c(&[0u8; 32]), 0x0fd7_fffa);
+        assert_eq!(masked_crc32c(&[0xffu8; 32]), 0xf909_b029);
+        assert_eq!(masked_crc32c(&ascending), 0x951f_7892);
+        assert_eq!(masked_crc32c(&0u64.to_le_bytes()), 0x0798_0329);
+        assert_eq!(masked_crc32c(&12u64.to_le_bytes()), 0x0afe_c8f4);
+        assert_eq!(masked_crc32c(b"hello world!"), 0x5171_7e6e);
+    }
+
+    #[test]
+    fn canonical_fingerprints_prevent_boundary_collisions_and_exclude_volatile_env() {
+        let empty_env = BTreeMap::new();
+        let cmd_a = vec!["a".to_owned(), "b c".to_owned()];
+        let cmd_b = vec!["a b".to_owned(), "c".to_owned()];
+        let fp_a = canonical_command_fingerprint(&cmd_a, ".", &empty_env);
+        let fp_b = canonical_command_fingerprint(&cmd_b, ".", &empty_env);
+        assert_eq!(fp_a.len(), 64);
+        assert_eq!(fp_b.len(), 64);
+        assert_ne!(fp_a, fp_b);
+
+        let cmd_c = vec!["a".to_owned(), String::new()];
+        let cmd_d = vec!["a".to_owned()];
+        assert_ne!(
+            canonical_command_fingerprint(&cmd_c, ".", &empty_env),
+            canonical_command_fingerprint(&cmd_d, ".", &empty_env)
+        );
+        assert_ne!(
+            canonical_command_fingerprint(&cmd_a, "dir1", &empty_env),
+            canonical_command_fingerprint(&cmd_a, "dir2", &empty_env)
+        );
+
+        let mut env_base = BTreeMap::new();
+        env_base.insert("SEED".to_owned(), "42".to_owned());
+        env_base.insert("LR".to_owned(), "1e-3".to_owned());
+
+        let mut env_with_volatile = env_base.clone();
+        env_with_volatile.insert("PWD".to_owned(), "/tmp/work".to_owned());
+        env_with_volatile.insert("SHLVL".to_owned(), "3".to_owned());
+        env_with_volatile.insert("_".to_owned(), "/usr/bin/env".to_owned());
+        env_with_volatile.insert("COLUMNS".to_owned(), "120".to_owned());
+        env_with_volatile.insert("LINES".to_owned(), "40".to_owned());
+
+        assert_eq!(
+            canonical_env_fingerprint(&env_base),
+            canonical_env_fingerprint(&env_with_volatile)
+        );
+        assert_eq!(
+            canonical_command_fingerprint(&cmd_a, "runs", &env_base),
+            canonical_command_fingerprint(&cmd_a, "runs", &env_with_volatile)
+        );
+
+        let mut env_only_volatile = BTreeMap::new();
+        env_only_volatile.insert("PWD".to_owned(), "/work".to_owned());
+        env_only_volatile.insert("SHLVL".to_owned(), "1".to_owned());
+        assert_eq!(
+            canonical_env_fingerprint(&empty_env),
+            canonical_env_fingerprint(&env_only_volatile)
+        );
+
+        let mut env_split_1 = BTreeMap::new();
+        env_split_1.insert("A".to_owned(), "B=C".to_owned());
+        let mut env_split_2 = BTreeMap::new();
+        env_split_2.insert("A=B".to_owned(), "C".to_owned());
+        assert_ne!(
+            canonical_env_fingerprint(&env_split_1),
+            canonical_env_fingerprint(&env_split_2)
+        );
+    }
+
+    #[test]
+    fn extract_hyperparams_parses_flags_negative_numbers_and_skips_booleans() {
+        let cmd: Vec<String> = [
+            "python",
+            "train.py",
+            "--lr=1e-3",
+            "--batch-size",
+            "64",
+            "-e",
+            "20",
+            "--amp",
+            "--wd",
+            "-1e-3",
+            "--offset",
+            "-0.5",
+            "--delta",
+            "-.25",
+            "-k",
+            "-42",
+            "--verbose",
+            "--=ignored",
+            "--",
+            "-",
+            "--trailing-bool",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let extracted = extract_hyperparams(&cmd);
+        assert_eq!(extracted.get("lr").map(String::as_str), Some("1e-3"));
+        assert_eq!(extracted.get("batch-size").map(String::as_str), Some("64"));
+        assert_eq!(extracted.get("e").map(String::as_str), Some("20"));
+        assert_eq!(extracted.get("wd").map(String::as_str), Some("-1e-3"));
+        assert_eq!(extracted.get("offset").map(String::as_str), Some("-0.5"));
+        assert_eq!(extracted.get("delta").map(String::as_str), Some("-.25"));
+        assert_eq!(extracted.get("k").map(String::as_str), Some("-42"));
+        assert!(!extracted.contains_key("amp"));
+        assert!(!extracted.contains_key("verbose"));
+        assert!(!extracted.contains_key("trailing-bool"));
+        assert!(!extracted.contains_key(""));
+        assert_eq!(extracted.len(), 7);
+    }
+
+    #[test]
+    fn extract_hyperparams_enforces_entry_cap_and_utf8_value_boundary() {
+        let mut cmd = vec!["python".to_owned(), "train.py".to_owned()];
+        for idx in 0..45usize {
+            cmd.push(format!("--p{idx:02}=val_{idx}"));
+        }
+        let capped = extract_hyperparams(&cmd);
+        assert_eq!(capped.len(), MAX_HYPERPARAMS_COUNT);
+        assert!(capped.contains_key("p00"));
+        assert!(capped.contains_key("p31"));
+        assert!(!capped.contains_key("p32"));
+
+        let long_cjk = "\u{6c49}".repeat(30);
+        let utf8_cmd = vec![
+            "python".to_owned(),
+            "train.py".to_owned(),
+            format!("--tag={long_cjk}"),
+            "--ctrl".to_owned(),
+            "bad\nval".to_owned(),
+        ];
+        let utf8_params = extract_hyperparams(&utf8_cmd);
+        let tag = utf8_params.get("tag");
+        assert!(tag.is_some());
+        if let Some(value) = tag {
+            assert!(value.len() <= MAX_HYPERPARAM_VALUE_BYTES);
+            assert_eq!(value.chars().count(), MAX_HYPERPARAM_VALUE_BYTES / 3);
+            assert!(value.chars().all(|ch| ch == '\u{6c49}'));
+        }
+        assert!(!utf8_params.contains_key("ctrl"));
     }
 }
