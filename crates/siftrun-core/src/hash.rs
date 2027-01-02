@@ -313,9 +313,310 @@ fn record_hyperparam(out: &mut BTreeMap<String, String>, key: &str, raw_value: &
     out.insert(key.to_owned(), capped);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PythonInvocationKind {
+    Interpreter,
+    PyLauncher,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PythonShortOption {
+    Valueless,
+    OptionWithInlineValue,
+    OptionNeedsNextToken,
+    TerminatorWithInlineValue,
+    TerminatorNeedsNextToken,
+    Unrecognized,
+}
+
+fn executable_basename(token: &str) -> &str {
+    token
+        .rsplit_once(['/', '\\'])
+        .map_or(token, |(_, basename)| basename)
+}
+
+fn strip_exe_suffix(name: &str) -> &str {
+    if name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn classify_python_executable(token: &str) -> Option<PythonInvocationKind> {
+    let stem = strip_exe_suffix(executable_basename(token));
+    if stem.eq_ignore_ascii_case("py") {
+        return Some(PythonInvocationKind::PyLauncher);
+    }
+    if stem.len() >= 6 && stem.as_bytes()[..6].eq_ignore_ascii_case(b"python") {
+        let version_suffix = &stem[6..];
+        if version_suffix.is_empty()
+            || version_suffix.split('.').all(|segment| {
+                !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Some(PythonInvocationKind::Interpreter);
+        }
+    }
+    None
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn skip_env_wrapper(command: &[String], start: usize) -> Option<usize> {
+    let token = command.get(start)?;
+    if !strip_exe_suffix(executable_basename(token.as_str())).eq_ignore_ascii_case("env") {
+        return None;
+    }
+    let mut idx = start + 1;
+    while let Some(arg) = command.get(idx).map(String::as_str) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if matches!(arg, "-i" | "-0" | "--ignore-environment" | "--null")
+            || arg.starts_with("--unset=")
+            || arg.starts_with("--chdir=")
+            || (arg.starts_with("-u") && arg.len() > 2)
+            || (arg.starts_with("-C") && arg.len() > 2)
+            || is_env_assignment(arg)
+        {
+            idx += 1;
+        } else if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+            idx = (idx + 2).min(command.len());
+        } else {
+            break;
+        }
+    }
+    while command
+        .get(idx)
+        .is_some_and(|arg| is_env_assignment(arg.as_str()))
+    {
+        idx += 1;
+    }
+    Some(idx)
+}
+
+fn skip_uv_run_wrapper(command: &[String], start: usize) -> Option<usize> {
+    let exe = command.get(start)?;
+    if !strip_exe_suffix(executable_basename(exe.as_str())).eq_ignore_ascii_case("uv") {
+        return None;
+    }
+    if command.get(start + 1).map(String::as_str) != Some("run") {
+        return None;
+    }
+    let mut idx = start + 2;
+    while let Some(arg) = command.get(idx).map(String::as_str) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if matches!(
+            arg,
+            "--no-sync"
+                | "--frozen"
+                | "--locked"
+                | "--isolated"
+                | "--offline"
+                | "--quiet"
+                | "-q"
+                | "--verbose"
+                | "-v"
+                | "--no-project"
+                | "--active"
+                | "--no-active"
+        ) || arg.starts_with("--python=")
+            || arg.starts_with("--with=")
+            || arg.starts_with("--directory=")
+            || arg.starts_with("--project=")
+            || arg.starts_with("--extra=")
+            || arg.starts_with("--group=")
+            || arg.starts_with("--env-file=")
+        {
+            idx += 1;
+        } else if matches!(
+            arg,
+            "--python"
+                | "-p"
+                | "--with"
+                | "--directory"
+                | "--project"
+                | "--extra"
+                | "--group"
+                | "--env-file"
+        ) {
+            idx = (idx + 2).min(command.len());
+        } else {
+            break;
+        }
+    }
+    Some(idx)
+}
+
+fn find_python_invocation(command: &[String]) -> Option<(usize, PythonInvocationKind)> {
+    let mut idx = 0usize;
+    while command
+        .get(idx)
+        .is_some_and(|arg| is_env_assignment(arg.as_str()))
+    {
+        idx += 1;
+    }
+    if let Some(after_env) = skip_env_wrapper(command, idx) {
+        idx = after_env;
+    }
+    if let Some(after_uv) = skip_uv_run_wrapper(command, idx) {
+        idx = after_uv;
+    }
+    let exe = command.get(idx)?;
+    let kind = classify_python_executable(exe.as_str())?;
+    Some((idx + 1, kind))
+}
+
+fn is_python_valueless_short_flag(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'b' | b'B'
+            | b'd'
+            | b'E'
+            | b'h'
+            | b'i'
+            | b'I'
+            | b'O'
+            | b'P'
+            | b'q'
+            | b'R'
+            | b's'
+            | b'S'
+            | b'u'
+            | b'v'
+            | b'V'
+            | b'x'
+            | b'?'
+    )
+}
+
+fn is_py_launcher_flag(token: &str) -> bool {
+    if matches!(token, "--list" | "--list-paths" | "-0p") {
+        return true;
+    }
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if let Some(tag) = rest.strip_prefix("V:") {
+        return !tag.is_empty();
+    }
+    let (version, arch) = match rest.split_once('-') {
+        Some((version, arch)) => (version, Some(arch)),
+        None => (rest, None),
+    };
+    let version_core = version.strip_suffix('t').unwrap_or(version);
+    let version_ok = !version_core.is_empty()
+        && version_core.split('.').all(|segment| {
+            !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    let arch_ok = arch.is_none_or(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    version_ok && arch_ok
+}
+
+fn classify_python_short_option(rest: &str) -> PythonShortOption {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return PythonShortOption::Unrecognized;
+    }
+    for (pos, &byte) in bytes.iter().enumerate() {
+        if is_python_valueless_short_flag(byte) {
+            continue;
+        }
+        if matches!(byte, b'W' | b'X') {
+            return if pos + 1 < bytes.len() {
+                PythonShortOption::OptionWithInlineValue
+            } else {
+                PythonShortOption::OptionNeedsNextToken
+            };
+        }
+        if matches!(byte, b'm' | b'c') {
+            return if pos + 1 < bytes.len() {
+                PythonShortOption::TerminatorWithInlineValue
+            } else {
+                PythonShortOption::TerminatorNeedsNextToken
+            };
+        }
+        return PythonShortOption::Unrecognized;
+    }
+    PythonShortOption::Valueless
+}
+
+fn skip_python_interpreter_prefix(
+    command: &[String],
+    start: usize,
+    kind: PythonInvocationKind,
+) -> usize {
+    let mut idx = start;
+    while let Some(token) = command.get(idx).map(String::as_str) {
+        if token == "-" || token == "--" || !token.starts_with('-') {
+            return idx + 1;
+        }
+        if kind == PythonInvocationKind::PyLauncher && is_py_launcher_flag(token) {
+            idx += 1;
+            continue;
+        }
+        if let Some(long_rest) = token.strip_prefix("--") {
+            if long_rest == "check-hash-based-pycs" {
+                idx = (idx + 2).min(command.len());
+                continue;
+            }
+            if long_rest.starts_with("check-hash-based-pycs=")
+                || matches!(
+                    long_rest,
+                    "help" | "help-env" | "help-xoptions" | "help-all" | "version"
+                )
+            {
+                idx += 1;
+                continue;
+            }
+            return idx;
+        }
+        let Some(short_rest) = token.strip_prefix('-') else {
+            return idx;
+        };
+        match classify_python_short_option(short_rest) {
+            PythonShortOption::Valueless | PythonShortOption::OptionWithInlineValue => {
+                idx += 1;
+            }
+            PythonShortOption::OptionNeedsNextToken => {
+                idx = (idx + 2).min(command.len());
+            }
+            PythonShortOption::TerminatorWithInlineValue => {
+                return idx + 1;
+            }
+            PythonShortOption::TerminatorNeedsNextToken => {
+                return (idx + 2).min(command.len());
+            }
+            PythonShortOption::Unrecognized => {
+                return idx;
+            }
+        }
+    }
+    idx
+}
+
 pub fn extract_hyperparams(command: &[String]) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
-    let mut idx = 0usize;
+    let mut idx = find_python_invocation(command).map_or(0, |(after_exe, kind)| {
+        skip_python_interpreter_prefix(command, after_exe, kind)
+    });
     while idx < command.len() {
         let token = command[idx].as_str();
         if let Some(rest) = token.strip_prefix("--") {
@@ -707,5 +1008,305 @@ mod tests {
             assert!(value.chars().all(|ch| ch == '\u{6c49}'));
         }
         assert!(!utf8_params.contains_key("ctrl"));
+    }
+
+    fn cmd_vec(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn extract_hyperparams_skips_python_valueless_and_bundled_interpreter_flags() {
+        let gpu_seed = extract_hyperparams(&cmd_vec(&[
+            "python3",
+            "-u",
+            "run_gpu_seed.py",
+            "--seed",
+            "1",
+            "--loss",
+            "0.18",
+        ]));
+        assert_eq!(gpu_seed.get("seed").map(String::as_str), Some("1"));
+        assert_eq!(gpu_seed.get("loss").map(String::as_str), Some("0.18"));
+        assert!(!gpu_seed.contains_key("u"));
+        assert_eq!(gpu_seed.len(), 2);
+
+        let win_bundled = extract_hyperparams(&cmd_vec(&[
+            r"C:\venv\Scripts\python.exe",
+            "-uB",
+            "train.py",
+            "--lr",
+            "3e-4",
+            "-b",
+            "64",
+        ]));
+        assert_eq!(win_bundled.get("lr").map(String::as_str), Some("3e-4"));
+        assert_eq!(win_bundled.get("b").map(String::as_str), Some("64"));
+        assert!(!win_bundled.contains_key("u"));
+        assert!(!win_bundled.contains_key("uB"));
+        assert_eq!(win_bundled.len(), 2);
+
+        let posix_versioned = extract_hyperparams(&cmd_vec(&[
+            "/usr/bin/python3.12",
+            "-OO",
+            "-u",
+            "-s",
+            "train.py",
+            "--epochs",
+            "5",
+        ]));
+        assert_eq!(posix_versioned.get("epochs").map(String::as_str), Some("5"));
+        assert_eq!(posix_versioned.len(), 1);
+
+        let all_valueless = extract_hyperparams(&cmd_vec(&[
+            ".venv/bin/python",
+            "-u",
+            "-B",
+            "-E",
+            "-s",
+            "-S",
+            "-O",
+            "-I",
+            "-q",
+            "-v",
+            "-b",
+            "-d",
+            "-i",
+            "-P",
+            "-R",
+            "-uO",
+            "-bb",
+            "-vv",
+            "-Esu",
+            "train.py",
+            "--lr",
+            "1e-4",
+            "-u",
+            "99",
+        ]));
+        assert_eq!(all_valueless.get("lr").map(String::as_str), Some("1e-4"));
+        assert_eq!(all_valueless.get("u").map(String::as_str), Some("99"));
+        assert_eq!(all_valueless.len(), 2);
+
+        let upper_exe = extract_hyperparams(&cmd_vec(&[
+            r"C:\Python310\PYTHON3.10.EXE",
+            "-uB",
+            "train.py",
+            "--seed",
+            "11",
+        ]));
+        assert_eq!(upper_exe.get("seed").map(String::as_str), Some("11"));
+        assert_eq!(upper_exe.len(), 1);
+    }
+
+    #[test]
+    fn extract_hyperparams_skips_python_module_code_and_value_options() {
+        let mod_run = extract_hyperparams(&cmd_vec(&[
+            "python",
+            "-u",
+            "-m",
+            "pkg.train",
+            "--epochs",
+            "10",
+        ]));
+        assert_eq!(mod_run.get("epochs").map(String::as_str), Some("10"));
+        assert!(!mod_run.contains_key("u"));
+        assert!(!mod_run.contains_key("m"));
+        assert_eq!(mod_run.len(), 1);
+
+        let dist_run = extract_hyperparams(&cmd_vec(&[
+            "python",
+            "-u",
+            "-m",
+            "torch.distributed.run",
+            "--nproc_per_node",
+            "2",
+            "train.py",
+            "--lr",
+            "1e-3",
+        ]));
+        assert_eq!(
+            dist_run.get("nproc_per_node").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(dist_run.get("lr").map(String::as_str), Some("1e-3"));
+        assert!(!dist_run.contains_key("u"));
+        assert!(!dist_run.contains_key("m"));
+        assert_eq!(dist_run.len(), 2);
+
+        let mod_attached_and_bundled =
+            extract_hyperparams(&cmd_vec(&["python3", "-um", "pkg.train", "--epochs", "12"]));
+        assert_eq!(
+            mod_attached_and_bundled.get("epochs").map(String::as_str),
+            Some("12")
+        );
+        assert_eq!(mod_attached_and_bundled.len(), 1);
+
+        let mod_inline =
+            extract_hyperparams(&cmd_vec(&["python3", "-umpkg.train", "--epochs", "14"]));
+        assert_eq!(mod_inline.get("epochs").map(String::as_str), Some("14"));
+        assert_eq!(mod_inline.len(), 1);
+
+        let value_opts = extract_hyperparams(&cmd_vec(&[
+            "python",
+            "-W",
+            "ignore",
+            "-X",
+            "utf8",
+            "--check-hash-based-pycs",
+            "default",
+            "train.py",
+            "--seed",
+            "2",
+        ]));
+        assert_eq!(value_opts.get("seed").map(String::as_str), Some("2"));
+        assert!(!value_opts.contains_key("W"));
+        assert!(!value_opts.contains_key("X"));
+        assert!(!value_opts.contains_key("check-hash-based-pycs"));
+        assert_eq!(value_opts.len(), 1);
+
+        let inline_and_bundled_value_opts = extract_hyperparams(&cmd_vec(&[
+            "python3.exe",
+            "-Wignore",
+            "-Xutf8",
+            "-uWdefault",
+            "-uXdev",
+            "-uW",
+            "always",
+            "-uX",
+            "tracemalloc=5",
+            "--check-hash-based-pycs=always",
+            "train.py",
+            "--seed",
+            "3",
+        ]));
+        assert_eq!(
+            inline_and_bundled_value_opts
+                .get("seed")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(inline_and_bundled_value_opts.len(), 1);
+
+        let code_exec = extract_hyperparams(&cmd_vec(&[
+            "python",
+            "-u",
+            "-c",
+            "import sys",
+            "--seed",
+            "7",
+        ]));
+        assert_eq!(code_exec.get("seed").map(String::as_str), Some("7"));
+        assert!(!code_exec.contains_key("u"));
+        assert!(!code_exec.contains_key("c"));
+        assert_eq!(code_exec.len(), 1);
+
+        let code_bundled_and_inline =
+            extract_hyperparams(&cmd_vec(&["python", "-uc", "print(1)", "--seed", "8"]));
+        assert_eq!(
+            code_bundled_and_inline.get("seed").map(String::as_str),
+            Some("8")
+        );
+        assert_eq!(code_bundled_and_inline.len(), 1);
+
+        let code_inline = extract_hyperparams(&cmd_vec(&["python", "-cprint(1)", "--seed", "9"]));
+        assert_eq!(code_inline.get("seed").map(String::as_str), Some("9"));
+        assert_eq!(code_inline.len(), 1);
+
+        let stdin_and_dashdash =
+            extract_hyperparams(&cmd_vec(&["python3", "-u", "-", "--seed", "4"]));
+        assert_eq!(
+            stdin_and_dashdash.get("seed").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(stdin_and_dashdash.len(), 1);
+
+        let after_double_dash = extract_hyperparams(&cmd_vec(&[
+            "python3", "-u", "--", "train.py", "--seed", "6",
+        ]));
+        assert_eq!(after_double_dash.get("seed").map(String::as_str), Some("6"));
+        assert_eq!(after_double_dash.len(), 1);
+    }
+
+    #[test]
+    fn extract_hyperparams_handles_py_launcher_wrappers_and_non_python_edge_cases() {
+        let py_launcher =
+            extract_hyperparams(&cmd_vec(&["py", "-3.11", "-u", "train.py", "--lr", "1e-3"]));
+        assert_eq!(py_launcher.get("lr").map(String::as_str), Some("1e-3"));
+        assert_eq!(py_launcher.len(), 1);
+
+        let py_exe_arch = extract_hyperparams(&cmd_vec(&[
+            r"C:\Windows\py.exe",
+            "-3.12-64",
+            "-uB",
+            "-m",
+            "pkg.train",
+            "--epochs",
+            "4",
+        ]));
+        assert_eq!(py_exe_arch.get("epochs").map(String::as_str), Some("4"));
+        assert_eq!(py_exe_arch.len(), 1);
+
+        let env_wrapped = extract_hyperparams(&cmd_vec(&[
+            "/usr/bin/env",
+            "-u",
+            "PYTHONPATH",
+            "CUDA_VISIBLE_DEVICES=0",
+            "python3",
+            "-u",
+            "run_gpu_seed.py",
+            "--seed",
+            "1",
+        ]));
+        assert_eq!(env_wrapped.get("seed").map(String::as_str), Some("1"));
+        assert_eq!(env_wrapped.len(), 1);
+
+        let inline_env_and_uv = extract_hyperparams(&cmd_vec(&[
+            "CUDA_VISIBLE_DEVICES=0",
+            "uv",
+            "run",
+            "--no-sync",
+            "--with",
+            "torch",
+            "python3",
+            "-u",
+            "train.py",
+            "--lr",
+            "2e-4",
+        ]));
+        assert_eq!(
+            inline_env_and_uv.get("lr").map(String::as_str),
+            Some("2e-4")
+        );
+        assert_eq!(inline_env_and_uv.len(), 1);
+
+        let non_python = extract_hyperparams(&cmd_vec(&["mybin", "-u", "42", "--seed", "1"]));
+        assert_eq!(non_python.get("u").map(String::as_str), Some("42"));
+        assert_eq!(non_python.get("seed").map(String::as_str), Some("1"));
+        assert_eq!(non_python.len(), 2);
+
+        let pythonic = extract_hyperparams(&cmd_vec(&["pythonic", "-u", "42"]));
+        assert_eq!(pythonic.get("u").map(String::as_str), Some("42"));
+        assert_eq!(pythonic.len(), 1);
+
+        let mypython = extract_hyperparams(&cmd_vec(&["mypython", "-u", "42"]));
+        assert_eq!(mypython.get("u").map(String::as_str), Some("42"));
+        assert_eq!(mypython.len(), 1);
+
+        let python_config = extract_hyperparams(&cmd_vec(&["python3-config", "-u", "42"]));
+        assert_eq!(python_config.get("u").map(String::as_str), Some("42"));
+        assert_eq!(python_config.len(), 1);
+
+        let python_trailing_dot = extract_hyperparams(&cmd_vec(&["python3.", "-u", "42"]));
+        assert_eq!(python_trailing_dot.get("u").map(String::as_str), Some("42"));
+        assert_eq!(python_trailing_dot.len(), 1);
+
+        assert!(extract_hyperparams(&cmd_vec(&[])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3"])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3", "-u"])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3", "-W"])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3", "-X"])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3", "-m"])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3", "-c"])).is_empty());
+        assert!(extract_hyperparams(&cmd_vec(&["python3", "--check-hash-based-pycs"])).is_empty());
     }
 }
