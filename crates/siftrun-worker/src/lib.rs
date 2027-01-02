@@ -1,3 +1,4 @@
+pub mod asset_cache;
 pub mod auditor;
 pub mod brief;
 pub mod compare;
