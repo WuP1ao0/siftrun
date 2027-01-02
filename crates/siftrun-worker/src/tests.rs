@@ -95,6 +95,7 @@ fn sample_submit_input(name: &str, idempotency_key: Option<&str>) -> ExpSubmitIn
         wait_secs: None,
         capture_artifacts: None,
         guard: None,
+        gpu_policy: None,
     }
 }
 
@@ -799,6 +800,7 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -2542,6 +2544,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                         wait_secs: None,
                         capture_artifacts: None,
                         guard: None,
+                        gpu_policy: None,
                     },
                 )
                 .await;
@@ -2565,6 +2568,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -13632,6 +13636,7 @@ fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -14824,6 +14829,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -14839,6 +14845,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     include_runtime_env: Some(false),
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -14856,6 +14863,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     include_runtime_env: Some(true),
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -14880,6 +14888,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     include_runtime_env: Some(true),
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -16595,6 +16604,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -16613,6 +16623,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     include_runtime_env: None,
                     include_artifacts_tree: Some(false),
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -16632,6 +16643,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     include_runtime_env: None,
                     include_artifacts_tree: Some(true),
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -16673,6 +16685,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     include_runtime_env: None,
                     include_artifacts_tree: Some(true),
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -16713,6 +16726,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     include_runtime_env: None,
                     include_artifacts_tree: Some(true),
                     include_repro_brief: None,
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -16993,6 +17007,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             phase_a_artifact("b.txt", ArtifactChangeKind::Created, true, Some("b")),
         ]),
         repro_brief: None,
+        gpu_live: None,
     };
     let first = siftrun_core::EnvelopeShrinkable::shrink_step(&mut status_with_tree)
         .ok_or("expected tree pop")?;
@@ -17032,6 +17047,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
         runtime_env: Some(runtime_env),
         artifacts_tree: Some(busy_tree),
         repro_brief: None,
+        gpu_live: None,
     };
     let status_bounded = ResponseEnvelope::ok(
         "workspace_status",
@@ -17077,6 +17093,8 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             summary: None,
             artifact_delta: Some(big_delta.clone()),
             guard_verdict: None,
+            queue_position: None,
+            gpu_lease: None,
             next_hint: "completed".to_owned(),
         },
     )
@@ -17115,6 +17133,8 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             summary: None,
             artifact_delta: Some(big_delta),
             guard_verdict: None,
+            queue: None,
+            gpu_lease: None,
         },
     )
     .into_bounded_json();
@@ -18061,6 +18081,7 @@ fn repro_brief_enforces_800_byte_budget_and_envelope_drops_brief_before_env()
         runtime_env: Some(huge_env),
         artifacts_tree: None,
         repro_brief: Some(envelope_brief),
+        gpu_live: None,
     };
     assert!(serde_json::to_string(&heavy_status)?.len() > MAX_ENVELOPE_BYTES);
     let mut escalation_status = heavy_status.clone();
@@ -18150,6 +18171,7 @@ fn workspace_status_repro_brief_is_opt_in_zero_extra_bytes_and_bounded()
             include_runtime_env: None,
             include_artifacts_tree: None,
             include_repro_brief: None,
+            include_gpu_live: None,
         };
         let default_json = runtime
             .workspace_status_json(RequestId::new("req_brief_same")?, base_input.clone())
@@ -18553,6 +18575,7 @@ fn snapshot_rollup_r3_200_pngs_compacts_inline_delta_under_650b_and_persists_los
                     include_runtime_env: None,
                     include_artifacts_tree: Some(true),
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -18833,6 +18856,7 @@ fn workspace_status_turn1_30_file_ml_repo_fits_4096b_without_truncation()
                     include_runtime_env: Some(true),
                     include_artifacts_tree: Some(true),
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -19637,6 +19661,7 @@ fn exp_submit_captures_lineage_populates_repro_brief_git_head_and_degrades_on_un
                     wait_secs: Some(10),
                     capture_artifacts: None,
                     guard: None,
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -19670,6 +19695,7 @@ fn exp_submit_captures_lineage_populates_repro_brief_git_head_and_degrades_on_un
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -19722,6 +19748,7 @@ fn exp_submit_captures_lineage_populates_repro_brief_git_head_and_degrades_on_un
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -19776,6 +19803,7 @@ fn compare_mode_two_and_four_runs_deltas_zero_baseline_non_finite_and_hyperparam
                             wait_secs: Some(10),
                             capture_artifacts: None,
                             guard: None,
+                            gpu_policy: None,
                         },
                     )
                     .await;
@@ -20852,6 +20880,7 @@ fn streaming_guard_target_reached_live_subprocess_succeeds_early_and_reaps_child
                     wait_secs: Some(30),
                     capture_artifacts: None,
                     guard: Some(guard.clone()),
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -20943,6 +20972,7 @@ fn streaming_guard_target_reached_live_subprocess_succeeds_early_and_reaps_child
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -21014,6 +21044,7 @@ fn streaming_guard_non_finite_live_subprocess_cancels_surfaces_brief_and_retry_i
                     wait_secs: Some(30),
                     capture_artifacts: None,
                     guard: Some(guard.clone()),
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -21050,6 +21081,7 @@ fn streaming_guard_non_finite_live_subprocess_cancels_surfaces_brief_and_retry_i
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -21147,6 +21179,7 @@ fn streaming_guard_plateau_live_subprocess_cancels_early_and_surfaces_in_brief()
                     wait_secs: Some(30),
                     capture_artifacts: None,
                     guard: Some(guard),
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -21183,6 +21216,7 @@ fn streaming_guard_plateau_live_subprocess_cancels_early_and_surfaces_in_brief()
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -21214,6 +21248,7 @@ fn streaming_guard_plateau_live_subprocess_cancels_early_and_surfaces_in_brief()
                     wait_secs: Some(10),
                     capture_artifacts: None,
                     guard: None,
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -21231,6 +21266,7 @@ fn streaming_guard_plateau_live_subprocess_cancels_early_and_surfaces_in_brief()
                     include_runtime_env: None,
                     include_artifacts_tree: None,
                     include_repro_brief: Some(true),
+                    include_gpu_live: None,
                 },
             )
             .await;
@@ -21298,6 +21334,7 @@ fn streaming_guard_concurrent_cancel_race_settles_without_panic_or_fsm_error()
                     wait_secs: Some(0),
                     capture_artifacts: None,
                     guard: Some(guard.clone()),
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -21351,6 +21388,7 @@ fn streaming_guard_concurrent_cancel_race_settles_without_panic_or_fsm_error()
                     wait_secs: Some(10),
                     capture_artifacts: None,
                     guard: Some(guard.clone()),
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -21415,6 +21453,7 @@ fn streaming_guard_concurrent_cancel_race_settles_without_panic_or_fsm_error()
                     wait_secs: Some(0),
                     capture_artifacts: None,
                     guard: Some(guard),
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -21611,6 +21650,8 @@ fn streaming_guard_verdict_survives_envelope_shrink_within_4096_bytes() -> Resul
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
             guard_verdict: Some(verdict.clone()),
+            queue_position: None,
+            gpu_lease: None,
             next_hint: "completed".to_owned(),
         },
     )
@@ -21639,6 +21680,8 @@ fn streaming_guard_verdict_survives_envelope_shrink_within_4096_bytes() -> Resul
             summary: Some(huge_summary),
             artifact_delta: None,
             guard_verdict: Some(verdict.clone()),
+            queue: None,
+            gpu_lease: None,
         },
     )
     .into_bounded_json();

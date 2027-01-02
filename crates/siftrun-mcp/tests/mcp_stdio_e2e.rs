@@ -426,8 +426,8 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4897,
-        "live tools/list result drifted from 4897 bytes: {}",
+        4922,
+        "live tools/list result drifted from 4922 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -493,7 +493,7 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let action_prop = &exp_control_tool["inputSchema"]["properties"]["action"];
     assert_eq!(
         action_prop["enum"],
-        json!(["status", "cancel", "retry", "recover_orphans"])
+        json!(["status", "cancel", "retry", "recover_orphans", "queue"])
     );
     assert!(action_prop.get("oneOf").is_none());
     let control_wait_prop = &exp_control_tool["inputSchema"]["properties"]["wait_secs"];
@@ -1283,8 +1283,8 @@ fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4897,
-        "live tools/list result drifted from 4897 bytes: {}",
+        4922,
+        "live tools/list result drifted from 4922 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1398,8 +1398,8 @@ fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), B
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4897,
-        "live tools/list result drifted from 4897 bytes: {}",
+        4922,
+        "live tools/list result drifted from 4922 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1627,8 +1627,8 @@ fn mcp_stdio_artifact_delta_and_artifacts_query_mode_end_to_end() -> Result<(), 
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4897,
-        "live tools/list result drifted from 4897 bytes: {}",
+        4922,
+        "live tools/list result drifted from 4922 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1875,7 +1875,7 @@ fn mcp_stdio_compaction_restart_repro_brief_stage3_r3_e2e() -> Result<(), Box<dy
         .get("result")
         .ok_or("missing fresh tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
-    assert_eq!(list_result_json.len(), 4897);
+    assert_eq!(list_result_json.len(), 4922);
     assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
     let listed_tools = list_result["tools"]
         .as_array()
@@ -2226,7 +2226,7 @@ fn mcp_stdio_compare_multi_run_lineage_and_external_wandb_e2e() -> Result<(), Bo
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
-    assert_eq!(list_result_json.len(), 4897);
+    assert_eq!(list_result_json.len(), 4922);
     assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
 
     let (sub_a, err_a) = client.call_tool(
@@ -2397,12 +2397,7 @@ fn mcp_stdio_streaming_early_stop_guard_target_reached_and_validation_e2e()
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
-    assert_eq!(list_result_json.len(), 4897);
-    assert!(
-        list_result_json.len() <= 5100,
-        "live tools/list {} exceeded 5100B headroom target",
-        list_result_json.len()
-    );
+    assert_eq!(list_result_json.len(), 4922);
     assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
     let tools = list_result["tools"]
         .as_array()
@@ -2521,6 +2516,84 @@ fn mcp_stdio_streaming_early_stop_guard_target_reached_and_validation_e2e()
     let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
     assert!(exit_status.success());
     assert!(line_count >= 7);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_gpu_live_and_queue_control_e2e() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("gpu_live_queue_e2e")?;
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(list_result_json.len(), 4922);
+    assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
+
+    let (ws_env, ws_err) = client.call_tool(
+        "workspace_status",
+        json!({
+            "include_gpu_live": true
+        }),
+    )?;
+    assert!(
+        !ws_err,
+        "workspace_status(include_gpu_live=true) failed: {ws_env}"
+    );
+    assert_eq!(ws_env["status"], json!("ok"));
+    let gpu_live = ws_env["data"]["gpu_live"]
+        .as_object()
+        .ok_or("missing gpu_live object")?;
+    assert!(gpu_live.get("source").and_then(Value::as_str).is_some());
+    assert!(gpu_live.get("devices").and_then(Value::as_array).is_some());
+    if gpu_live["devices"].as_array().is_some_and(Vec::is_empty) {
+        assert!(
+            gpu_live
+                .get("probe_error")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+    }
+    assert!(
+        !ws.path().join(".siftrun").join("locks").exists(),
+        "workspace_status(include_gpu_live=true) must remain read-only"
+    );
+
+    let (queue_env, queue_err) = client.call_tool(
+        "exp_control",
+        json!({
+            "action": "queue"
+        }),
+    )?;
+    assert!(!queue_err, "exp_control(action=queue) failed: {queue_env}");
+    assert_eq!(queue_env["status"], json!("ok"));
+    assert_eq!(queue_env["data"]["action"], json!("queue"));
+    assert!(queue_env["data"]["queue"].is_object());
+
+    let (conflict_env, conflict_err) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "gpu_env_conflict_e2e",
+            "command": build_noisy_metrics_command(),
+            "env": { "CUDA_VISIBLE_DEVICES": "0" },
+            "gpu_policy": { "mode": "auto" },
+            "run_audit": false
+        }),
+    )?;
+    assert!(conflict_err);
+    assert_eq!(conflict_env["status"], json!("error"));
+    assert_eq!(conflict_env["error"]["code"], json!("INVALID_INPUT"));
+
+    let (ws_after, ws_after_err) = client.call_tool("workspace_status", json!({}))?;
+    assert!(!ws_after_err);
+    assert_eq!(ws_after["data"]["counts"]["queued"], json!(0));
+    assert_eq!(ws_after["data"]["counts"]["running"], json!(0));
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 5);
     assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }

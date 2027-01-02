@@ -222,6 +222,7 @@ fn sample_submit_input(name: &str) -> ExpSubmitInput {
         wait_secs: None,
         capture_artifacts: None,
         guard: None,
+        gpu_policy: None,
     }
 }
 

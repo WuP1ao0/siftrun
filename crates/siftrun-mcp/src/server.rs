@@ -83,7 +83,12 @@ impl SiftrunMcpServer {
                         return Ok(bounded_error_response(TOOL_EXP_SUBMIT, request_id, err));
                     }
                 };
-                let input: ExpSubmitInput = args.into();
+                let input = match ExpSubmitInput::try_from(args) {
+                    Ok(converted) => converted,
+                    Err(err) => {
+                        return Ok(bounded_error_response(TOOL_EXP_SUBMIT, request_id, err));
+                    }
+                };
                 if let Err(err) = validate_wait_secs(input.wait_secs) {
                     return Ok(bounded_error_response(TOOL_EXP_SUBMIT, request_id, err));
                 }

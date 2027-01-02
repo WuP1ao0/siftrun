@@ -379,17 +379,21 @@ mod tests {
             include_runtime_env: None,
             include_artifacts_tree: None,
             include_repro_brief: None,
+            include_gpu_live: None,
         };
         let empty_input_json = serde_json::to_string(&empty_input)?;
         assert!(!empty_input_json.contains("include_runtime_env"));
+        assert!(!empty_input_json.contains("include_gpu_live"));
         let populated_input = WorkspaceStatusInput {
             recent_limit: Some(5),
             include_runtime_env: Some(true),
             include_artifacts_tree: None,
             include_repro_brief: None,
+            include_gpu_live: Some(true),
         };
         let populated_input_json = serde_json::to_string(&populated_input)?;
         assert!(populated_input_json.contains("\"include_runtime_env\":true"));
+        assert!(populated_input_json.contains("\"include_gpu_live\":true"));
         let input_round_trip: WorkspaceStatusInput = serde_json::from_str(&populated_input_json)?;
         assert_eq!(input_round_trip, populated_input);
 
@@ -401,6 +405,19 @@ mod tests {
             gpu_vram_mb: Some(11264),
             bf16_supported: Some(true),
             triton_available: Some(true),
+            probe_error: None,
+        };
+        let gpu_live = GpuInventory {
+            devices: vec![GpuDevice {
+                index: 0,
+                uuid: "GPU-00000000-0000-0000-0000-000000000001".to_owned(),
+                name: "RTX 2080 Ti".to_owned(),
+                vram_total_mb: 11264,
+                vram_free_mb: 10240,
+                utilization_pct: Some(5),
+                temperature_c: Some(40),
+            }],
+            source: "nvidia-smi".to_owned(),
             probe_error: None,
         };
         let empty_data = WorkspaceStatusData {
@@ -417,9 +434,11 @@ mod tests {
             runtime_env: None,
             artifacts_tree: None,
             repro_brief: None,
+            gpu_live: None,
         };
         let empty_data_json = serde_json::to_string(&empty_data)?;
         assert!(!empty_data_json.contains("runtime_env"));
+        assert!(!empty_data_json.contains("gpu_live"));
 
         let brief = ExperimentBrief {
             exp_id: ExperimentId::new("exp_env_001")?,
@@ -431,19 +450,28 @@ mod tests {
         let mut populated_data = WorkspaceStatusData {
             recent_experiments: vec![brief],
             runtime_env: Some(snapshot.clone()),
+            gpu_live: Some(gpu_live.clone()),
             ..empty_data.clone()
         };
         let populated_data_json = serde_json::to_string(&populated_data)?;
         assert!(populated_data_json.contains("\"runtime_env\""));
+        assert!(populated_data_json.contains("\"gpu_live\""));
         let data_round_trip: WorkspaceStatusData = serde_json::from_str(&populated_data_json)?;
         assert_eq!(data_round_trip, populated_data);
 
         let first = populated_data.shrink_step().ok_or("expected recent pop")?;
         assert_eq!(first.omitted_delta, 1);
         assert!(populated_data.recent_experiments.is_empty());
-        assert_eq!(populated_data.runtime_env, Some(snapshot));
-        let second = populated_data.shrink_step().ok_or("expected runtime pop")?;
+        assert_eq!(populated_data.gpu_live, Some(gpu_live));
+        assert_eq!(populated_data.runtime_env, Some(snapshot.clone()));
+        let second = populated_data
+            .shrink_step()
+            .ok_or("expected gpu_live pop before runtime_env")?;
         assert_eq!(second.omitted_delta, 1);
+        assert!(populated_data.gpu_live.is_none());
+        assert_eq!(populated_data.runtime_env, Some(snapshot));
+        let third = populated_data.shrink_step().ok_or("expected runtime pop")?;
+        assert_eq!(third.omitted_delta, 1);
         assert!(populated_data.runtime_env.is_none());
         assert!(populated_data.shrink_step().is_none());
         Ok(())
@@ -569,6 +597,8 @@ mod tests {
             summary: None,
             artifact_delta: None,
             guard_verdict: None,
+            queue_position: None,
+            gpu_lease: None,
             next_hint: "poll".to_owned(),
         };
         let submit_json = serde_json::to_string(&submit)?;
@@ -577,6 +607,8 @@ mod tests {
         assert!(!submit_json.contains("\"exit_code\""));
         assert!(!submit_json.contains("\"summary\""));
         assert!(!submit_json.contains("\"guard_verdict\""));
+        assert!(!submit_json.contains("\"queue_position\""));
+        assert!(!submit_json.contains("\"gpu_lease\""));
         assert_eq!(serde_json::from_str::<ExpSubmitData>(&submit_json)?, submit);
 
         let control = ExpControlData {
@@ -591,6 +623,8 @@ mod tests {
             summary: None,
             artifact_delta: None,
             guard_verdict: None,
+            queue: None,
+            gpu_lease: None,
         };
         let control_json = serde_json::to_string(&control)?;
         assert!(!control_json.contains("\"previous_status\""));
@@ -600,9 +634,16 @@ mod tests {
         assert!(!control_json.contains("\"audit_summary\""));
         assert!(!control_json.contains("\"summary\""));
         assert!(!control_json.contains("\"guard_verdict\""));
+        assert!(!control_json.contains("\"queue\""));
+        assert!(!control_json.contains("\"gpu_lease\""));
         assert_eq!(
             serde_json::from_str::<ExpControlData>(&control_json)?,
             control
+        );
+        assert_eq!(serde_json::to_string(&ControlAction::Queue)?, "\"queue\"");
+        assert_eq!(
+            serde_json::from_str::<ControlAction>("\"queue\"")?,
+            ControlAction::Queue
         );
 
         let log_data = LogAndMetricsData {
@@ -686,6 +727,8 @@ mod tests {
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
             guard_verdict: None,
+            queue_position: None,
+            gpu_lease: None,
             next_hint: "completed; inline summary included".to_owned(),
         };
         let submit_bounded =
@@ -713,6 +756,8 @@ mod tests {
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
             guard_verdict: None,
+            queue: None,
+            gpu_lease: None,
         };
         let control_bounded = ResponseEnvelope::ok(
             "exp_control",
@@ -759,6 +804,15 @@ mod tests {
             summary: Some(huge_summary.clone()),
             artifact_delta: None,
             guard_verdict: None,
+            queue_position: None,
+            gpu_lease: Some(GpuLeaseView {
+                exp_id: exp_id.clone(),
+                gpu_uuid: "GPU-00000000-0000-0000-0000-000000000001".to_owned(),
+                gpu_index: 0,
+                pid: Some(1234),
+                acquired_at_ms: 1_700_000_000_000,
+                lease_expires_at_ms: 1_700_000_120_000,
+            }),
             next_hint: "H".repeat(240),
         };
         let extreme_submit_bounded = ResponseEnvelope::ok(
@@ -781,7 +835,7 @@ mod tests {
 
         let extreme_control = ExpControlData {
             action: ControlAction::Retry,
-            exp_id: Some(exp_id),
+            exp_id: Some(exp_id.clone()),
             previous_status: Some(ExperimentStatus::Failed),
             current_status: Some(ExperimentStatus::Failed),
             new_exp_id: Some(ExperimentId::new("exp_inline_retry")?),
@@ -791,6 +845,15 @@ mod tests {
             summary: Some(huge_summary),
             artifact_delta: None,
             guard_verdict: None,
+            queue: None,
+            gpu_lease: Some(GpuLeaseView {
+                exp_id: exp_id.clone(),
+                gpu_uuid: "GPU-00000000-0000-0000-0000-000000000001".to_owned(),
+                gpu_index: 0,
+                pid: Some(1234),
+                acquired_at_ms: 1_700_000_000_000,
+                lease_expires_at_ms: 1_700_000_120_000,
+            }),
         };
         let extreme_control_bounded = ResponseEnvelope::ok(
             "exp_control",
@@ -808,6 +871,73 @@ mod tests {
                 .truncation_meta
                 .and_then(|m| m.artifact_ref),
             Some(artifact)
+        );
+
+        let mut huge_queued = Vec::new();
+        for idx in 1..=80u32 {
+            huge_queued.push(QueuedRunView {
+                exp_id: ExperimentId::new(format!("exp_q_{idx:03}"))?,
+                name: format!("queued_seed_{idx:03}_{}", "q".repeat(32)),
+                queue_position: idx,
+                gpu_policy: Some(GpuPolicy::Auto),
+                created_at_ms: 1_700_000_000_000 + i64::from(idx),
+            });
+        }
+        let huge_queue_control = ExpControlData {
+            action: ControlAction::Queue,
+            exp_id: None,
+            previous_status: None,
+            current_status: None,
+            new_exp_id: None,
+            exit_code: None,
+            recovered_exp_ids: Vec::new(),
+            audit_summary: None,
+            summary: None,
+            artifact_delta: None,
+            guard_verdict: None,
+            queue: Some(QueueSnapshot {
+                running_leases: vec![GpuLeaseView {
+                    exp_id,
+                    gpu_uuid: "GPU-00000000-0000-0000-0000-000000000001".to_owned(),
+                    gpu_index: 0,
+                    pid: Some(1234),
+                    acquired_at_ms: 1_700_000_000_000,
+                    lease_expires_at_ms: 1_700_000_120_000,
+                }],
+                queued: huge_queued,
+                promoted: Vec::new(),
+            }),
+            gpu_lease: None,
+        };
+        let queue_bounded = ResponseEnvelope::ok(
+            "exp_control",
+            RequestId::new("req_ctl_queue_shrink")?,
+            huge_queue_control,
+        )
+        .into_bounded_json();
+        assert!(queue_bounded.len() <= MAX_ENVELOPE_BYTES);
+        let parsed_queue: ResponseEnvelope<ExpControlData> =
+            serde_json::from_str(queue_bounded.as_str())?;
+        assert_eq!(parsed_queue.status, EnvelopeStatus::Ok);
+        assert!(parsed_queue.truncated);
+
+        let invalid_gpu_submit = ExpSubmitInput {
+            name: "invalid_vram".to_owned(),
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: None,
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: None,
+            run_audit: None,
+            idempotency_key: None,
+            wait_secs: None,
+            capture_artifacts: None,
+            guard: None,
+            gpu_policy: Some(GpuPolicy::MinVramMb { mb: 0 }),
+        };
+        assert_eq!(
+            invalid_gpu_submit.validate().err().map(|err| err.code()),
+            Some(ErrorCode::InvalidInput)
         );
         Ok(())
     }
@@ -835,6 +965,7 @@ mod tests {
             wait_secs: Some(30),
             capture_artifacts: None,
             guard: Some(valid_guard.clone()),
+            gpu_policy: None,
         };
         input.validate()?;
 
@@ -934,6 +1065,8 @@ mod tests {
             summary: None,
             artifact_delta: None,
             guard_verdict: Some(verdict.clone()),
+            queue_position: None,
+            gpu_lease: None,
             next_hint: "H".repeat(120),
         };
         assert!(submit_data.shrink_step().is_some());
@@ -971,6 +1104,8 @@ mod tests {
             summary: None,
             artifact_delta: None,
             guard_verdict: Some(verdict),
+            queue: None,
+            gpu_lease: None,
         };
         assert!(control_data.shrink_step().is_some());
         assert!(control_data.recovered_exp_ids.is_empty());

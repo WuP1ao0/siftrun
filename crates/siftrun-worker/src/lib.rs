@@ -5,7 +5,8 @@ pub mod config;
 mod dedup;
 mod framing;
 pub mod gpu_lease;
-mod guard_driver;
+pub mod gpu_queue;
+pub mod guard_driver;
 pub mod lineage;
 pub mod runtime;
 pub mod snapshot;
@@ -33,5 +34,6 @@ pub use config::{
     DEFAULT_AUDIT_TIMEOUT_MS, DEFAULT_MAX_RAW_ARTIFACT_BYTES, DEFAULT_STREAM_FLUSH_BYTES,
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, WorkerConfig,
 };
+pub use gpu_queue::NoopGpuProbe;
 pub use lineage::capture_run_lineage;
 pub use runtime::{WorkerRuntime, executors_from_iter};

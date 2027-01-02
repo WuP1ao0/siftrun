@@ -8,8 +8,8 @@ use serde::Deserialize;
 use siftrun_core::{
     CaptureArtifactsSpec, ControlAction, CoreError, DEFAULT_GUARD_NAN_PATIENCE,
     DEFAULT_GUARD_PATIENCE_STEPS, DEFAULT_GUARD_PLATEAU_EPSILON, EarlyStopGuard, ExecTargetSpec,
-    ExpControlInput, ExpSubmitInput, ExperimentId, GuardGoal, LogAndMetricsInput, LogQueryMode,
-    LogStream, WorkspaceStatusInput,
+    ExpControlInput, ExpSubmitInput, ExperimentId, GpuPolicy, GuardGoal, LogAndMetricsInput,
+    LogQueryMode, LogStream, WorkspaceStatusInput,
 };
 
 use crate::McpAppError;
@@ -23,17 +23,20 @@ pub const MAX_TOOLS_LIST_BYTES: usize = 5200;
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
     #[serde(default)]
-    #[schemars(description = "Recent runs (1..=20, def 5).")]
+    #[schemars(description = "Recent (1..=20, def 5).")]
     pub recent_limit: Option<u32>,
     #[serde(default)]
     #[schemars(description = "Include cached Python/PyTorch/CUDA env snapshot once.")]
     pub include_runtime_env: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Include artifact tree.")]
+    #[schemars(description = "Artifact tree.")]
     pub include_artifacts_tree: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Include <=800B compaction brief.")]
+    #[schemars(description = "<=800B compaction brief.")]
     pub include_repro_brief: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Live GPU (2s cache).")]
+    pub include_gpu_live: Option<bool>,
 }
 
 impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
@@ -43,6 +46,7 @@ impl From<WorkspaceStatusArgs> for WorkspaceStatusInput {
             include_runtime_env: args.include_runtime_env,
             include_artifacts_tree: args.include_artifacts_tree,
             include_repro_brief: args.include_repro_brief,
+            include_gpu_live: args.include_gpu_live,
         }
     }
 }
@@ -87,20 +91,20 @@ impl From<GuardGoalArgs> for GuardGoal {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(inline)]
 pub struct EarlyStopGuardArgs {
-    #[schemars(description = "Metric name to monitor.")]
+    #[schemars(description = "Metric name.")]
     pub target_metric: String,
-    #[schemars(description = "Goal: min or max.")]
+    #[schemars(description = "min or max.")]
     pub goal: GuardGoalArgs,
-    #[schemars(description = "Target threshold value.")]
+    #[schemars(description = "Threshold.")]
     pub threshold: f64,
     #[serde(default)]
-    #[schemars(description = "Plateau steps (def 10).")]
+    #[schemars(description = "Plateau steps.")]
     pub patience_steps: Option<u32>,
     #[serde(default)]
-    #[schemars(description = "Min plateau delta (def 1e-4).")]
+    #[schemars(description = "Plateau eps.")]
     pub plateau_epsilon: Option<f64>,
     #[serde(default)]
-    #[schemars(description = "NaN/Inf streak cap (def 5).")]
+    #[schemars(description = "NaN cap.")]
     pub nan_patience: Option<u32>,
 }
 
@@ -140,17 +144,86 @@ impl From<ExecTargetSpecArgs> for ExecTargetSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum GpuPolicyModeArgs {
+    Auto,
+    None,
+    Pin,
+    MinVramMb,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct GpuPolicyArgs {
+    pub mode: GpuPolicyModeArgs,
+    #[serde(default)]
+    pub index: Option<u32>,
+    #[serde(default)]
+    pub mb: Option<u64>,
+}
+
+impl TryFrom<GpuPolicyArgs> for GpuPolicy {
+    type Error = CoreError;
+
+    fn try_from(args: GpuPolicyArgs) -> Result<Self, Self::Error> {
+        match args.mode {
+            GpuPolicyModeArgs::Auto => {
+                if args.index.is_some() || args.mb.is_some() {
+                    return Err(CoreError::InvalidInput(
+                        "gpu_policy mode=auto does not accept index or mb".to_owned(),
+                    ));
+                }
+                Ok(Self::Auto)
+            }
+            GpuPolicyModeArgs::None => {
+                if args.index.is_some() || args.mb.is_some() {
+                    return Err(CoreError::InvalidInput(
+                        "gpu_policy mode=none does not accept index or mb".to_owned(),
+                    ));
+                }
+                Ok(Self::None)
+            }
+            GpuPolicyModeArgs::Pin => {
+                if args.mb.is_some() {
+                    return Err(CoreError::InvalidInput(
+                        "gpu_policy mode=pin does not accept mb".to_owned(),
+                    ));
+                }
+                let index = args.index.ok_or_else(|| {
+                    CoreError::InvalidInput("gpu_policy mode=pin requires index".to_owned())
+                })?;
+                Ok(Self::Pin { index })
+            }
+            GpuPolicyModeArgs::MinVramMb => {
+                if args.index.is_some() {
+                    return Err(CoreError::InvalidInput(
+                        "gpu_policy mode=min_vram_mb does not accept index".to_owned(),
+                    ));
+                }
+                let mb = args.mb.ok_or_else(|| {
+                    CoreError::InvalidInput("gpu_policy mode=min_vram_mb requires mb".to_owned())
+                })?;
+                let policy = Self::MinVramMb { mb };
+                policy.validate()?;
+                Ok(policy)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExpSubmitArgs {
     #[schemars(description = "Run name (1..=128).")]
     pub name: String,
-    #[schemars(description = "Argv array (no shell).")]
+    #[schemars(description = "Argv (no shell).")]
     pub command: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Relative cwd.")]
+    #[schemars(description = "Rel cwd.")]
     pub cwd_rel: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Extra env (<=32, <=1KB ea).")]
+    #[schemars(description = "Extra env (<=32, <=1KB).")]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     #[schemars(description = "Target (default local) or ssh profile.")]
@@ -165,19 +238,28 @@ pub struct ExpSubmitArgs {
     #[schemars(description = "Dedup key.")]
     pub idempotency_key: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Wait sec (0..=60, wait_secs<=45 safe) inline summary.")]
+    #[schemars(description = "Wait (0..=60; wait_secs<=45 safe) summary.")]
     pub wait_secs: Option<u64>,
     #[serde(default)]
-    #[schemars(description = "Artifact capture spec.")]
+    #[schemars(description = "Artifact capture.")]
     pub capture_artifacts: Option<CaptureArtifactsArgs>,
     #[serde(default)]
-    #[schemars(description = "Early-stop guard config.")]
+    #[schemars(description = "Early-stop guard.")]
     pub guard: Option<EarlyStopGuardArgs>,
+    #[serde(default)]
+    #[schemars(description = "GPU policy.")]
+    pub gpu_policy: Option<GpuPolicyArgs>,
 }
 
-impl From<ExpSubmitArgs> for ExpSubmitInput {
-    fn from(args: ExpSubmitArgs) -> Self {
-        Self {
+impl TryFrom<ExpSubmitArgs> for ExpSubmitInput {
+    type Error = CoreError;
+
+    fn try_from(args: ExpSubmitArgs) -> Result<Self, Self::Error> {
+        let gpu_policy = match args.gpu_policy {
+            Some(policy_args) => Some(GpuPolicy::try_from(policy_args)?),
+            None => None,
+        };
+        Ok(Self {
             name: args.name,
             command: args.command,
             cwd_rel: args.cwd_rel,
@@ -189,7 +271,8 @@ impl From<ExpSubmitArgs> for ExpSubmitInput {
             wait_secs: args.wait_secs,
             capture_artifacts: args.capture_artifacts.map(Into::into),
             guard: args.guard.map(Into::into),
-        }
+            gpu_policy,
+        })
     }
 }
 
@@ -201,6 +284,8 @@ pub enum ControlActionArgs {
     Cancel,
     Retry,
     RecoverOrphans,
+    #[serde(rename = "queue")]
+    Queue,
 }
 
 impl From<ControlActionArgs> for ControlAction {
@@ -210,24 +295,23 @@ impl From<ControlActionArgs> for ControlAction {
             ControlActionArgs::Cancel => Self::Cancel,
             ControlActionArgs::Retry => Self::Retry,
             ControlActionArgs::RecoverOrphans => Self::RecoverOrphans,
+            ControlActionArgs::Queue => Self::Queue,
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExpControlArgs {
-    #[schemars(description = "Control action.")]
+    #[schemars(description = "Action.")]
     pub action: ControlActionArgs,
     #[serde(default)]
-    #[schemars(description = "Exp ID (req except recover_orphans).")]
+    #[schemars(description = "Exp ID.")]
     pub exp_id: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Audit reason (<=256 chars).")]
+    #[schemars(description = "Reason (<=256).")]
     pub reason: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Wait sec (0..=60, wait_secs<=45 safe); terminal/cancel inline summary."
-    )]
+    #[schemars(description = "Wait (0..=60; wait_secs<=45 safe); terminal/cancel.")]
     pub wait_secs: Option<u64>,
 }
 
@@ -292,30 +376,30 @@ impl From<LogStreamArgs> for LogStream {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct LogAndMetricsArgs {
-    #[schemars(description = "Exp ID (baseline in compare).")]
+    #[schemars(description = "Exp ID (baseline).")]
     pub exp_id: String,
-    #[schemars(description = "summary (first), metrics, search (FTS5), tail, artifacts, compare.")]
+    #[schemars(description = "summary, metrics, search, tail, artifacts, compare.")]
     pub mode: LogQueryModeArgs,
     #[serde(default)]
-    #[schemars(description = "Query (for mode=\"search\").")]
+    #[schemars(description = "Search query.")]
     pub query: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Stream filter.")]
+    #[schemars(description = "Stream.")]
     pub stream: Option<LogStreamArgs>,
     #[serde(default)]
-    #[schemars(description = "Metric names filter.")]
+    #[schemars(description = "Metric names.")]
     pub metric_names: Option<Vec<String>>,
     #[serde(default)]
     #[schemars(description = "Opaque next_cursor.")]
     pub cursor: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Max items (def 20, max 100).")]
+    #[schemars(description = "Max (def 20, max 100).")]
     pub limit: Option<u32>,
     #[serde(default)]
-    #[schemars(description = "Peer exp IDs (2..=8 total).")]
+    #[schemars(description = "Peer IDs (2..=8).")]
     pub compare_exp_ids: Option<Vec<String>>,
     #[serde(default)]
-    #[schemars(description = "Rel tfevents/wandb paths (<=4).")]
+    #[schemars(description = "tfevents/wandb (<=4).")]
     pub external_runs: Option<Vec<String>>,
 }
 
@@ -405,7 +489,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let workspace_status_tool = Tool::new(
         TOOL_WORKSPACE_STATUS,
-        "Workspace health, counts, auditor, recent runs; include_runtime_env/artifacts_tree/repro_brief opt.",
+        "Workspace health/counts/auditor; opt include_runtime_env/artifacts/brief/gpu_live.",
         workspace_status_schema,
     )
     .with_annotations(
@@ -418,7 +502,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_submit_tool = Tool::new(
         TOOL_EXP_SUBMIT,
-        "Submit local/SSH run; wait_secs<=45 inline summary; optional guard.",
+        "Submit local/SSH run (wait_secs<=45, gpu_policy, guard).",
         exp_submit_schema,
     )
     .with_annotations(
@@ -431,7 +515,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let exp_control_tool = Tool::new(
         TOOL_EXP_CONTROL,
-        "Status/cancel/retry (wait_secs<=45), recover orphans.",
+        "Status/cancel/retry (wait_secs<=45), queue, recover.",
         exp_control_schema,
     )
     .with_annotations(
@@ -444,7 +528,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let log_and_metrics_tool = Tool::new(
         TOOL_LOG_AND_METRICS,
-        "Query logs/metrics/artifacts/compare (<=4KB); start with mode=\"summary\".",
+        "Logs/metrics/artifacts/compare (<=4KB); summary first.",
         log_and_metrics_schema,
     )
     .with_annotations(
@@ -538,7 +622,13 @@ mod tests {
         let action_prop = &exp_control.input_schema["properties"]["action"];
         assert_eq!(
             action_prop.get("enum"),
-            Some(&json!(["status", "cancel", "retry", "recover_orphans"]))
+            Some(&json!([
+                "status",
+                "cancel",
+                "retry",
+                "recover_orphans",
+                "queue"
+            ]))
         );
         assert!(action_prop.get("oneOf").is_none());
         let control_wait_prop = &exp_control.input_schema["properties"]["wait_secs"];
@@ -769,8 +859,35 @@ mod tests {
         assert!(!submit_required.contains(&json!("guard")));
         assert_eq!(submit_required.len(), 2);
 
+        let gpu_live_prop = &workspace_status_tool.input_schema["properties"]["include_gpu_live"];
+        let gpu_live_desc = gpu_live_prop
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("include_gpu_live missing description")?;
+        assert!(gpu_live_desc.len() <= 30);
+        assert!(
+            gpu_live_prop
+                .get("type")
+                .and_then(Value::as_array)
+                .is_some_and(|types| types.contains(&json!("boolean")))
+        );
+        let gpu_policy_prop = &exp_submit.input_schema["properties"]["gpu_policy"];
+        let gpu_policy_desc = gpu_policy_prop
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("gpu_policy missing description")?;
+        assert!(gpu_policy_desc.len() <= 30);
+        let gpu_policy_props = gpu_policy_prop
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or("gpu_policy missing inline properties")?;
+        assert_eq!(
+            gpu_policy_props["mode"].get("enum"),
+            Some(&json!(["auto", "none", "pin", "min_vram_mb"]))
+        );
+
         let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
-        assert_eq!(serialized.len(), 4921);
+        assert_eq!(serialized.len(), 4946);
         assert!(
             serialized.len() <= MAX_TOOLS_LIST_BYTES,
             "tools/list serialized bytes {} exceeded limit {}",
@@ -886,13 +1003,19 @@ mod tests {
         assert_eq!(ws_brief_input.include_runtime_env, None);
         assert_eq!(ws_brief_input.include_artifacts_tree, None);
 
+        let ws_gpu: WorkspaceStatusArgs =
+            serde_json::from_value(json!({ "include_gpu_live": true }))?;
+        assert_eq!(ws_gpu.include_gpu_live, Some(true));
+        let ws_gpu_input = WorkspaceStatusInput::from(ws_gpu);
+        assert_eq!(ws_gpu_input.include_gpu_live, Some(true));
+
         let submit_capture: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "capture",
             "command": ["python", "train.py"],
             "capture_artifacts": { "globs": ["*.pt", "**/*.json"], "max_entries": 32 }
         }))?;
         assert!(submit_capture.capture_artifacts.is_some());
-        let capture_input = ExpSubmitInput::from(submit_capture);
+        let capture_input = ExpSubmitInput::try_from(submit_capture)?;
         capture_input.validate()?;
         let spec = capture_input
             .capture_artifacts
@@ -906,7 +1029,7 @@ mod tests {
             "command": ["python", "train.py"],
             "capture_artifacts": {}
         }))?;
-        let default_capture_input = ExpSubmitInput::from(submit_capture_default);
+        let default_capture_input = ExpSubmitInput::try_from(submit_capture_default)?;
         let default_spec = default_capture_input
             .capture_artifacts
             .as_ref()
@@ -914,7 +1037,7 @@ mod tests {
         assert!(default_spec.globs.is_empty());
         assert_eq!(default_spec.max_entries, None);
 
-        let invalid_capture_input = ExpSubmitInput::from(ExpSubmitArgs {
+        let invalid_capture_input = ExpSubmitInput::try_from(ExpSubmitArgs {
             name: "bad_capture".to_owned(),
             command: vec!["python".to_owned(), "train.py".to_owned()],
             cwd_rel: None,
@@ -929,9 +1052,10 @@ mod tests {
                 max_entries: None,
             }),
             guard: None,
-        });
+            gpu_policy: None,
+        })?;
         assert!(invalid_capture_input.validate().is_err());
-        let invalid_capture_zero = ExpSubmitInput::from(ExpSubmitArgs {
+        let invalid_capture_zero = ExpSubmitInput::try_from(ExpSubmitArgs {
             name: "bad_capture_zero".to_owned(),
             command: vec!["python".to_owned(), "train.py".to_owned()],
             cwd_rel: None,
@@ -946,8 +1070,49 @@ mod tests {
                 max_entries: Some(0),
             }),
             guard: None,
-        });
+            gpu_policy: None,
+        })?;
         assert!(invalid_capture_zero.validate().is_err());
+
+        let submit_gpu_auto: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "gpu_auto",
+            "command": ["python", "train.py"],
+            "gpu_policy": { "mode": "auto" }
+        }))?;
+        assert_eq!(
+            ExpSubmitInput::try_from(submit_gpu_auto)?.gpu_policy,
+            Some(GpuPolicy::Auto)
+        );
+        let submit_gpu_pin: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "gpu_pin",
+            "command": ["python", "train.py"],
+            "gpu_policy": { "mode": "pin", "index": 1 }
+        }))?;
+        assert_eq!(
+            ExpSubmitInput::try_from(submit_gpu_pin)?.gpu_policy,
+            Some(GpuPolicy::Pin { index: 1 })
+        );
+        let submit_gpu_vram: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "gpu_vram",
+            "command": ["python", "train.py"],
+            "gpu_policy": { "mode": "min_vram_mb", "mb": 8192 }
+        }))?;
+        assert_eq!(
+            ExpSubmitInput::try_from(submit_gpu_vram)?.gpu_policy,
+            Some(GpuPolicy::MinVramMb { mb: 8192 })
+        );
+        let submit_gpu_bad_pin: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "gpu_bad_pin",
+            "command": ["python", "train.py"],
+            "gpu_policy": { "mode": "pin" }
+        }))?;
+        assert!(ExpSubmitInput::try_from(submit_gpu_bad_pin).is_err());
+        let submit_gpu_bad_vram: ExpSubmitArgs = serde_json::from_value(json!({
+            "name": "gpu_bad_vram",
+            "command": ["python", "train.py"],
+            "gpu_policy": { "mode": "min_vram_mb", "mb": 0 }
+        }))?;
+        assert!(ExpSubmitInput::try_from(submit_gpu_bad_vram).is_err());
 
         let submit_default_target: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "t",
@@ -958,10 +1123,11 @@ mod tests {
             ExecTargetSpecArgs::Local
         ));
         assert_eq!(submit_default_target.wait_secs, None);
-        let default_input = ExpSubmitInput::from(submit_default_target);
+        let default_input = ExpSubmitInput::try_from(submit_default_target)?;
         assert!(matches!(default_input.target, ExecTargetSpec::Local));
         assert_eq!(default_input.wait_secs, None);
         assert!(default_input.capture_artifacts.is_none());
+        assert!(default_input.gpu_policy.is_none());
 
         let submit: ExpSubmitArgs = serde_json::from_value(json!({
             "name": "train",
@@ -973,7 +1139,7 @@ mod tests {
             ExecTargetSpecArgs::Ssh { ref profile } if profile == "gpu0"
         ));
         assert_eq!(submit.wait_secs, None);
-        let ssh_input = ExpSubmitInput::from(submit);
+        let ssh_input = ExpSubmitInput::try_from(submit)?;
         assert!(matches!(
             ssh_input.target,
             ExecTargetSpec::Ssh { ref profile } if profile == "gpu0"
@@ -988,7 +1154,7 @@ mod tests {
         }))?;
         assert!(matches!(submit_with_wait.target, ExecTargetSpecArgs::Local));
         assert_eq!(submit_with_wait.wait_secs, Some(15));
-        let local_input = ExpSubmitInput::from(submit_with_wait);
+        let local_input = ExpSubmitInput::try_from(submit_with_wait)?;
         assert!(matches!(local_input.target, ExecTargetSpec::Local));
         assert_eq!(local_input.wait_secs, Some(15));
         assert!(local_input.guard.is_none());
@@ -1002,7 +1168,7 @@ mod tests {
                 "threshold": 0.25
             }
         }))?;
-        let guard_input = ExpSubmitInput::from(submit_with_guard);
+        let guard_input = ExpSubmitInput::try_from(submit_with_guard)?;
         guard_input.validate()?;
         let guard = guard_input.guard.ok_or("missing converted guard")?;
         assert_eq!(guard.target_metric, "total_loss");
@@ -1024,7 +1190,7 @@ mod tests {
                 "nan_patience": 3
             }
         }))?;
-        let custom_input = ExpSubmitInput::from(submit_custom_guard);
+        let custom_input = ExpSubmitInput::try_from(submit_custom_guard)?;
         custom_input.validate()?;
         let custom_guard = custom_input.guard.ok_or("missing custom guard")?;
         assert_eq!(custom_guard.goal, GuardGoal::Max);
@@ -1051,7 +1217,21 @@ mod tests {
                 "threshold": 0.1
             }
         }))?;
-        assert!(ExpSubmitInput::from(invalid_guard_args).validate().is_err());
+        assert!(
+            ExpSubmitInput::try_from(invalid_guard_args)?
+                .validate()
+                .is_err()
+        );
+
+        let control_queue: ExpControlArgs = serde_json::from_value(json!({
+            "action": "queue"
+        }))?;
+        assert!(matches!(control_queue.action, ControlActionArgs::Queue));
+        assert_eq!(control_queue.exp_id, None);
+        assert_eq!(
+            ExpControlInput::try_from(control_queue)?.action,
+            ControlAction::Queue
+        );
 
         let control: ExpControlArgs = serde_json::from_value(json!({
             "action": "recover_orphans"

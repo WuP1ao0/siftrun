@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -14,13 +14,14 @@ use siftrun_core::{
     DEFAULT_RECENT_LIMIT, EarlyStopGuard, ExecRequest, ExecTargetKind, ExecTargetSpec,
     ExecTermination, ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId,
     ExperimentRecord, ExperimentStatus, ExperimentStore, ExternalRunReader, ExtractedMetric,
-    GuardTrigger, GuardVerdict, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogLineView,
-    LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES, MAX_ID_LEN,
-    MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment,
-    NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS,
-    StatusTransition, TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput,
-    encode_seq_cursor, truncate_utf8_bytes, validate_env_map, validate_experiment_name,
-    validate_relative_path, validate_timeout_secs, validate_wait_secs,
+    GpuInventory, GpuLeaseView, GpuPolicy, GpuProbe, GuardTrigger, GuardVerdict, LogAndMetricsData,
+    LogAndMetricsInput, LogChunkRecord, LogLineView, LogProcessor, LogQueryMode, LogStream,
+    LogStreamSink, MAX_ENVELOPE_BYTES, MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT,
+    MetricPointView, MetricQuery, NewExperiment, NewLogChunk, PaperAuditor, QueueSnapshot,
+    RequestId, ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS, StatusTransition,
+    TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, encode_seq_cursor,
+    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
+    validate_timeout_secs, validate_wait_secs,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
@@ -30,6 +31,15 @@ use crate::compare::{CompareExecutionContext, build_compare_data, maybe_persist_
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
+use crate::gpu_lease::{GpuLeaseAcquisition, GpuLeaseManager, inject_gpu_env};
+use crate::gpu_queue::{
+    GpuLeaseHistoryCache, GpuLeaseHold, GpuLiveCache, NoopGpuProbe, QUEUE_WAIT_POLL_MS,
+    QUEUED_GPU_NEXT_HINT, acquire_lease_blocking, build_queued_run_views,
+    cancel_queued_rejected_experiment, check_policy_impossible_for_inventory,
+    format_degraded_gpu_hint, is_experiment_terminal_or_missing, list_active_leases_blocking,
+    list_queued_records_lossy, load_optional_gpu_policy, persist_experiment_gpu_policy,
+    probe_gpu_fresh, release_lease_blocking, validate_gpu_env_conflicts,
+};
 use crate::guard_driver::{
     GuardVerdictCache, StreamingGuardEvaluator, guard_trigger_reason, is_unsupported_store_error,
     reconstruct_guard_verdict_from_store,
@@ -197,6 +207,45 @@ impl Drop for ActiveTaskCleanup {
         drop(guard);
         self.finished.store(true, Ordering::Release);
         self.done.notify_waiters();
+    }
+}
+
+struct AdmittingGuard {
+    exp_id: ExperimentId,
+    admitting: Arc<Mutex<HashSet<ExperimentId>>>,
+    released: bool,
+}
+
+impl AdmittingGuard {
+    fn new(admitting: Arc<Mutex<HashSet<ExperimentId>>>, exp_id: ExperimentId) -> Self {
+        {
+            let mut guard = lock_unpoisoned(&admitting);
+            guard.insert(exp_id.clone());
+        }
+        Self {
+            exp_id,
+            admitting,
+            released: false,
+        }
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut guard = lock_unpoisoned(&self.admitting);
+        guard.remove(&self.exp_id);
+    }
+}
+
+impl Drop for AdmittingGuard {
+    fn drop(&mut self) {
+        self.release_inner();
     }
 }
 
@@ -595,15 +644,692 @@ where
     map
 }
 
+enum LocalGpuAdmission {
+    Started {
+        status: ExperimentStatus,
+        lease: Option<GpuLeaseView>,
+        degraded_gpu_reason: Option<String>,
+    },
+    Queued {
+        queue_position: Option<u32>,
+    },
+}
+
+struct SpawnTaskParams {
+    record: ExperimentRecord,
+    executor: Arc<dyn CommandExecutor>,
+    spawn_env: BTreeMap<String, String>,
+    already_running: bool,
+    gpu_lease: Option<GpuLeaseView>,
+    pending_capture_spec: Option<Option<CaptureArtifactsSpec>>,
+    guard: Option<EarlyStopGuard>,
+}
+
+#[derive(Clone)]
+struct QueueExecutionCore {
+    store: Arc<dyn ExperimentStore>,
+    executors: Arc<HashMap<ExecTargetKind, Arc<dyn CommandExecutor>>>,
+    log_processor: Arc<dyn LogProcessor>,
+    clock: Arc<dyn Clock>,
+    config: Arc<WorkerConfig>,
+    active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
+    admitting_experiments: Arc<Mutex<HashSet<ExperimentId>>>,
+    artifact_captures: Arc<Mutex<HashMap<ExperimentId, PendingArtifactCapture>>>,
+    artifact_deltas: Arc<Mutex<ArtifactDeltaCache>>,
+    guard_verdicts: Arc<Mutex<GuardVerdictCache>>,
+    gpu_probe: Arc<dyn GpuProbe>,
+    gpu_lease_manager: Arc<GpuLeaseManager>,
+    queue_promote_lock: Arc<tokio::sync::Mutex<()>>,
+    active_leases: Arc<Mutex<HashMap<ExperimentId, GpuLeaseView>>>,
+    lease_history: Arc<Mutex<GpuLeaseHistoryCache>>,
+    queued_capture_specs: Arc<Mutex<HashMap<ExperimentId, CaptureArtifactsSpec>>>,
+    queue_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl QueueExecutionCore {
+    fn executor_for_target(
+        &self,
+        target: &ExecTargetSpec,
+    ) -> Result<Arc<dyn CommandExecutor>, CoreError> {
+        let kind = target.kind();
+        self.executors.get(&kind).cloned().ok_or_else(|| {
+            CoreError::InvalidInput(format!("no command executor registered for target: {kind}"))
+        })
+    }
+
+    fn list_unspawned_queued_records(&self) -> Result<Vec<ExperimentRecord>, CoreError> {
+        let queued = list_queued_records_lossy(&self.store, &self.config.workspace.workspace_id)?;
+        let active_guard = lock_unpoisoned(&self.active_tasks);
+        let admitting_guard = lock_unpoisoned(&self.admitting_experiments);
+        Ok(queued
+            .into_iter()
+            .filter(|rec| {
+                !active_guard.contains_key(&rec.exp_id) && !admitting_guard.contains(&rec.exp_id)
+            })
+            .collect())
+    }
+
+    fn queue_position_for(&self, exp_id: &ExperimentId) -> Result<Option<u32>, CoreError> {
+        let queued = self.list_unspawned_queued_records()?;
+        Ok(queued
+            .iter()
+            .position(|rec| rec.exp_id == *exp_id)
+            .and_then(|idx| u32::try_from(idx.saturating_add(1)).ok()))
+    }
+
+    fn record_acquired_lease(&self, lease: &GpuLeaseView) {
+        {
+            let mut active = lock_unpoisoned(&self.active_leases);
+            active.insert(lease.exp_id.clone(), lease.clone());
+        }
+        {
+            let mut history = lock_unpoisoned(&self.lease_history);
+            history.insert(lease.exp_id.clone(), lease.clone());
+        }
+    }
+
+    fn recorded_lease_for(&self, exp_id: &ExperimentId) -> Option<GpuLeaseView> {
+        {
+            let active = lock_unpoisoned(&self.active_leases);
+            if let Some(lease) = active.get(exp_id) {
+                return Some(lease.clone());
+            }
+        }
+        let history = lock_unpoisoned(&self.lease_history);
+        history.get(exp_id).cloned()
+    }
+
+    async fn active_or_disk_lease_for(&self, exp_id: &ExperimentId) -> Option<GpuLeaseView> {
+        {
+            let active = lock_unpoisoned(&self.active_leases);
+            if let Some(lease) = active.get(exp_id) {
+                return Some(lease.clone());
+            }
+        }
+        let leases = list_active_leases_blocking(
+            &self.gpu_lease_manager,
+            &self.store,
+            self.clock.now_epoch_ms(),
+        )
+        .await
+        .ok()?;
+        leases.into_iter().find(|lease| lease.exp_id == *exp_id)
+    }
+
+    async fn promote_candidates_with_inventory(
+        &self,
+        candidates: &[ExperimentRecord],
+        inventory: &GpuInventory,
+    ) -> Vec<ExperimentId> {
+        let mut promoted = Vec::new();
+        for rec in candidates {
+            if !matches!(rec.target, ExecTargetSpec::Local) {
+                continue;
+            }
+            let already_active = {
+                let guard = lock_unpoisoned(&self.active_tasks);
+                guard.contains_key(&rec.exp_id)
+            };
+            let is_admitting = {
+                let guard = lock_unpoisoned(&self.admitting_experiments);
+                guard.contains(&rec.exp_id)
+            };
+            if already_active || is_admitting {
+                continue;
+            }
+            let latest = match self.store.get_experiment(&rec.exp_id) {
+                Ok(Some(latest)) => latest,
+                Ok(None) | Err(_) => continue,
+            };
+            if latest.status != ExperimentStatus::Queued {
+                continue;
+            }
+            let policy = load_optional_gpu_policy(&self.store, &latest.exp_id)
+                .ok()
+                .flatten()
+                .unwrap_or(GpuPolicy::Auto);
+            let guard = match load_optional_experiment_guard(&self.store, &latest.exp_id) {
+                Ok(guard) => guard,
+                Err(_) => continue,
+            };
+            let Ok(executor) = self.executor_for_target(&latest.target) else {
+                continue;
+            };
+            let pending_spec = {
+                let mut guard = lock_unpoisoned(&self.queued_capture_specs);
+                guard.remove(&latest.exp_id)
+            };
+
+            if policy == GpuPolicy::None {
+                let start_transition = StatusTransition {
+                    exp_id: latest.exp_id.clone(),
+                    expected_from: ExperimentStatus::Queued,
+                    to_status: ExperimentStatus::Running,
+                    reason: "execution_started".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms: self.clock.now_epoch_ms(),
+                };
+                if let Ok(running) = self.store.transition_status(&start_transition) {
+                    let spawn_env = running.env.clone();
+                    self.spawn_experiment_task_inner(SpawnTaskParams {
+                        record: running,
+                        executor,
+                        spawn_env,
+                        already_running: true,
+                        gpu_lease: None,
+                        pending_capture_spec: Some(pending_spec),
+                        guard,
+                    });
+                    promoted.push(latest.exp_id);
+                }
+                continue;
+            }
+
+            let acquisition = match acquire_lease_blocking(
+                &self.gpu_lease_manager,
+                &self.store,
+                policy,
+                inventory.clone(),
+                latest.exp_id.clone(),
+                std::process::id(),
+                self.clock.now_epoch_ms(),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    if let Some(spec) = pending_spec {
+                        let mut guard = lock_unpoisoned(&self.queued_capture_specs);
+                        guard.insert(latest.exp_id.clone(), spec);
+                    }
+                    continue;
+                }
+            };
+
+            match acquisition {
+                GpuLeaseAcquisition::Acquired(lease) => {
+                    let mut spawn_env = latest.env.clone();
+                    if inject_gpu_env(&mut spawn_env, &policy, Some(lease.gpu_index)).is_err() {
+                        release_lease_blocking(
+                            &self.gpu_lease_manager,
+                            lease.exp_id.clone(),
+                            lease.gpu_uuid.clone(),
+                        )
+                        .await;
+                        let _ = self.store.transition_status(&StatusTransition {
+                            exp_id: latest.exp_id.clone(),
+                            expected_from: ExperimentStatus::Queued,
+                            to_status: ExperimentStatus::Failed,
+                            reason: "gpu.env_conflict".to_owned(),
+                            exit_code: None,
+                            os_pid: None,
+                            now_ms: self.clock.now_epoch_ms(),
+                        });
+                        continue;
+                    }
+                    let start_transition = StatusTransition {
+                        exp_id: latest.exp_id.clone(),
+                        expected_from: ExperimentStatus::Queued,
+                        to_status: ExperimentStatus::Running,
+                        reason: "execution_started".to_owned(),
+                        exit_code: None,
+                        os_pid: None,
+                        now_ms: self.clock.now_epoch_ms(),
+                    };
+                    match self.store.transition_status(&start_transition) {
+                        Ok(running) => {
+                            self.record_acquired_lease(&lease);
+                            self.spawn_experiment_task_inner(SpawnTaskParams {
+                                record: running,
+                                executor,
+                                spawn_env,
+                                already_running: true,
+                                gpu_lease: Some(lease),
+                                pending_capture_spec: Some(pending_spec),
+                                guard,
+                            });
+                            promoted.push(latest.exp_id);
+                        }
+                        Err(_) => {
+                            release_lease_blocking(
+                                &self.gpu_lease_manager,
+                                lease.exp_id.clone(),
+                                lease.gpu_uuid.clone(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                GpuLeaseAcquisition::Busy => {
+                    if let Some(spec) = pending_spec {
+                        let mut guard = lock_unpoisoned(&self.queued_capture_specs);
+                        guard.insert(latest.exp_id.clone(), spec);
+                    }
+                }
+                GpuLeaseAcquisition::DegradedNoGpu { .. } | GpuLeaseAcquisition::NotRequested => {
+                    let start_transition = StatusTransition {
+                        exp_id: latest.exp_id.clone(),
+                        expected_from: ExperimentStatus::Queued,
+                        to_status: ExperimentStatus::Running,
+                        reason: "execution_started".to_owned(),
+                        exit_code: None,
+                        os_pid: None,
+                        now_ms: self.clock.now_epoch_ms(),
+                    };
+                    if let Ok(running) = self.store.transition_status(&start_transition) {
+                        let spawn_env = running.env.clone();
+                        self.spawn_experiment_task_inner(SpawnTaskParams {
+                            record: running,
+                            executor,
+                            spawn_env,
+                            already_running: true,
+                            gpu_lease: None,
+                            pending_capture_spec: Some(pending_spec),
+                            guard,
+                        });
+                        promoted.push(latest.exp_id);
+                    }
+                }
+                GpuLeaseAcquisition::InsufficientVram { .. } => {
+                    cancel_queued_rejected_experiment(
+                        &self.store,
+                        &latest.exp_id,
+                        "gpu.insufficient_vram",
+                        self.clock.now_epoch_ms(),
+                    );
+                }
+            }
+        }
+        promoted
+    }
+
+    async fn promote_queue_once(&self) -> Result<Vec<ExperimentId>, CoreError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let _guard = self.queue_promote_lock.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let candidates: Vec<ExperimentRecord> = self
+            .list_unspawned_queued_records()?
+            .into_iter()
+            .filter(|rec| matches!(rec.target, ExecTargetSpec::Local))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inventory = probe_gpu_fresh(&self.gpu_probe).await;
+        let promoted = self
+            .promote_candidates_with_inventory(&candidates, &inventory)
+            .await;
+        if !promoted.is_empty() {
+            self.queue_notify.notify_waiters();
+        }
+        Ok(promoted)
+    }
+
+    fn spawn_experiment_task_inner(&self, params: SpawnTaskParams) {
+        let SpawnTaskParams {
+            record,
+            executor,
+            spawn_env,
+            already_running,
+            gpu_lease,
+            pending_capture_spec,
+            guard,
+        } = params;
+        let cancel_token = CancelToken::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let entry = ActiveTaskEntry {
+            cancel_token: cancel_token.clone(),
+            finished: Arc::clone(&finished),
+            done: Arc::clone(&done),
+        };
+        {
+            let mut guard = lock_unpoisoned(&self.active_tasks);
+            guard.insert(record.exp_id.clone(), entry);
+        }
+
+        let core = self.clone();
+
+        tokio::spawn(async move {
+            let _cleanup = ActiveTaskCleanup {
+                exp_id: record.exp_id.clone(),
+                active_tasks: Arc::clone(&core.active_tasks),
+                finished,
+                done,
+            };
+            let mut lease_hold = gpu_lease.map(|lease| {
+                GpuLeaseHold::new(
+                    Arc::clone(&core.gpu_lease_manager),
+                    Arc::clone(&core.clock),
+                    Arc::clone(&core.active_leases),
+                    lease,
+                )
+            });
+            let had_gpu_lease = lease_hold.is_some();
+
+            if cancel_token.is_cancelled() {
+                let now_ms = core.clock.now_epoch_ms();
+                finalize_artifact_capture(
+                    &core.store,
+                    &core.config.workspace_root,
+                    &core.artifact_captures,
+                    &core.artifact_deltas,
+                    &record.exp_id,
+                    now_ms,
+                )
+                .await;
+                let expected_from = if already_running {
+                    ExperimentStatus::Running
+                } else {
+                    ExperimentStatus::Queued
+                };
+                let _ = core.store.transition_status(&StatusTransition {
+                    exp_id: record.exp_id.clone(),
+                    expected_from,
+                    to_status: ExperimentStatus::Cancelled,
+                    reason: "cancelled_before_start".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms,
+                });
+                if let Some(hold) = lease_hold.as_mut() {
+                    hold.release_async().await;
+                }
+                if had_gpu_lease {
+                    core.queue_notify.notify_waiters();
+                    if !core.shutting_down.load(Ordering::Acquire) {
+                        let _ = core.promote_queue_once().await;
+                    }
+                }
+                return;
+            }
+
+            if !already_running {
+                let start_transition = StatusTransition {
+                    exp_id: record.exp_id.clone(),
+                    expected_from: ExperimentStatus::Queued,
+                    to_status: ExperimentStatus::Running,
+                    reason: "execution_started".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms: core.clock.now_epoch_ms(),
+                };
+                if core.store.transition_status(&start_transition).is_err() {
+                    {
+                        let mut guard = lock_unpoisoned(&core.artifact_captures);
+                        guard.remove(&record.exp_id);
+                    }
+                    if let Some(hold) = lease_hold.as_mut() {
+                        hold.release_async().await;
+                    }
+                    if had_gpu_lease {
+                        core.queue_notify.notify_waiters();
+                        if !core.shutting_down.load(Ordering::Acquire) {
+                            let _ = core.promote_queue_once().await;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            if let Some(requested_spec) = pending_capture_spec {
+                prepare_artifact_capture_into(
+                    &core.config.workspace_root,
+                    &core.artifact_captures,
+                    &record.exp_id,
+                    &record.command,
+                    &record.target,
+                    requested_spec.as_ref(),
+                )
+                .await;
+            }
+
+            let (artifact_ref, raw_log_path) =
+                build_raw_log_artifact_paths(&core.config, &record.exp_id);
+            let streaming_sink = Arc::new(StreamingLogSink::new(StreamingLogSinkInit {
+                exp_id: record.exp_id.clone(),
+                store: Arc::clone(&core.store),
+                log_processor: Arc::clone(&core.log_processor),
+                clock: Arc::clone(&core.clock),
+                artifact_ref,
+                raw_log_path,
+                framing: StreamFramingConfig {
+                    flush_bytes: core.config.stream_flush_bytes,
+                    flush_interval_ms: core.config.stream_flush_interval_ms,
+                    max_raw_artifact_bytes: core.config.max_raw_artifact_bytes,
+                },
+                cancel_token: cancel_token.clone(),
+                guard,
+            }));
+            let sink: Arc<dyn LogStreamSink> =
+                Arc::clone(&streaming_sink) as Arc<dyn LogStreamSink>;
+
+            let exec_request = ExecRequest {
+                exp_id: record.exp_id.clone(),
+                workspace_root: core.config.workspace_root.clone(),
+                cwd_rel: record.cwd_rel.clone(),
+                command: record.command.clone(),
+                env: spawn_env,
+                target: record.target.clone(),
+                timeout_secs: record.timeout_secs,
+            };
+
+            let flush_ticker = FlushTickerGuard::spawn(
+                Arc::clone(&streaming_sink),
+                core.config.stream_flush_interval_ms,
+            );
+
+            let outcome = executor
+                .execute(&exec_request, cancel_token.clone(), sink)
+                .await;
+
+            flush_ticker.stop().await;
+            match &outcome {
+                Err(CoreError::ExecutionTimeout { timeout_secs }) => {
+                    let diag = format!(
+                        "[siftrun] execution_timeout: exceeded timeout_secs={timeout_secs}\n"
+                    );
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                Err(err) if !cancel_token.is_cancelled() => {
+                    let diag = format!(
+                        "[siftrun] execution_error: {}\n",
+                        truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN)
+                    );
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                Ok(exec_outcome) if exec_outcome.termination == ExecTermination::TimedOut => {
+                    let diag = format!(
+                        "[siftrun] execution_timeout: exceeded timeout_secs={}\n",
+                        record.timeout_secs
+                    );
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                Ok(exec_outcome)
+                    if exec_outcome.termination == ExecTermination::Completed
+                        && exec_outcome.exit_code != Some(0)
+                        && !cancel_token.is_cancelled()
+                        && !streaming_sink.had_output() =>
+                {
+                    let diag = match (
+                        exec_outcome.exit_code,
+                        describe_silent_exit_hint(exec_outcome.exit_code),
+                    ) {
+                        (Some(code), Some(hint)) => format!(
+                            "[siftrun] process exited silently with exit_code={code} ({hint}; no stdout/stderr output)\n"
+                        ),
+                        (code, _) => {
+                            let code_label =
+                                code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                            format!(
+                                "[siftrun] process exited silently with exit_code={code_label} (no stdout/stderr output)\n"
+                            )
+                        }
+                    };
+                    streaming_sink.emit_diagnostic_stderr(&diag);
+                }
+                _ => {}
+            }
+            streaming_sink.finish();
+
+            let triggered_verdict = streaming_sink.guard_verdict();
+            let (to_status, reason, exit_code, os_pid) =
+                if let Some(ref verdict) = triggered_verdict {
+                    let (observed_exit_code, observed_os_pid) = match &outcome {
+                        Ok(exec_outcome) => (exec_outcome.exit_code, exec_outcome.os_pid),
+                        Err(_) => (None, None),
+                    };
+                    match verdict.trigger {
+                        GuardTrigger::TargetReached => (
+                            ExperimentStatus::Succeeded,
+                            guard_trigger_reason(verdict.trigger).to_owned(),
+                            observed_exit_code.or(Some(0)),
+                            observed_os_pid,
+                        ),
+                        GuardTrigger::NonFinite | GuardTrigger::Plateau => (
+                            ExperimentStatus::Cancelled,
+                            guard_trigger_reason(verdict.trigger).to_owned(),
+                            observed_exit_code,
+                            observed_os_pid,
+                        ),
+                    }
+                } else {
+                    match outcome {
+                        Ok(exec_outcome) => match exec_outcome.termination {
+                            ExecTermination::Cancelled => (
+                                ExperimentStatus::Cancelled,
+                                "cancelled".to_owned(),
+                                exec_outcome.exit_code,
+                                exec_outcome.os_pid,
+                            ),
+                            ExecTermination::TimedOut => (
+                                ExperimentStatus::TimedOut,
+                                "execution_timeout".to_owned(),
+                                exec_outcome.exit_code,
+                                exec_outcome.os_pid,
+                            ),
+                            ExecTermination::Completed => {
+                                if cancel_token.is_cancelled() {
+                                    (
+                                        ExperimentStatus::Cancelled,
+                                        "cancelled".to_owned(),
+                                        exec_outcome.exit_code,
+                                        exec_outcome.os_pid,
+                                    )
+                                } else if exec_outcome.exit_code == Some(0) {
+                                    (
+                                        ExperimentStatus::Succeeded,
+                                        "completed_zero_exit".to_owned(),
+                                        exec_outcome.exit_code,
+                                        exec_outcome.os_pid,
+                                    )
+                                } else {
+                                    let code_label = exec_outcome
+                                        .exit_code
+                                        .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                                    (
+                                        ExperimentStatus::Failed,
+                                        format!("non_zero_exit:{code_label}"),
+                                        exec_outcome.exit_code,
+                                        exec_outcome.os_pid,
+                                    )
+                                }
+                            }
+                        },
+                        Err(CoreError::ExecutionTimeout { timeout_secs }) => (
+                            ExperimentStatus::TimedOut,
+                            format!("execution_timeout:{timeout_secs}s"),
+                            None,
+                            None,
+                        ),
+                        Err(err) => {
+                            if cancel_token.is_cancelled() {
+                                (
+                                    ExperimentStatus::Cancelled,
+                                    "cancelled".to_owned(),
+                                    None,
+                                    None,
+                                )
+                            } else {
+                                (
+                                    ExperimentStatus::Failed,
+                                    truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN),
+                                    None,
+                                    None,
+                                )
+                            }
+                        }
+                    }
+                };
+
+            let now_ms = core.clock.now_epoch_ms();
+            finalize_artifact_capture(
+                &core.store,
+                &core.config.workspace_root,
+                &core.artifact_captures,
+                &core.artifact_deltas,
+                &record.exp_id,
+                now_ms,
+            )
+            .await;
+            match core.store.transition_status(&StatusTransition {
+                exp_id: record.exp_id.clone(),
+                expected_from: ExperimentStatus::Running,
+                to_status,
+                reason,
+                exit_code,
+                os_pid,
+                now_ms,
+            }) {
+                Ok(_) => {
+                    if let Some(verdict) = triggered_verdict {
+                        let mut cache = lock_unpoisoned(&core.guard_verdicts);
+                        cache.insert(record.exp_id.clone(), verdict);
+                    }
+                }
+                Err(CoreError::InvalidStateTransition { .. }) => {
+                    let _ = core.store.get_experiment(&record.exp_id);
+                }
+                Err(_) => {}
+            }
+            if let Some(hold) = lease_hold.as_mut() {
+                hold.release_async().await;
+            }
+            if had_gpu_lease {
+                core.queue_notify.notify_waiters();
+                if !core.shutting_down.load(Ordering::Acquire) {
+                    let _ = core.promote_queue_once().await;
+                }
+            }
+        });
+    }
+}
+
 pub struct WorkerRuntime {
     store: Arc<dyn ExperimentStore>,
-    executors: HashMap<ExecTargetKind, Arc<dyn CommandExecutor>>,
+    executors: Arc<HashMap<ExecTargetKind, Arc<dyn CommandExecutor>>>,
     log_processor: Arc<dyn LogProcessor>,
     auditor: Arc<dyn PaperAuditor>,
     clock: Arc<dyn Clock>,
-    config: WorkerConfig,
+    config: Arc<WorkerConfig>,
     external_run_reader: Option<Arc<dyn ExternalRunReader>>,
+    gpu_probe: Arc<dyn GpuProbe>,
+    gpu_live_cache: GpuLiveCache,
+    gpu_lease_manager: Arc<GpuLeaseManager>,
+    queue_promote_lock: Arc<tokio::sync::Mutex<()>>,
+    active_leases: Arc<Mutex<HashMap<ExperimentId, GpuLeaseView>>>,
+    lease_history: Arc<Mutex<GpuLeaseHistoryCache>>,
+    queued_capture_specs: Arc<Mutex<HashMap<ExperimentId, CaptureArtifactsSpec>>>,
+    queue_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
     active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
+    admitting_experiments: Arc<Mutex<HashSet<ExperimentId>>>,
     id_counter: AtomicU64,
     audit_cache: Mutex<Option<CachedWorkspaceAudit>>,
     audit_inflight: tokio::sync::Mutex<()>,
@@ -633,15 +1359,26 @@ impl WorkerRuntime {
             updated_at_ms: now_ms,
         };
         store.ensure_workspace(&workspace_record)?;
+        let gpu_lease_manager = Arc::new(GpuLeaseManager::new(&config.workspace_root));
         Ok(Self {
             store,
-            executors,
+            executors: Arc::new(executors),
             log_processor,
             auditor,
             clock,
-            config,
+            config: Arc::new(config),
             external_run_reader: None,
+            gpu_probe: Arc::new(NoopGpuProbe),
+            gpu_live_cache: GpuLiveCache::new(),
+            gpu_lease_manager,
+            queue_promote_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_leases: Arc::new(Mutex::new(HashMap::new())),
+            lease_history: Arc::new(Mutex::new(GpuLeaseHistoryCache::new())),
+            queued_capture_specs: Arc::new(Mutex::new(HashMap::new())),
+            queue_notify: Arc::new(Notify::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            admitting_experiments: Arc::new(Mutex::new(HashSet::new())),
             id_counter: AtomicU64::new(1),
             audit_cache: Mutex::new(None),
             audit_inflight: tokio::sync::Mutex::new(()),
@@ -658,17 +1395,56 @@ impl WorkerRuntime {
         self
     }
 
+    pub fn with_gpu_probe(mut self, probe: Arc<dyn GpuProbe>) -> Self {
+        self.gpu_probe = probe;
+        self
+    }
+
+    pub async fn promote_queue_once(&self) -> Result<Vec<ExperimentId>, CoreError> {
+        self.execution_core().promote_queue_once().await
+    }
+
+    fn execution_core(&self) -> QueueExecutionCore {
+        QueueExecutionCore {
+            store: Arc::clone(&self.store),
+            executors: Arc::clone(&self.executors),
+            log_processor: Arc::clone(&self.log_processor),
+            clock: Arc::clone(&self.clock),
+            config: Arc::clone(&self.config),
+            active_tasks: Arc::clone(&self.active_tasks),
+            admitting_experiments: Arc::clone(&self.admitting_experiments),
+            artifact_captures: Arc::clone(&self.artifact_captures),
+            artifact_deltas: Arc::clone(&self.artifact_deltas),
+            guard_verdicts: Arc::clone(&self.guard_verdicts),
+            gpu_probe: Arc::clone(&self.gpu_probe),
+            gpu_lease_manager: Arc::clone(&self.gpu_lease_manager),
+            queue_promote_lock: Arc::clone(&self.queue_promote_lock),
+            active_leases: Arc::clone(&self.active_leases),
+            lease_history: Arc::clone(&self.lease_history),
+            queued_capture_specs: Arc::clone(&self.queued_capture_specs),
+            queue_notify: Arc::clone(&self.queue_notify),
+            shutting_down: Arc::clone(&self.shutting_down),
+        }
+    }
+
     pub fn config(&self) -> &WorkerConfig {
-        &self.config
+        self.config.as_ref()
     }
 
     pub fn recover_orphans(&self) -> Result<Vec<ExperimentId>, CoreError> {
-        self.store.mark_stale_running_as_orphaned(
+        let now_ms = self.clock.now_epoch_ms();
+        let recovered = self.store.mark_stale_running_as_orphaned(
             &self.config.workspace.workspace_id,
             None,
             "startup_orphan_recovery",
-            self.clock.now_epoch_ms(),
-        )
+            now_ms,
+        )?;
+        let _ = self
+            .gpu_lease_manager
+            .list_active_leases(now_ms, |other_id| {
+                is_experiment_terminal_or_missing(self.store.as_ref(), other_id)
+            });
+        Ok(recovered)
     }
 
     pub async fn wait_for_experiment(
@@ -702,12 +1478,47 @@ impl WorkerRuntime {
         wait_dur: Duration,
     ) -> Result<ExperimentRecord, CoreError> {
         if !wait_dur.is_zero() {
-            let maybe_entry = {
-                let guard = lock_unpoisoned(&self.active_tasks);
-                guard.get(exp_id).cloned()
-            };
-            if let Some(entry) = maybe_entry {
-                let _ = tokio::time::timeout(wait_dur, wait_for_entry(&entry)).await;
+            let deadline = Instant::now() + wait_dur;
+            loop {
+                let mut notified = std::pin::pin!(self.queue_notify.notified());
+                notified.as_mut().enable();
+                let maybe_entry = {
+                    let guard = lock_unpoisoned(&self.active_tasks);
+                    guard.get(exp_id).cloned()
+                };
+                if let Some(entry) = maybe_entry {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        let _ = tokio::time::timeout(remaining, wait_for_entry(&entry)).await;
+                    }
+                    break;
+                }
+                let current = self.store.get_experiment(exp_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("experiment not found: {exp_id}"))
+                })?;
+                if current.status != ExperimentStatus::Queued {
+                    return Ok(current);
+                }
+                let _ = self.promote_queue_once().await;
+                let after_promote = self.store.get_experiment(exp_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("experiment not found: {exp_id}"))
+                })?;
+                if after_promote.status.is_terminal() {
+                    return Ok(after_promote);
+                }
+                let promoted_active = {
+                    let guard = lock_unpoisoned(&self.active_tasks);
+                    guard.contains_key(exp_id)
+                };
+                if promoted_active {
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(after_promote);
+                }
+                let tick = remaining.min(Duration::from_millis(QUEUE_WAIT_POLL_MS));
+                let _ = tokio::time::timeout(tick, notified).await;
             }
         }
         self.store
@@ -768,24 +1579,15 @@ impl WorkerRuntime {
         target: &ExecTargetSpec,
         requested: Option<&CaptureArtifactsSpec>,
     ) {
-        let Some(spec) = Self::resolve_capture_spec(target, command, requested) else {
-            return;
-        };
-        let root = self.config.workspace_root.clone();
-        let exp_for_task = exp_id.clone();
-        let spec_for_task = spec.clone();
-        let pre = match tokio::task::spawn_blocking(move || {
-            let pre = snapshot::walk_workspace(&root, &spec_for_task);
-            let _ = snapshot::persist_snapshot(&root, &exp_for_task, SnapshotPhase::Pre, &pre);
-            pre
-        })
-        .await
-        {
-            Ok(pre) => pre,
-            Err(_) => return,
-        };
-        let mut guard = lock_unpoisoned(&self.artifact_captures);
-        guard.insert(exp_id.clone(), PendingArtifactCapture { spec, pre });
+        prepare_artifact_capture_into(
+            &self.config.workspace_root,
+            &self.artifact_captures,
+            exp_id,
+            command,
+            target,
+            requested,
+        )
+        .await;
     }
 
     fn artifact_delta_for(&self, exp_id: &ExperimentId) -> Option<ArtifactDelta> {
@@ -869,6 +1671,8 @@ impl WorkerRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.queue_notify.notify_waiters();
         let entries: Vec<ActiveTaskEntry> = {
             let guard = lock_unpoisoned(&self.active_tasks);
             guard.values().cloned().collect()
@@ -968,6 +1772,15 @@ impl WorkerRuntime {
         } else {
             None
         };
+        let gpu_live = if input.include_gpu_live == Some(true) {
+            Some(
+                self.gpu_live_cache
+                    .get_or_probe(&self.gpu_probe, &self.clock)
+                    .await,
+            )
+        } else {
+            None
+        };
         let data = WorkspaceStatusData {
             workspace_id: workspace_id.clone(),
             sqlite_schema_version,
@@ -978,6 +1791,7 @@ impl WorkerRuntime {
             runtime_env,
             artifacts_tree,
             repro_brief,
+            gpu_live,
         };
         Ok((data, degraded))
     }
@@ -1009,6 +1823,237 @@ impl WorkerRuntime {
             .into_bounded_json()
     }
 
+    async fn admit_local_gpu_experiment(
+        &self,
+        record: &ExperimentRecord,
+        policy: GpuPolicy,
+        executor: Arc<dyn CommandExecutor>,
+        capture_spec: Option<CaptureArtifactsSpec>,
+        guard: Option<EarlyStopGuard>,
+        admitting_guard: AdmittingGuard,
+    ) -> Result<LocalGpuAdmission, CoreError> {
+        let _promote_guard = self.queue_promote_lock.lock().await;
+        let core = self.execution_core();
+        if let Some(latest) = self.store.get_experiment(&record.exp_id)?
+            && latest.status != ExperimentStatus::Queued
+        {
+            admitting_guard.release();
+            let lease = core.recorded_lease_for(&record.exp_id);
+            return Ok(LocalGpuAdmission::Started {
+                status: latest.status,
+                lease,
+                degraded_gpu_reason: None,
+            });
+        }
+        let inventory = probe_gpu_fresh(&self.gpu_probe).await;
+
+        match check_policy_impossible_for_inventory(&policy, &inventory) {
+            Ok(Some((required_mb, max_total_mb))) => {
+                cancel_queued_rejected_experiment(
+                    &self.store,
+                    &record.exp_id,
+                    "gpu.insufficient_vram",
+                    self.clock.now_epoch_ms(),
+                );
+                admitting_guard.release();
+                return Err(CoreError::ResourceBusy(format!(
+                    "insufficient GPU VRAM: required {required_mb} MB, max total {max_total_mb} MB"
+                )));
+            }
+            Err(err) => {
+                cancel_queued_rejected_experiment(
+                    &self.store,
+                    &record.exp_id,
+                    "gpu.invalid_pin",
+                    self.clock.now_epoch_ms(),
+                );
+                admitting_guard.release();
+                return Err(err);
+            }
+            Ok(None) => {}
+        }
+
+        let older_queued: Vec<ExperimentRecord> = core
+            .list_unspawned_queued_records()?
+            .into_iter()
+            .filter(|cand| {
+                matches!(cand.target, ExecTargetSpec::Local)
+                    && (cand.created_at_ms, cand.exp_id.as_str())
+                        < (record.created_at_ms, record.exp_id.as_str())
+            })
+            .collect();
+        if !older_queued.is_empty() && !self.shutting_down.load(Ordering::Acquire) {
+            let promoted = core
+                .promote_candidates_with_inventory(&older_queued, &inventory)
+                .await;
+            if !promoted.is_empty() {
+                self.queue_notify.notify_waiters();
+            }
+        }
+
+        let acquisition = match acquire_lease_blocking(
+            &self.gpu_lease_manager,
+            &self.store,
+            policy,
+            inventory,
+            record.exp_id.clone(),
+            std::process::id(),
+            self.clock.now_epoch_ms(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                cancel_queued_rejected_experiment(
+                    &self.store,
+                    &record.exp_id,
+                    "gpu.policy_rejected",
+                    self.clock.now_epoch_ms(),
+                );
+                admitting_guard.release();
+                return Err(err);
+            }
+        };
+
+        match acquisition {
+            GpuLeaseAcquisition::Acquired(lease) => {
+                let mut spawn_env = record.env.clone();
+                if let Err(err) = inject_gpu_env(&mut spawn_env, &policy, Some(lease.gpu_index)) {
+                    release_lease_blocking(
+                        &self.gpu_lease_manager,
+                        lease.exp_id.clone(),
+                        lease.gpu_uuid.clone(),
+                    )
+                    .await;
+                    cancel_queued_rejected_experiment(
+                        &self.store,
+                        &record.exp_id,
+                        "gpu.env_conflict",
+                        self.clock.now_epoch_ms(),
+                    );
+                    admitting_guard.release();
+                    return Err(err);
+                }
+                let running_record = match self.store.transition_status(&StatusTransition {
+                    exp_id: record.exp_id.clone(),
+                    expected_from: ExperimentStatus::Queued,
+                    to_status: ExperimentStatus::Running,
+                    reason: "execution_started".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms: self.clock.now_epoch_ms(),
+                }) {
+                    Ok(updated) => updated,
+                    Err(err) => {
+                        release_lease_blocking(
+                            &self.gpu_lease_manager,
+                            lease.exp_id.clone(),
+                            lease.gpu_uuid.clone(),
+                        )
+                        .await;
+                        admitting_guard.release();
+                        return Err(err);
+                    }
+                };
+                let running_status = running_record.status;
+                core.record_acquired_lease(&lease);
+                core.spawn_experiment_task_inner(SpawnTaskParams {
+                    record: running_record,
+                    executor,
+                    spawn_env,
+                    already_running: true,
+                    gpu_lease: Some(lease.clone()),
+                    pending_capture_spec: Some(capture_spec),
+                    guard,
+                });
+                admitting_guard.release();
+                Ok(LocalGpuAdmission::Started {
+                    status: running_status,
+                    lease: Some(lease),
+                    degraded_gpu_reason: None,
+                })
+            }
+            GpuLeaseAcquisition::Busy => {
+                if let Some(spec) = capture_spec {
+                    let mut guard = lock_unpoisoned(&self.queued_capture_specs);
+                    guard.insert(record.exp_id.clone(), spec);
+                }
+                admitting_guard.release();
+                let queue_position = core.queue_position_for(&record.exp_id)?;
+                Ok(LocalGpuAdmission::Queued { queue_position })
+            }
+            GpuLeaseAcquisition::DegradedNoGpu { reason } => {
+                let running_record = self.store.transition_status(&StatusTransition {
+                    exp_id: record.exp_id.clone(),
+                    expected_from: ExperimentStatus::Queued,
+                    to_status: ExperimentStatus::Running,
+                    reason: "execution_started".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms: self.clock.now_epoch_ms(),
+                })?;
+                let running_status = running_record.status;
+                core.spawn_experiment_task_inner(SpawnTaskParams {
+                    record: running_record,
+                    executor,
+                    spawn_env: record.env.clone(),
+                    already_running: true,
+                    gpu_lease: None,
+                    pending_capture_spec: Some(capture_spec),
+                    guard,
+                });
+                admitting_guard.release();
+                Ok(LocalGpuAdmission::Started {
+                    status: running_status,
+                    lease: None,
+                    degraded_gpu_reason: Some(reason),
+                })
+            }
+            GpuLeaseAcquisition::InsufficientVram {
+                required_mb,
+                max_total_mb,
+            } => {
+                cancel_queued_rejected_experiment(
+                    &self.store,
+                    &record.exp_id,
+                    "gpu.insufficient_vram",
+                    self.clock.now_epoch_ms(),
+                );
+                admitting_guard.release();
+                Err(CoreError::ResourceBusy(format!(
+                    "insufficient GPU VRAM: required {required_mb} MB, max total {max_total_mb} MB"
+                )))
+            }
+            GpuLeaseAcquisition::NotRequested => {
+                let running_record = self.store.transition_status(&StatusTransition {
+                    exp_id: record.exp_id.clone(),
+                    expected_from: ExperimentStatus::Queued,
+                    to_status: ExperimentStatus::Running,
+                    reason: "execution_started".to_owned(),
+                    exit_code: None,
+                    os_pid: None,
+                    now_ms: self.clock.now_epoch_ms(),
+                })?;
+                let running_status = running_record.status;
+                core.spawn_experiment_task_inner(SpawnTaskParams {
+                    record: running_record,
+                    executor,
+                    spawn_env: record.env.clone(),
+                    already_running: true,
+                    gpu_lease: None,
+                    pending_capture_spec: Some(capture_spec),
+                    guard,
+                });
+                admitting_guard.release();
+                Ok(LocalGpuAdmission::Started {
+                    status: running_status,
+                    lease: None,
+                    degraded_gpu_reason: None,
+                })
+            }
+        }
+    }
+
     async fn submit_experiment_inner(
         &self,
         input: ExpSubmitInput,
@@ -1017,6 +2062,7 @@ impl WorkerRuntime {
         input.validate()?;
         let capture_spec = input.capture_artifacts.clone();
         let submitted_guard = input.guard.clone();
+        let gpu_policy = input.gpu_policy;
         let name = validate_experiment_name(&input.name)?.to_owned();
         if input.command.is_empty() || input.command[0].trim().is_empty() {
             return Err(CoreError::InvalidInput(
@@ -1028,6 +2074,11 @@ impl WorkerRuntime {
             None => ".".to_owned(),
         };
         validate_env_map(&input.env)?;
+        if let Some(ref policy) = gpu_policy
+            && *policy != GpuPolicy::None
+        {
+            validate_gpu_env_conflicts(&input.env, policy)?;
+        }
         let timeout_secs = validate_timeout_secs(
             input
                 .timeout_secs
@@ -1058,33 +2109,34 @@ impl WorkerRuntime {
         };
         let mut audit_unchanged = false;
         let mut audit_rollback_sig: Option<(PathBuf, u64)> = None;
-        let (audit_summary, audit_record_summary, degraded, blocked_by_audit_fail) = if run_audit {
-            let evaluation = self.evaluate_pre_exec_audit_cached(&cwd_rel).await?;
-            let audit_dir = self.audit_target_dir(&cwd_rel);
-            let outcome = evaluation.outcome;
-            let (omit_summary, rollback_sig) = self.synchronize_emitted_audit_signature(
-                &audit_dir,
-                &outcome,
-                evaluation.has_workspace_fingerprint,
-                input.run_audit.is_none(),
-            );
-            audit_rollback_sig = rollback_sig;
-            audit_unchanged = omit_summary;
-            let full_summary = outcome.summary;
-            let response_summary = if omit_summary {
-                None
+        let (audit_summary, audit_record_summary, mut degraded, blocked_by_audit_fail) =
+            if run_audit {
+                let evaluation = self.evaluate_pre_exec_audit_cached(&cwd_rel).await?;
+                let audit_dir = self.audit_target_dir(&cwd_rel);
+                let outcome = evaluation.outcome;
+                let (omit_summary, rollback_sig) = self.synchronize_emitted_audit_signature(
+                    &audit_dir,
+                    &outcome,
+                    evaluation.has_workspace_fingerprint,
+                    input.run_audit.is_none(),
+                );
+                audit_rollback_sig = rollback_sig;
+                audit_unchanged = omit_summary;
+                let full_summary = outcome.summary;
+                let response_summary = if omit_summary {
+                    None
+                } else {
+                    Some(full_summary.clone())
+                };
+                (
+                    response_summary,
+                    Some(full_summary),
+                    outcome.degraded,
+                    outcome.blocked_by_audit_fail,
+                )
             } else {
-                Some(full_summary.clone())
+                (None, None, false, false)
             };
-            (
-                response_summary,
-                Some(full_summary),
-                outcome.degraded,
-                outcome.blocked_by_audit_fail,
-            )
-        } else {
-            (None, None, false, false)
-        };
 
         let exp_id = match self.allocate_experiment_id() {
             Ok(exp_id) => exp_id,
@@ -1093,6 +2145,8 @@ impl WorkerRuntime {
                 return Err(err);
             }
         };
+        let admitting_guard =
+            AdmittingGuard::new(Arc::clone(&self.admitting_experiments), exp_id.clone());
         let now_ms = self.clock.now_epoch_ms();
         let new_exp = NewExperiment {
             exp_id,
@@ -1125,6 +2179,13 @@ impl WorkerRuntime {
                 return Err(err);
             }
         };
+
+        if let Some(ref policy) = gpu_policy
+            && let Err(err) = persist_experiment_gpu_policy(&self.store, &record.exp_id, policy)
+        {
+            self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+            return Err(err);
+        }
 
         if let Some(ref summary) = audit_record_summary
             && let Err(err) =
@@ -1165,33 +2226,158 @@ impl WorkerRuntime {
                     summary: None,
                     artifact_delta: None,
                     guard_verdict: None,
+                    queue_position: None,
+                    gpu_lease: None,
                     next_hint: "inspect audit_summary findings before retrying".to_owned(),
                 },
                 true,
             ));
         }
 
-        self.prepare_artifact_capture(
-            &record.exp_id,
-            &record.command,
-            &record.target,
-            capture_spec.as_ref(),
-        )
-        .await;
-        self.spawn_experiment_task(record.clone(), executor, submitted_guard);
+        let mut degraded_gpu_reason: Option<String> = None;
+        let mut initial_lease: Option<GpuLeaseView> = None;
+        let mut initial_status = record.status;
+
+        if matches!(record.target, ExecTargetSpec::Local)
+            && let Some(policy) = gpu_policy
+            && policy != GpuPolicy::None
+        {
+            match self
+                .admit_local_gpu_experiment(
+                    &record,
+                    policy,
+                    executor,
+                    capture_spec,
+                    submitted_guard,
+                    admitting_guard,
+                )
+                .await?
+            {
+                LocalGpuAdmission::Started {
+                    status,
+                    lease,
+                    degraded_gpu_reason: reason,
+                } => {
+                    initial_status = status;
+                    initial_lease = lease;
+                    if let Some(reason_text) = reason {
+                        degraded = true;
+                        degraded_gpu_reason = Some(reason_text);
+                    }
+                }
+                LocalGpuAdmission::Queued { queue_position } => {
+                    if wait_secs == 0 {
+                        return Ok((
+                            ExpSubmitData {
+                                exp_id: record.exp_id,
+                                status: ExperimentStatus::Queued,
+                                deduplicated: false,
+                                audit_summary,
+                                exit_code: None,
+                                summary: None,
+                                artifact_delta: None,
+                                guard_verdict: None,
+                                queue_position,
+                                gpu_lease: None,
+                                next_hint: submit_next_hint(QUEUED_GPU_NEXT_HINT, audit_unchanged),
+                            },
+                            degraded,
+                        ));
+                    }
+                    let wait_dur = remaining_safe_wait_duration(wait_secs, rpc_started.elapsed());
+                    let final_rec = self
+                        .wait_for_experiment_for_duration(&record.exp_id, wait_dur)
+                        .await?;
+                    let core = self.execution_core();
+                    let observed_lease = core.recorded_lease_for(&final_rec.exp_id);
+                    if final_rec.status.is_terminal() {
+                        let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
+                        let guard_verdict = self.guard_verdict_for(&final_rec.exp_id);
+                        let mut outer = ExpSubmitData {
+                            exp_id: final_rec.exp_id.clone(),
+                            status: final_rec.status,
+                            deduplicated: false,
+                            audit_summary: cobudget_audit_summary_for_inline(audit_summary),
+                            exit_code: final_rec.exit_code,
+                            summary: None,
+                            artifact_delta,
+                            guard_verdict,
+                            queue_position: None,
+                            gpu_lease: observed_lease,
+                            next_hint: submit_next_hint(TERMINAL_NEXT_HINT, audit_unchanged),
+                        };
+                        let budget = compute_inline_summary_budget(&outer);
+                        outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
+                        return Ok((outer, degraded));
+                    }
+                    if final_rec.status == ExperimentStatus::Queued {
+                        let latest_pos = core.queue_position_for(&final_rec.exp_id)?;
+                        return Ok((
+                            ExpSubmitData {
+                                exp_id: final_rec.exp_id,
+                                status: ExperimentStatus::Queued,
+                                deduplicated: false,
+                                audit_summary,
+                                exit_code: None,
+                                summary: None,
+                                artifact_delta: None,
+                                guard_verdict: None,
+                                queue_position: latest_pos,
+                                gpu_lease: None,
+                                next_hint: submit_next_hint(QUEUED_GPU_NEXT_HINT, audit_unchanged),
+                            },
+                            degraded,
+                        ));
+                    }
+                    return Ok((
+                        ExpSubmitData {
+                            exp_id: final_rec.exp_id,
+                            status: final_rec.status,
+                            deduplicated: false,
+                            audit_summary,
+                            exit_code: None,
+                            summary: None,
+                            artifact_delta: None,
+                            guard_verdict: None,
+                            queue_position: None,
+                            gpu_lease: observed_lease,
+                            next_hint: submit_next_hint(STILL_RUNNING_NEXT_HINT, audit_unchanged),
+                        },
+                        degraded,
+                    ));
+                }
+            }
+        } else {
+            self.prepare_artifact_capture(
+                &record.exp_id,
+                &record.command,
+                &record.target,
+                capture_spec.as_ref(),
+            )
+            .await;
+            self.spawn_experiment_task(record.clone(), executor, submitted_guard);
+            admitting_guard.release();
+        }
+
+        let format_hint = |base: &str| match degraded_gpu_reason.as_deref() {
+            Some(reason) => format_degraded_gpu_hint(base, reason, audit_unchanged),
+            None => submit_next_hint(base, audit_unchanged),
+        };
 
         if wait_secs == 0 {
             return Ok((
                 ExpSubmitData {
                     exp_id: record.exp_id,
-                    status: record.status,
+                    status: initial_status,
                     deduplicated: false,
                     audit_summary,
                     exit_code: None,
                     summary: None,
                     artifact_delta: None,
                     guard_verdict: None,
-                    next_hint: submit_next_hint(DEFAULT_SUBMIT_NEXT_HINT, audit_unchanged),
+                    queue_position: None,
+                    gpu_lease: initial_lease,
+                    next_hint: format_hint(DEFAULT_SUBMIT_NEXT_HINT),
                 },
                 degraded,
             ));
@@ -1201,6 +2387,8 @@ impl WorkerRuntime {
         let final_rec = self
             .wait_for_experiment_for_duration(&record.exp_id, wait_dur)
             .await?;
+        let final_lease =
+            initial_lease.or_else(|| self.execution_core().recorded_lease_for(&final_rec.exp_id));
         if final_rec.status.is_terminal() {
             let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
             let guard_verdict = self.guard_verdict_for(&final_rec.exp_id);
@@ -1213,7 +2401,9 @@ impl WorkerRuntime {
                 summary: None,
                 artifact_delta,
                 guard_verdict,
-                next_hint: submit_next_hint(TERMINAL_NEXT_HINT, audit_unchanged),
+                queue_position: None,
+                gpu_lease: final_lease,
+                next_hint: format_hint(TERMINAL_NEXT_HINT),
             };
             let budget = compute_inline_summary_budget(&outer);
             outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
@@ -1230,7 +2420,9 @@ impl WorkerRuntime {
                 summary: None,
                 artifact_delta: None,
                 guard_verdict: None,
-                next_hint: submit_next_hint(STILL_RUNNING_NEXT_HINT, audit_unchanged),
+                queue_position: None,
+                gpu_lease: final_lease,
+                next_hint: format_hint(STILL_RUNNING_NEXT_HINT),
             },
             degraded,
         ))
@@ -1242,10 +2434,21 @@ impl WorkerRuntime {
         wait_secs: u64,
         rpc_started: Instant,
     ) -> Result<(ExpSubmitData, bool), CoreError> {
+        let core = self.execution_core();
         if wait_secs == 0 {
             let audit_summary = self.store.get_latest_audit(&existing.exp_id)?;
             let guard_verdict = if existing.status.is_terminal() {
                 self.guard_verdict_for(&existing.exp_id)
+            } else {
+                None
+            };
+            let queue_position = if existing.status == ExperimentStatus::Queued {
+                core.queue_position_for(&existing.exp_id)?
+            } else {
+                None
+            };
+            let gpu_lease = if existing.status == ExperimentStatus::Running {
+                core.active_or_disk_lease_for(&existing.exp_id).await
             } else {
                 None
             };
@@ -1259,6 +2462,8 @@ impl WorkerRuntime {
                     summary: None,
                     artifact_delta: None,
                     guard_verdict,
+                    queue_position,
+                    gpu_lease,
                     next_hint: DEFAULT_SUBMIT_NEXT_HINT.to_owned(),
                 },
                 false,
@@ -1270,6 +2475,7 @@ impl WorkerRuntime {
             .wait_for_experiment_for_duration(&existing.exp_id, wait_dur)
             .await?;
         let audit_summary = self.store.get_latest_audit(&final_rec.exp_id)?;
+        let gpu_lease = core.recorded_lease_for(&final_rec.exp_id);
         if final_rec.status.is_terminal() {
             let artifact_delta = self.artifact_delta_for(&final_rec.exp_id);
             let guard_verdict = self.guard_verdict_for(&final_rec.exp_id);
@@ -1282,12 +2488,19 @@ impl WorkerRuntime {
                 summary: None,
                 artifact_delta,
                 guard_verdict,
+                queue_position: None,
+                gpu_lease,
                 next_hint: TERMINAL_NEXT_HINT.to_owned(),
             };
             let budget = compute_inline_summary_budget(&outer);
             outer.summary = self.build_inline_summary(&final_rec.exp_id, Some(budget));
             return Ok((outer, false));
         }
+        let queue_position = if final_rec.status == ExperimentStatus::Queued {
+            core.queue_position_for(&final_rec.exp_id)?
+        } else {
+            None
+        };
         Ok((
             ExpSubmitData {
                 exp_id: final_rec.exp_id,
@@ -1298,6 +2511,8 @@ impl WorkerRuntime {
                 summary: None,
                 artifact_delta: None,
                 guard_verdict: None,
+                queue_position,
+                gpu_lease,
                 next_hint: STILL_RUNNING_NEXT_HINT.to_owned(),
             },
             false,
@@ -1553,6 +2768,13 @@ impl WorkerRuntime {
                 } else {
                     None
                 };
+                let gpu_lease = if record.status == ExperimentStatus::Running {
+                    self.execution_core()
+                        .active_or_disk_lease_for(&exp_id)
+                        .await
+                } else {
+                    None
+                };
                 let mut outer = ExpControlData {
                     action: ControlAction::Status,
                     exp_id: Some(record.exp_id),
@@ -1569,6 +2791,8 @@ impl WorkerRuntime {
                     summary: None,
                     artifact_delta,
                     guard_verdict,
+                    queue: None,
+                    gpu_lease,
                 };
                 if attach_inline {
                     let budget = compute_inline_summary_budget(&outer);
@@ -1610,6 +2834,13 @@ impl WorkerRuntime {
                     &recover_reason,
                     self.clock.now_epoch_ms(),
                 )?;
+                let _ = list_active_leases_blocking(
+                    &self.gpu_lease_manager,
+                    &self.store,
+                    self.clock.now_epoch_ms(),
+                )
+                .await?;
+                let _ = self.promote_queue_once().await?;
                 let (previous_status, current_status) = match input.exp_id.as_ref() {
                     Some(target_id) if recovered.contains(target_id) => (
                         Some(ExperimentStatus::Running),
@@ -1630,6 +2861,48 @@ impl WorkerRuntime {
                         summary: None,
                         artifact_delta: None,
                         guard_verdict: None,
+                        queue: None,
+                        gpu_lease: None,
+                    },
+                    false,
+                ))
+            }
+            ControlAction::Queue => {
+                let _ = list_active_leases_blocking(
+                    &self.gpu_lease_manager,
+                    &self.store,
+                    self.clock.now_epoch_ms(),
+                )
+                .await?;
+                let promoted = self.promote_queue_once().await?;
+                let running_leases = list_active_leases_blocking(
+                    &self.gpu_lease_manager,
+                    &self.store,
+                    self.clock.now_epoch_ms(),
+                )
+                .await?;
+                let remaining_queued = self.execution_core().list_unspawned_queued_records()?;
+                let queued = build_queued_run_views(&self.store, &remaining_queued);
+                let snapshot = QueueSnapshot {
+                    running_leases,
+                    queued,
+                    promoted,
+                };
+                Ok((
+                    ExpControlData {
+                        action: ControlAction::Queue,
+                        exp_id: input.exp_id,
+                        previous_status: None,
+                        current_status: None,
+                        new_exp_id: None,
+                        exit_code: None,
+                        recovered_exp_ids: Vec::new(),
+                        audit_summary: None,
+                        summary: None,
+                        artifact_delta: None,
+                        guard_verdict: None,
+                        queue: Some(snapshot),
+                        gpu_lease: None,
                     },
                     false,
                 ))
@@ -1667,6 +2940,8 @@ impl WorkerRuntime {
             summary: None,
             artifact_delta,
             guard_verdict,
+            queue: None,
+            gpu_lease: None,
         };
         if attach_inline {
             let budget = compute_inline_summary_budget(&outer);
@@ -1701,10 +2976,41 @@ impl WorkerRuntime {
             });
         }
 
-        let active_entry = {
+        let mut cancelled_queued_directly = false;
+        let mut active_entry = {
             let guard = lock_unpoisoned(&self.active_tasks);
             guard.get(&exp_id).cloned()
         };
+
+        if previous_status == ExperimentStatus::Queued && active_entry.is_none() {
+            let _promote_guard = self.queue_promote_lock.lock().await;
+            active_entry = {
+                let guard = lock_unpoisoned(&self.active_tasks);
+                guard.get(&exp_id).cloned()
+            };
+            if active_entry.is_none() {
+                let latest = self.store.get_experiment(&exp_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("experiment not found: {exp_id}"))
+                })?;
+                if latest.status == ExperimentStatus::Queued {
+                    let _ = self.store.transition_status(&StatusTransition {
+                        exp_id: exp_id.clone(),
+                        expected_from: ExperimentStatus::Queued,
+                        to_status: ExperimentStatus::Cancelled,
+                        reason: reason.clone(),
+                        exit_code: latest.exit_code,
+                        os_pid: latest.os_pid,
+                        now_ms: self.clock.now_epoch_ms(),
+                    })?;
+                    {
+                        let mut guard = lock_unpoisoned(&self.queued_capture_specs);
+                        guard.remove(&exp_id);
+                    }
+                    self.queue_notify.notify_waiters();
+                    cancelled_queued_directly = true;
+                }
+            }
+        }
 
         if let Some(entry) = active_entry {
             entry.cancel_token.cancel();
@@ -1719,7 +3025,7 @@ impl WorkerRuntime {
             .store
             .get_experiment(&exp_id)?
             .ok_or_else(|| CoreError::NotFound(format!("experiment not found: {exp_id}")))?;
-        if !current.status.is_terminal() {
+        if !cancelled_queued_directly && !current.status.is_terminal() {
             let transition = StatusTransition {
                 exp_id: exp_id.clone(),
                 expected_from: current.status,
@@ -1777,6 +3083,7 @@ impl WorkerRuntime {
                     .to_owned(),
             });
         }
+        let original_gpu_policy = load_optional_gpu_policy(&self.store, &original.exp_id)?;
         let executor = self.executor_for_target(&original.target)?;
         let inherited_guard = match self.store.get_experiment_guard(&original.exp_id) {
             Ok(guard) => guard,
@@ -1792,7 +3099,7 @@ impl WorkerRuntime {
                 )
             });
         let mut audit_rollback_sig: Option<(PathBuf, u64)> = None;
-        let (audit_summary, degraded, blocked_by_audit_fail) = if should_reaudit {
+        let (audit_summary, mut degraded, blocked_by_audit_fail) = if should_reaudit {
             let evaluation = self
                 .evaluate_pre_exec_audit_cached(&original.cwd_rel)
                 .await?;
@@ -1821,6 +3128,8 @@ impl WorkerRuntime {
                 return Err(err);
             }
         };
+        let admitting_guard =
+            AdmittingGuard::new(Arc::clone(&self.admitting_experiments), new_exp_id.clone());
         let new_exp = NewExperiment {
             exp_id: new_exp_id,
             workspace_id: original.workspace_id.clone(),
@@ -1842,6 +3151,12 @@ impl WorkerRuntime {
                 return Err(err);
             }
         };
+        if let Some(ref policy) = original_gpu_policy
+            && let Err(err) = persist_experiment_gpu_policy(&self.store, &created.exp_id, policy)
+        {
+            self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
+            return Err(err);
+        }
         if let Some(ref summary) = audit_summary
             && let Err(err) =
                 self.store
@@ -1886,14 +3201,52 @@ impl WorkerRuntime {
                     summary: None,
                     artifact_delta: None,
                     guard_verdict: None,
+                    queue: None,
+                    gpu_lease: None,
                 },
                 true,
             ));
         }
 
-        self.prepare_artifact_capture(&created.exp_id, &created.command, &created.target, None)
-            .await;
-        self.spawn_experiment_task(created.clone(), executor, inherited_guard);
+        let mut initial_status = created.status;
+        let mut initial_lease: Option<GpuLeaseView> = None;
+
+        if matches!(created.target, ExecTargetSpec::Local)
+            && let Some(policy) = original_gpu_policy
+            && policy != GpuPolicy::None
+        {
+            match self
+                .admit_local_gpu_experiment(
+                    &created,
+                    policy,
+                    executor,
+                    None,
+                    inherited_guard,
+                    admitting_guard,
+                )
+                .await?
+            {
+                LocalGpuAdmission::Started {
+                    status,
+                    lease,
+                    degraded_gpu_reason,
+                } => {
+                    initial_status = status;
+                    initial_lease = lease;
+                    if degraded_gpu_reason.is_some() {
+                        degraded = true;
+                    }
+                }
+                LocalGpuAdmission::Queued { .. } => {
+                    initial_status = ExperimentStatus::Queued;
+                }
+            }
+        } else {
+            self.prepare_artifact_capture(&created.exp_id, &created.command, &created.target, None)
+                .await;
+            self.spawn_experiment_task(created.clone(), executor, inherited_guard);
+            admitting_guard.release();
+        }
 
         if wait_secs == 0 {
             return Ok((
@@ -1901,7 +3254,7 @@ impl WorkerRuntime {
                     action: ControlAction::Retry,
                     exp_id: Some(original.exp_id),
                     previous_status: Some(original.status),
-                    current_status: Some(created.status),
+                    current_status: Some(initial_status),
                     new_exp_id: Some(created.exp_id),
                     exit_code: None,
                     recovered_exp_ids: Vec::new(),
@@ -1909,6 +3262,8 @@ impl WorkerRuntime {
                     summary: None,
                     artifact_delta: None,
                     guard_verdict: None,
+                    queue: None,
+                    gpu_lease: initial_lease,
                 },
                 degraded,
             ));
@@ -1929,6 +3284,11 @@ impl WorkerRuntime {
         } else {
             None
         };
+        let gpu_lease = if final_rec.status == ExperimentStatus::Running {
+            initial_lease.or_else(|| self.execution_core().recorded_lease_for(&final_rec.exp_id))
+        } else {
+            None
+        };
         let mut outer = ExpControlData {
             action: ControlAction::Retry,
             exp_id: Some(original.exp_id),
@@ -1945,6 +3305,8 @@ impl WorkerRuntime {
             summary: None,
             artifact_delta,
             guard_verdict,
+            queue: None,
+            gpu_lease,
         };
         if attach_inline {
             let budget = compute_inline_summary_budget(&outer);
@@ -2503,283 +3865,17 @@ impl WorkerRuntime {
         executor: Arc<dyn CommandExecutor>,
         guard: Option<EarlyStopGuard>,
     ) {
-        let cancel_token = CancelToken::new();
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(Notify::new());
-        let entry = ActiveTaskEntry {
-            cancel_token: cancel_token.clone(),
-            finished: Arc::clone(&finished),
-            done: Arc::clone(&done),
-        };
-        {
-            let mut guard = lock_unpoisoned(&self.active_tasks);
-            guard.insert(record.exp_id.clone(), entry);
-        }
-
-        let store = Arc::clone(&self.store);
-        let log_processor = Arc::clone(&self.log_processor);
-        let clock = Arc::clone(&self.clock);
-        let config = self.config.clone();
-        let active_tasks = Arc::clone(&self.active_tasks);
-        let artifact_captures = Arc::clone(&self.artifact_captures);
-        let artifact_deltas = Arc::clone(&self.artifact_deltas);
-        let guard_verdicts = Arc::clone(&self.guard_verdicts);
-
-        tokio::spawn(async move {
-            let _cleanup = ActiveTaskCleanup {
-                exp_id: record.exp_id.clone(),
-                active_tasks,
-                finished,
-                done,
-            };
-
-            if cancel_token.is_cancelled() {
-                let now_ms = clock.now_epoch_ms();
-                finalize_artifact_capture(
-                    &store,
-                    &config.workspace_root,
-                    &artifact_captures,
-                    &artifact_deltas,
-                    &record.exp_id,
-                    now_ms,
-                )
-                .await;
-                let _ = store.transition_status(&StatusTransition {
-                    exp_id: record.exp_id.clone(),
-                    expected_from: ExperimentStatus::Queued,
-                    to_status: ExperimentStatus::Cancelled,
-                    reason: "cancelled_before_start".to_owned(),
-                    exit_code: None,
-                    os_pid: None,
-                    now_ms,
-                });
-                return;
-            }
-
-            let start_transition = StatusTransition {
-                exp_id: record.exp_id.clone(),
-                expected_from: ExperimentStatus::Queued,
-                to_status: ExperimentStatus::Running,
-                reason: "execution_started".to_owned(),
-                exit_code: None,
-                os_pid: None,
-                now_ms: clock.now_epoch_ms(),
-            };
-            if store.transition_status(&start_transition).is_err() {
-                let mut guard = lock_unpoisoned(&artifact_captures);
-                guard.remove(&record.exp_id);
-                return;
-            }
-
-            let (artifact_ref, raw_log_path) =
-                build_raw_log_artifact_paths(&config, &record.exp_id);
-            let streaming_sink = Arc::new(StreamingLogSink::new(StreamingLogSinkInit {
-                exp_id: record.exp_id.clone(),
-                store: Arc::clone(&store),
-                log_processor,
-                clock: Arc::clone(&clock),
-                artifact_ref,
-                raw_log_path,
-                framing: StreamFramingConfig {
-                    flush_bytes: config.stream_flush_bytes,
-                    flush_interval_ms: config.stream_flush_interval_ms,
-                    max_raw_artifact_bytes: config.max_raw_artifact_bytes,
-                },
-                cancel_token: cancel_token.clone(),
+        let spawn_env = record.env.clone();
+        self.execution_core()
+            .spawn_experiment_task_inner(SpawnTaskParams {
+                record,
+                executor,
+                spawn_env,
+                already_running: false,
+                gpu_lease: None,
+                pending_capture_spec: None,
                 guard,
-            }));
-            let sink: Arc<dyn LogStreamSink> =
-                Arc::clone(&streaming_sink) as Arc<dyn LogStreamSink>;
-
-            let exec_request = ExecRequest {
-                exp_id: record.exp_id.clone(),
-                workspace_root: config.workspace_root.clone(),
-                cwd_rel: record.cwd_rel.clone(),
-                command: record.command.clone(),
-                env: record.env.clone(),
-                target: record.target.clone(),
-                timeout_secs: record.timeout_secs,
-            };
-
-            let flush_ticker = FlushTickerGuard::spawn(
-                Arc::clone(&streaming_sink),
-                config.stream_flush_interval_ms,
-            );
-
-            let outcome = executor
-                .execute(&exec_request, cancel_token.clone(), sink)
-                .await;
-
-            flush_ticker.stop().await;
-            match &outcome {
-                Err(CoreError::ExecutionTimeout { timeout_secs }) => {
-                    let diag = format!(
-                        "[siftrun] execution_timeout: exceeded timeout_secs={timeout_secs}\n"
-                    );
-                    streaming_sink.emit_diagnostic_stderr(&diag);
-                }
-                Err(err) if !cancel_token.is_cancelled() => {
-                    let diag = format!(
-                        "[siftrun] execution_error: {}\n",
-                        truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN)
-                    );
-                    streaming_sink.emit_diagnostic_stderr(&diag);
-                }
-                Ok(exec_outcome) if exec_outcome.termination == ExecTermination::TimedOut => {
-                    let diag = format!(
-                        "[siftrun] execution_timeout: exceeded timeout_secs={}\n",
-                        record.timeout_secs
-                    );
-                    streaming_sink.emit_diagnostic_stderr(&diag);
-                }
-                Ok(exec_outcome)
-                    if exec_outcome.termination == ExecTermination::Completed
-                        && exec_outcome.exit_code != Some(0)
-                        && !cancel_token.is_cancelled()
-                        && !streaming_sink.had_output() =>
-                {
-                    let diag = match (
-                        exec_outcome.exit_code,
-                        describe_silent_exit_hint(exec_outcome.exit_code),
-                    ) {
-                        (Some(code), Some(hint)) => format!(
-                            "[siftrun] process exited silently with exit_code={code} ({hint}; no stdout/stderr output)\n"
-                        ),
-                        (code, _) => {
-                            let code_label =
-                                code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-                            format!(
-                                "[siftrun] process exited silently with exit_code={code_label} (no stdout/stderr output)\n"
-                            )
-                        }
-                    };
-                    streaming_sink.emit_diagnostic_stderr(&diag);
-                }
-                _ => {}
-            }
-            streaming_sink.finish();
-
-            let triggered_verdict = streaming_sink.guard_verdict();
-            let (to_status, reason, exit_code, os_pid) =
-                if let Some(ref verdict) = triggered_verdict {
-                    let (observed_exit_code, observed_os_pid) = match &outcome {
-                        Ok(exec_outcome) => (exec_outcome.exit_code, exec_outcome.os_pid),
-                        Err(_) => (None, None),
-                    };
-                    match verdict.trigger {
-                        GuardTrigger::TargetReached => (
-                            ExperimentStatus::Succeeded,
-                            guard_trigger_reason(verdict.trigger).to_owned(),
-                            observed_exit_code.or(Some(0)),
-                            observed_os_pid,
-                        ),
-                        GuardTrigger::NonFinite | GuardTrigger::Plateau => (
-                            ExperimentStatus::Cancelled,
-                            guard_trigger_reason(verdict.trigger).to_owned(),
-                            observed_exit_code,
-                            observed_os_pid,
-                        ),
-                    }
-                } else {
-                    match outcome {
-                        Ok(exec_outcome) => match exec_outcome.termination {
-                            ExecTermination::Cancelled => (
-                                ExperimentStatus::Cancelled,
-                                "cancelled".to_owned(),
-                                exec_outcome.exit_code,
-                                exec_outcome.os_pid,
-                            ),
-                            ExecTermination::TimedOut => (
-                                ExperimentStatus::TimedOut,
-                                "execution_timeout".to_owned(),
-                                exec_outcome.exit_code,
-                                exec_outcome.os_pid,
-                            ),
-                            ExecTermination::Completed => {
-                                if cancel_token.is_cancelled() {
-                                    (
-                                        ExperimentStatus::Cancelled,
-                                        "cancelled".to_owned(),
-                                        exec_outcome.exit_code,
-                                        exec_outcome.os_pid,
-                                    )
-                                } else if exec_outcome.exit_code == Some(0) {
-                                    (
-                                        ExperimentStatus::Succeeded,
-                                        "completed_zero_exit".to_owned(),
-                                        exec_outcome.exit_code,
-                                        exec_outcome.os_pid,
-                                    )
-                                } else {
-                                    let code_label = exec_outcome
-                                        .exit_code
-                                        .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-                                    (
-                                        ExperimentStatus::Failed,
-                                        format!("non_zero_exit:{code_label}"),
-                                        exec_outcome.exit_code,
-                                        exec_outcome.os_pid,
-                                    )
-                                }
-                            }
-                        },
-                        Err(CoreError::ExecutionTimeout { timeout_secs }) => (
-                            ExperimentStatus::TimedOut,
-                            format!("execution_timeout:{timeout_secs}s"),
-                            None,
-                            None,
-                        ),
-                        Err(err) => {
-                            if cancel_token.is_cancelled() {
-                                (
-                                    ExperimentStatus::Cancelled,
-                                    "cancelled".to_owned(),
-                                    None,
-                                    None,
-                                )
-                            } else {
-                                (
-                                    ExperimentStatus::Failed,
-                                    truncate_utf8_bytes(&err.to_string(), MAX_REASON_LEN),
-                                    None,
-                                    None,
-                                )
-                            }
-                        }
-                    }
-                };
-
-            let now_ms = clock.now_epoch_ms();
-            finalize_artifact_capture(
-                &store,
-                &config.workspace_root,
-                &artifact_captures,
-                &artifact_deltas,
-                &record.exp_id,
-                now_ms,
-            )
-            .await;
-            match store.transition_status(&StatusTransition {
-                exp_id: record.exp_id.clone(),
-                expected_from: ExperimentStatus::Running,
-                to_status,
-                reason,
-                exit_code,
-                os_pid,
-                now_ms,
-            }) {
-                Ok(_) => {
-                    if let Some(verdict) = triggered_verdict {
-                        let mut cache = lock_unpoisoned(&guard_verdicts);
-                        cache.insert(record.exp_id.clone(), verdict);
-                    }
-                }
-                Err(CoreError::InvalidStateTransition { .. }) => {
-                    let _ = store.get_experiment(&record.exp_id);
-                }
-                Err(_) => {}
-            }
-        });
+            });
     }
 
     fn executor_for_target(
@@ -2814,6 +3910,45 @@ impl WorkerRuntime {
             fallback_ms
         }
     }
+}
+
+fn load_optional_experiment_guard(
+    store: &Arc<dyn ExperimentStore>,
+    exp_id: &ExperimentId,
+) -> Result<Option<EarlyStopGuard>, CoreError> {
+    match store.get_experiment_guard(exp_id) {
+        Ok(guard) => Ok(guard),
+        Err(err) if is_unsupported_store_error(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+async fn prepare_artifact_capture_into(
+    workspace_root: &Path,
+    artifact_captures: &Arc<Mutex<HashMap<ExperimentId, PendingArtifactCapture>>>,
+    exp_id: &ExperimentId,
+    command: &[String],
+    target: &ExecTargetSpec,
+    requested: Option<&CaptureArtifactsSpec>,
+) {
+    let Some(spec) = WorkerRuntime::resolve_capture_spec(target, command, requested) else {
+        return;
+    };
+    let root = workspace_root.to_path_buf();
+    let exp_for_task = exp_id.clone();
+    let spec_for_task = spec.clone();
+    let pre = match tokio::task::spawn_blocking(move || {
+        let pre = snapshot::walk_workspace(&root, &spec_for_task);
+        let _ = snapshot::persist_snapshot(&root, &exp_for_task, SnapshotPhase::Pre, &pre);
+        pre
+    })
+    .await
+    {
+        Ok(pre) => pre,
+        Err(_) => return,
+    };
+    let mut guard = lock_unpoisoned(artifact_captures);
+    guard.insert(exp_id.clone(), PendingArtifactCapture { spec, pre });
 }
 
 async fn finalize_artifact_capture(

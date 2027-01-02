@@ -13,9 +13,10 @@ use siftrun_core::{
     AuditSummary, AuditVerdict, CancelToken, Clock, CommandExecutor, CompressionStats, CoreError,
     EarlyStopGuard, ExecOutcome, ExecRequest, ExecTargetKind, ExecTermination, ExperimentBrief,
     ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
-    ExtractedMetric, LogChunkRecord, LogProcessor, LogStream, LogStreamSink, MAX_LOG_LIMIT,
-    MetricQuery, MetricRecord, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk,
-    ReproBookmark, RunLineage, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
+    ExtractedMetric, GpuPolicy, LogChunkRecord, LogProcessor, LogStream, LogStreamSink,
+    MAX_LOG_LIMIT, MetricQuery, MetricRecord, NewExperiment, NewLogChunk, PaperAuditor,
+    ProcessedLogChunk, ReproBookmark, RunLineage, StatusCounts, StatusTransition, WorkspaceId,
+    WorkspaceRecord,
 };
 use tokio::io::AsyncReadExt;
 
@@ -425,6 +426,7 @@ struct StoreState {
     next_bookmark_id: i64,
     run_lineages: BTreeMap<ExperimentId, RunLineage>,
     experiment_guards: HashMap<ExperimentId, EarlyStopGuard>,
+    gpu_policies: HashMap<ExperimentId, GpuPolicy>,
 }
 
 pub(crate) struct InMemoryStore {
@@ -1246,6 +1248,44 @@ impl ExperimentStore for InMemoryStore {
         }
         Ok(state.experiment_guards.get(exp_id).cloned())
     }
+
+    fn set_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+        policy: Option<&GpuPolicy>,
+    ) -> Result<(), CoreError> {
+        if let Some(p) = policy {
+            p.validate()?;
+        }
+        let mut guard = lock_guard(&self.state);
+        if !guard.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        match policy {
+            Some(p) => {
+                guard.gpu_policies.insert(exp_id.clone(), *p);
+            }
+            None => {
+                guard.gpu_policies.remove(exp_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<GpuPolicy>, CoreError> {
+        let guard = lock_guard(&self.state);
+        if !guard.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(guard.gpu_policies.get(exp_id).copied())
+    }
 }
 
 #[derive(Clone)]
@@ -2042,6 +2082,21 @@ impl ExperimentStore for ObservingTerminalStore {
     ) -> Result<Option<EarlyStopGuard>, CoreError> {
         self.inner.get_experiment_guard(exp_id)
     }
+
+    fn set_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+        policy: Option<&GpuPolicy>,
+    ) -> Result<(), CoreError> {
+        self.inner.set_experiment_gpu_policy(exp_id, policy)
+    }
+
+    fn get_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<GpuPolicy>, CoreError> {
+        self.inner.get_experiment_gpu_policy(exp_id)
+    }
 }
 
 pub(crate) struct UncoordMetricLogProcessor;
@@ -2358,5 +2413,97 @@ impl CommandExecutor for LiveSubprocessExecutor {
                 duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod gpu_policy_double_tests {
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use siftrun_core::{
+        CONFIG_SCHEMA_VERSION, ErrorCode, ExecTargetSpec, ExperimentId, ExperimentStore, GpuPolicy,
+        NewExperiment, WorkspaceId, WorkspaceRecord,
+    };
+
+    use super::{InMemoryStore, ObservingTerminalStore};
+
+    #[test]
+    fn in_memory_and_observing_store_gpu_policy_semantics_match_sqlite()
+    -> Result<(), Box<dyn Error>> {
+        let base = Arc::new(InMemoryStore::new());
+        let observing = ObservingTerminalStore::new(Arc::clone(&base), PathBuf::from("."));
+        let ws_id = WorkspaceId::new("ws_gpu_double")?;
+        observing.ensure_workspace(&WorkspaceRecord {
+            workspace_id: ws_id.clone(),
+            root_path: ".".to_owned(),
+            config_version: CONFIG_SCHEMA_VERSION,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })?;
+        let exp_id = ExperimentId::new("exp_double_gpu_01")?;
+        observing.create_experiment(&NewExperiment {
+            exp_id: exp_id.clone(),
+            workspace_id: ws_id,
+            name: "double_gpu".to_owned(),
+            idempotency_key: None,
+            command: vec!["python".to_owned(), "train.py".to_owned()],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 60,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 2,
+        })?;
+        assert_eq!(observing.get_experiment_gpu_policy(&exp_id)?, None);
+        for policy in [
+            GpuPolicy::Auto,
+            GpuPolicy::None,
+            GpuPolicy::Pin { index: 1 },
+            GpuPolicy::MinVramMb { mb: 8192 },
+        ] {
+            observing.set_experiment_gpu_policy(&exp_id, Some(&policy))?;
+            assert_eq!(observing.get_experiment_gpu_policy(&exp_id)?, Some(policy));
+        }
+        let invalid = GpuPolicy::MinVramMb { mb: 0 };
+        assert_eq!(
+            observing
+                .set_experiment_gpu_policy(&exp_id, Some(&invalid))
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        assert_eq!(
+            observing.get_experiment_gpu_policy(&exp_id)?,
+            Some(GpuPolicy::MinVramMb { mb: 8192 })
+        );
+        observing.set_experiment_gpu_policy(&exp_id, None)?;
+        assert_eq!(observing.get_experiment_gpu_policy(&exp_id)?, None);
+        let missing = ExperimentId::new("exp_double_missing")?;
+        assert_eq!(
+            observing
+                .get_experiment_gpu_policy(&missing)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+        assert_eq!(
+            observing
+                .set_experiment_gpu_policy(&missing, Some(&GpuPolicy::Auto))
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+        assert_eq!(
+            observing
+                .set_experiment_gpu_policy(&missing, Some(&invalid))
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        Ok(())
     }
 }
