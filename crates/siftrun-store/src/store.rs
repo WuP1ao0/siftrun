@@ -7,13 +7,14 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use siftrun_core::{
-    ArtifactChangeKind, ArtifactEntry, ArtifactRef, AuditSummary, CompressionStats, CoreError,
-    EarlyStopGuard, ExecTargetSpec, ExperimentBrief, ExperimentEventRecord, ExperimentId,
-    ExperimentRecord, ExperimentStatus, ExperimentStore, ExtractedMetric, GpuPolicy,
-    LogChunkRecord, LogStream, MAX_LOG_LIMIT, MetricQuery, MetricRecord, MetricSpecialValue,
-    NewExperiment, NewLogChunk, ReproBookmark, ReproBookmarkKind, RunLineage, StatusCounts,
-    StatusTransition, WorkspaceId, WorkspaceRecord, validate_env_map, validate_experiment_name,
-    validate_relative_path, validate_timeout_secs,
+    ArtifactChangeKind, ArtifactEntry, ArtifactRef, AssetCacheRecord, AuditSummary,
+    CompressionStats, CoreError, EarlyStopGuard, ExecTargetSpec, ExperimentBrief,
+    ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus, ExperimentStore,
+    ExtractedMetric, GpuPolicy, GuardGoal, LogChunkRecord, LogStream, MAX_LOG_LIMIT, MetricQuery,
+    MetricRecord, MetricSpecialValue, NewExperiment, NewLogChunk, PaperChunkKind, PaperChunkRecord,
+    PaperClaimRecord, PaperClaimStatus, PaperDocRecord, PaperSourceKind, ReproBookmark,
+    ReproBookmarkKind, RunLineage, StatusCounts, StatusTransition, WorkspaceId, WorkspaceRecord,
+    validate_env_map, validate_experiment_name, validate_relative_path, validate_timeout_secs,
 };
 
 use crate::error::{
@@ -47,6 +48,19 @@ const REPRO_BOOKMARK_COLUMNS: &str = "\
 const RUN_LINEAGE_COLUMNS: &str = "\
     exp_id, git_head, git_dirty, dirty_diff_sha256, diff_truncated, \
     command_fingerprint, env_fingerprint, hyperparams_json, created_at_ms";
+const ASSET_CACHE_COLUMNS: &str = "\
+    asset_id, source_url, sha256, size_bytes, cache_path, created_at_ms, last_used_at_ms";
+const PAPER_DOC_COLUMNS: &str = "\
+    doc_id, workspace_id, source_kind, source_ref, title, source_sha256, \
+    chunk_count, claim_count, imported_at_ms";
+const PAPER_CHUNK_COLUMNS: &str = "\
+    chunk_id, doc_id, kind, ordinal, label, title, content, source_file, line_start";
+const PAPER_CHUNK_JOIN_COLUMNS: &str = "\
+    pc.chunk_id, pc.doc_id, pc.kind, pc.ordinal, pc.label, pc.title, \
+    pc.content, pc.source_file, pc.line_start";
+const PAPER_CLAIM_COLUMNS: &str = "\
+    claim_id, doc_id, table_id, method_label, metric_name, goal, \
+    expected_value, tolerance, unit, dataset, status";
 
 const LATEST_SERIES_AND_ANOMALIES_SQL: &str = "\
     SELECT m.metric_id, m.exp_id, m.name, m.step, m.epoch, m.value_f64, m.special_value, \
@@ -160,6 +174,7 @@ impl ExperimentStore for SqliteExperimentStore {
         let cwd_rel = validate_relative_path(&exp.cwd_rel)?;
         validate_env_map(&exp.env)?;
         validate_timeout_secs(exp.timeout_secs)?;
+        exp.target.validate()?;
         if exp.attempt_number == 0 {
             return Err(CoreError::InvalidInput(
                 "attempt_number must be at least 1".to_owned(),
@@ -1444,6 +1459,833 @@ impl ExperimentStore for SqliteExperimentStore {
             }
         }
     }
+
+    fn upsert_asset_cache(&self, record: &AssetCacheRecord) -> Result<(), CoreError> {
+        if record.asset_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "asset_id must not be empty".to_owned(),
+            ));
+        }
+        if record.source_url.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "source_url must not be empty".to_owned(),
+            ));
+        }
+        if record.sha256.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "sha256 must not be empty".to_owned(),
+            ));
+        }
+        if record.cache_path.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "cache_path must not be empty".to_owned(),
+            ));
+        }
+        let size_bytes_i64 = i64::try_from(record.size_bytes).map_err(|_| {
+            CoreError::InvalidInput(format!(
+                "asset_cache.size_bytes exceeds SQLite i64 range: {}",
+                record.size_bytes
+            ))
+        })?;
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO asset_cache ( \
+                 asset_id, source_url, sha256, size_bytes, cache_path, created_at_ms, last_used_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(asset_id) DO UPDATE SET \
+                 source_url = excluded.source_url, \
+                 sha256 = excluded.sha256, \
+                 size_bytes = excluded.size_bytes, \
+                 cache_path = excluded.cache_path, \
+                 last_used_at_ms = excluded.last_used_at_ms;",
+            params![
+                record.asset_id.as_str(),
+                record.source_url.as_str(),
+                record.sha256.as_str(),
+                size_bytes_i64,
+                record.cache_path.as_str(),
+                record.created_at_ms,
+                record.last_used_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("upsert asset_cache", err))?;
+        Ok(())
+    }
+
+    fn get_asset_cache(&self, asset_id: &str) -> Result<Option<AssetCacheRecord>, CoreError> {
+        let sql = format!("SELECT {ASSET_CACHE_COLUMNS} FROM asset_cache WHERE asset_id = ?1;");
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare get_asset_cache", err))?;
+        let mut rows = stmt
+            .query(params![asset_id])
+            .map_err(|err| sqlite_err("query get_asset_cache", err))?;
+        match rows
+            .next()
+            .map_err(|err| sqlite_err("fetch get_asset_cache", err))?
+        {
+            Some(row) => Ok(Some(decode_asset_cache_record(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn replace_paper_doc_and_contents(
+        &self,
+        doc: &PaperDocRecord,
+        chunks: &[PaperChunkRecord],
+        claims: &[PaperClaimRecord],
+    ) -> Result<(), CoreError> {
+        validate_paper_doc_batch(doc, chunks, claims)?;
+        let chunk_count_u32 = u32::try_from(chunks.len()).map_err(|_| {
+            CoreError::InvalidInput("paper chunk count exceeds u32 range".to_owned())
+        })?;
+        let claim_count_u32 = u32::try_from(claims.len()).map_err(|_| {
+            CoreError::InvalidInput("paper claim count exceeds u32 range".to_owned())
+        })?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin replace_paper_doc_and_contents transaction", err))?;
+
+        let ws_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM workspaces WHERE workspace_id = ?1;",
+                params![doc.workspace_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query workspace existence for paper_docs", err))?;
+        if ws_exists.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "workspace not found: {}",
+                doc.workspace_id
+            )));
+        }
+
+        let existing_workspace: Option<String> = tx
+            .query_row(
+                "SELECT workspace_id FROM paper_docs WHERE doc_id = ?1;",
+                params![doc.doc_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("query existing paper_doc workspace", err))?;
+        if let Some(existing_ws) = existing_workspace
+            && existing_ws != doc.workspace_id.as_str()
+        {
+            return Err(CoreError::InvalidInput(
+                "paper doc belongs to another workspace".to_owned(),
+            ));
+        }
+
+        tx.execute(
+            "DELETE FROM paper_chunks WHERE doc_id = ?1;",
+            params![doc.doc_id.as_str()],
+        )
+        .map_err(|err| sqlite_err("delete old paper_chunks", err))?;
+
+        tx.execute(
+            "DELETE FROM paper_claims WHERE doc_id = ?1;",
+            params![doc.doc_id.as_str()],
+        )
+        .map_err(|err| sqlite_err("delete old paper_claims", err))?;
+
+        tx.execute(
+            "INSERT INTO paper_docs ( \
+                 doc_id, workspace_id, source_kind, source_ref, title, source_sha256, \
+                 chunk_count, claim_count, imported_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(doc_id) DO UPDATE SET \
+                 source_kind = excluded.source_kind, \
+                 source_ref = excluded.source_ref, \
+                 title = excluded.title, \
+                 source_sha256 = excluded.source_sha256, \
+                 chunk_count = excluded.chunk_count, \
+                 claim_count = excluded.claim_count, \
+                 imported_at_ms = excluded.imported_at_ms;",
+            params![
+                doc.doc_id.as_str(),
+                doc.workspace_id.as_str(),
+                doc.source_kind.as_str(),
+                doc.source_ref.as_str(),
+                doc.title.as_deref(),
+                doc.source_sha256.as_str(),
+                u32_to_i64(chunk_count_u32),
+                u32_to_i64(claim_count_u32),
+                doc.imported_at_ms,
+            ],
+        )
+        .map_err(|err| sqlite_err("upsert paper_doc", err))?;
+
+        {
+            let mut chunk_stmt = tx
+                .prepare(
+                    "INSERT INTO paper_chunks ( \
+                         chunk_id, doc_id, kind, ordinal, label, title, content, \
+                         source_file, line_start \
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+                )
+                .map_err(|err| sqlite_err("prepare insert paper_chunk", err))?;
+            for chunk in chunks {
+                chunk_stmt
+                    .execute(params![
+                        chunk.chunk_id.as_str(),
+                        chunk.doc_id.as_str(),
+                        chunk.kind.as_str(),
+                        u32_to_i64(chunk.ordinal),
+                        chunk.label.as_deref(),
+                        chunk.title.as_str(),
+                        chunk.content.as_str(),
+                        chunk.source_file.as_deref(),
+                        chunk.line_start.map(u32_to_i64),
+                    ])
+                    .map_err(|err| sqlite_err("insert paper_chunk", err))?;
+            }
+        }
+
+        {
+            let mut claim_stmt = tx
+                .prepare(
+                    "INSERT INTO paper_claims ( \
+                         claim_id, doc_id, table_id, method_label, metric_name, goal, \
+                         expected_value, tolerance, unit, dataset, status \
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+                )
+                .map_err(|err| sqlite_err("prepare insert paper_claim", err))?;
+            for claim in claims {
+                claim_stmt
+                    .execute(params![
+                        claim.claim_id.as_str(),
+                        claim.doc_id.as_str(),
+                        claim.table_id.as_str(),
+                        claim.method_label.as_str(),
+                        claim.metric_name.as_str(),
+                        claim.goal.as_str(),
+                        claim.expected_value,
+                        claim.tolerance,
+                        claim.unit.as_deref(),
+                        claim.dataset.as_deref(),
+                        claim.status.as_str(),
+                    ])
+                    .map_err(|err| sqlite_err("insert paper_claim", err))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit replace_paper_doc_and_contents transaction", err))?;
+        Ok(())
+    }
+
+    fn get_paper_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+    ) -> Result<Option<PaperDocRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {PAPER_DOC_COLUMNS} \
+             FROM paper_docs \
+             WHERE doc_id = ?1 AND workspace_id = ?2;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare get_paper_doc", err))?;
+        let mut rows = stmt
+            .query(params![doc_id, workspace_id.as_str()])
+            .map_err(|err| sqlite_err("query get_paper_doc", err))?;
+        match rows
+            .next()
+            .map_err(|err| sqlite_err("fetch get_paper_doc", err))?
+        {
+            Some(row) => Ok(Some(decode_paper_doc_record(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_paper_docs(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PaperDocRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {PAPER_DOC_COLUMNS} \
+             FROM paper_docs \
+             WHERE workspace_id = ?1 \
+             ORDER BY imported_at_ms DESC, doc_id ASC;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_paper_docs", err))?;
+        let mut rows = stmt
+            .query(params![workspace_id.as_str()])
+            .map_err(|err| sqlite_err("query list_paper_docs", err))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_paper_docs", err))?
+        {
+            out.push(decode_paper_doc_record(row)?);
+        }
+        Ok(out)
+    }
+
+    fn list_paper_chunks(
+        &self,
+        doc_id: &str,
+        kind: Option<PaperChunkKind>,
+        limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = usize_limit_to_i64(limit);
+        let kind_str = kind.map(PaperChunkKind::as_str);
+        let sql = format!(
+            "SELECT {PAPER_CHUNK_COLUMNS} \
+             FROM paper_chunks \
+             WHERE doc_id = ?1 \
+               AND (?2 IS NULL OR kind = ?2) \
+             ORDER BY ordinal ASC, chunk_id ASC \
+             LIMIT ?3;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_paper_chunks", err))?;
+        let mut rows = stmt
+            .query(params![doc_id, kind_str, limit_i64])
+            .map_err(|err| sqlite_err("query list_paper_chunks", err))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_paper_chunks", err))?
+        {
+            out.push(decode_paper_chunk_record(row)?);
+        }
+        Ok(out)
+    }
+
+    fn search_paper_chunks_fts(
+        &self,
+        doc_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperChunkRecord>, CoreError> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms = extract_search_terms(query);
+        let escaped_query = format_fts5_query(&terms);
+        let fallback_terms = if terms.is_empty() {
+            extract_symbol_fallback_terms(query)
+        } else {
+            terms.clone()
+        };
+        if fallback_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut results = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        if let Some(escaped) = escaped_query.as_deref()
+            && let Ok(fts_hits) = query_paper_chunks_fts(&conn, doc_id, escaped, &terms, limit)
+        {
+            for chunk in fts_hits {
+                if seen_ids.insert(chunk.chunk_id.clone()) {
+                    results.push(chunk);
+                    if results.len() >= limit {
+                        return Ok(results);
+                    }
+                }
+            }
+        }
+
+        let remaining = limit.saturating_sub(results.len());
+        if remaining > 0 {
+            let fallback_hits =
+                query_paper_chunks_fallback(&conn, doc_id, &fallback_terms, &seen_ids, remaining)?;
+            for chunk in fallback_hits {
+                if seen_ids.insert(chunk.chunk_id.clone()) {
+                    results.push(chunk);
+                    if results.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn list_paper_claims(
+        &self,
+        doc_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperClaimRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = usize_limit_to_i64(limit);
+        let sql = format!(
+            "SELECT {PAPER_CLAIM_COLUMNS} \
+             FROM paper_claims \
+             WHERE doc_id = ?1 \
+             ORDER BY table_id ASC, method_label ASC, metric_name ASC, claim_id ASC \
+             LIMIT ?2;"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| sqlite_err("prepare list_paper_claims", err))?;
+        let mut rows = stmt
+            .query(params![doc_id, limit_i64])
+            .map_err(|err| sqlite_err("query list_paper_claims", err))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| sqlite_err("iterate list_paper_claims", err))?
+        {
+            out.push(decode_paper_claim_record(row)?);
+        }
+        Ok(out)
+    }
+
+    fn update_paper_claim_status(
+        &self,
+        claim_id: &str,
+        status: PaperClaimStatus,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE paper_claims SET status = ?1 WHERE claim_id = ?2;",
+                params![status.as_str(), claim_id],
+            )
+            .map_err(|err| sqlite_err("update paper claim status", err))?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "paper claim not found: {claim_id}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn usize_limit_to_i64(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+fn validate_paper_doc_batch(
+    doc: &PaperDocRecord,
+    chunks: &[PaperChunkRecord],
+    claims: &[PaperClaimRecord],
+) -> Result<(), CoreError> {
+    if doc.doc_id.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "paper doc_id must not be empty".to_owned(),
+        ));
+    }
+    if doc.source_ref.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "paper source_ref must not be empty".to_owned(),
+        ));
+    }
+    if doc.source_sha256.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "paper source_sha256 must not be empty".to_owned(),
+        ));
+    }
+    for chunk in chunks {
+        if chunk.doc_id != doc.doc_id {
+            return Err(CoreError::InvalidInput(format!(
+                "paper chunk '{}' doc_id '{}' does not match doc '{}'",
+                chunk.chunk_id, chunk.doc_id, doc.doc_id
+            )));
+        }
+        if chunk.chunk_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper chunk_id must not be empty".to_owned(),
+            ));
+        }
+    }
+    for claim in claims {
+        if claim.doc_id != doc.doc_id {
+            return Err(CoreError::InvalidInput(format!(
+                "paper claim '{}' doc_id '{}' does not match doc '{}'",
+                claim.claim_id, claim.doc_id, doc.doc_id
+            )));
+        }
+        if claim.claim_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper claim_id must not be empty".to_owned(),
+            ));
+        }
+        if claim.table_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper claim table_id must not be empty".to_owned(),
+            ));
+        }
+        if claim.method_label.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper claim method_label must not be empty".to_owned(),
+            ));
+        }
+        if claim.metric_name.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "paper claim metric_name must not be empty".to_owned(),
+            ));
+        }
+        if !claim.expected_value.is_finite() {
+            return Err(CoreError::InvalidInput(format!(
+                "paper claim '{}' expected_value must be finite",
+                claim.claim_id
+            )));
+        }
+        if !claim.tolerance.is_none_or(|t| t.is_finite() && t >= 0.0) {
+            return Err(CoreError::InvalidInput(format!(
+                "paper claim '{}' tolerance must be finite and non-negative",
+                claim.claim_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extract_symbol_fallback_terms(query: &str) -> Vec<String> {
+    let sanitized: String = query.chars().filter(|&ch| ch != '\0').collect();
+    let mut terms = Vec::new();
+    for raw in sanitized.split_whitespace() {
+        let unquoted = raw.trim_matches('"');
+        if !unquoted.is_empty() && !terms.iter().any(|existing| existing == unquoted) {
+            terms.push(unquoted.to_owned());
+        }
+    }
+    terms
+}
+
+fn query_paper_chunks_fts(
+    conn: &Connection,
+    doc_id: &str,
+    escaped_query: &str,
+    terms: &[String],
+    limit: usize,
+) -> Result<Vec<PaperChunkRecord>, CoreError> {
+    let sql = format!(
+        "SELECT {PAPER_CHUNK_JOIN_COLUMNS} \
+         FROM paper_chunks_fts \
+         INNER JOIN paper_chunks pc ON pc.row_id = paper_chunks_fts.rowid \
+         WHERE paper_chunks_fts MATCH ?1 AND pc.doc_id = ?2 \
+         ORDER BY bm25(paper_chunks_fts), pc.ordinal ASC, pc.chunk_id ASC;"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare query_paper_chunks_fts", err))?;
+    let mut rows = stmt
+        .query(params![escaped_query, doc_id])
+        .map_err(|err| sqlite_err("query query_paper_chunks_fts", err))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err("iterate query_paper_chunks_fts", err))?
+    {
+        let candidate = decode_paper_chunk_record(row)?;
+        if paper_chunk_matches_terms(&candidate.title, &candidate.content, terms) {
+            out.push(candidate);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn query_paper_chunks_fallback(
+    conn: &Connection,
+    doc_id: &str,
+    terms: &[String],
+    seen_ids: &HashSet<String>,
+    limit: usize,
+) -> Result<Vec<PaperChunkRecord>, CoreError> {
+    let partitioned = partition_search_terms(terms);
+    let sql_ascii_count = partitioned
+        .ascii_lower
+        .len()
+        .min(MAX_SQL_ASCII_TERM_PREDICATES);
+    let mut bound_values = vec![Value::Text(doc_id.to_owned())];
+    let mut sql = format!(
+        "SELECT {PAPER_CHUNK_COLUMNS} \
+         FROM paper_chunks \
+         WHERE doc_id = ?1"
+    );
+    for term in &partitioned.ascii_lower[..sql_ascii_count] {
+        let idx = bound_values.len() + 1;
+        sql.push_str(&format!(
+            " AND (instr(lower(title), lower(?{idx})) > 0 OR instr(lower(content), lower(?{idx})) > 0)"
+        ));
+        bound_values.push(Value::Text(term.clone()));
+    }
+    sql.push_str(" ORDER BY ordinal ASC, chunk_id ASC;");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| sqlite_err("prepare query_paper_chunks_fallback", err))?;
+    let mut rows = stmt
+        .query(params_from_iter(bound_values.iter()))
+        .map_err(|err| sqlite_err("query query_paper_chunks_fallback", err))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err("iterate query_paper_chunks_fallback", err))?
+    {
+        let candidate = decode_paper_chunk_record(row)?;
+        if seen_ids.contains(&candidate.chunk_id) {
+            continue;
+        }
+        if paper_chunk_matches_terms(&candidate.title, &candidate.content, terms) {
+            out.push(candidate);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn paper_chunk_matches_terms(title: &str, content: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let has_unicode = terms.iter().any(|term| !term.is_ascii());
+    let (title_lower, content_lower) = if has_unicode {
+        (Some(title.to_lowercase()), Some(content.to_lowercase()))
+    } else {
+        (None, None)
+    };
+    for term in terms {
+        if term.is_ascii() {
+            if !contains_ignore_ascii_case(title, term)
+                && !contains_ignore_ascii_case(content, term)
+            {
+                return false;
+            }
+        } else {
+            let lowered = term.to_lowercase();
+            let in_title = title_lower
+                .as_deref()
+                .is_some_and(|hay| hay.contains(&lowered));
+            let in_content = content_lower
+                .as_deref()
+                .is_some_and(|hay| hay.contains(&lowered));
+            if !in_title && !in_content {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn decode_asset_cache_record(row: &Row<'_>) -> Result<AssetCacheRecord, CoreError> {
+    let asset_id: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode asset_cache.asset_id", err))?;
+    let source_url: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode asset_cache.source_url", err))?;
+    let sha256: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode asset_cache.sha256", err))?;
+    let size_bytes_raw: i64 = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode asset_cache.size_bytes", err))?;
+    let cache_path: String = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode asset_cache.cache_path", err))?;
+    let created_at_ms: i64 = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode asset_cache.created_at_ms", err))?;
+    let last_used_at_ms: i64 = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode asset_cache.last_used_at_ms", err))?;
+    let size_bytes = i64_to_u64("asset_cache.size_bytes", size_bytes_raw)?;
+    Ok(AssetCacheRecord {
+        asset_id,
+        source_url,
+        sha256,
+        size_bytes,
+        cache_path,
+        created_at_ms,
+        last_used_at_ms,
+    })
+}
+
+fn decode_paper_doc_record(row: &Row<'_>) -> Result<PaperDocRecord, CoreError> {
+    let doc_id: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode paper_docs.doc_id", err))?;
+    let workspace_id_raw: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode paper_docs.workspace_id", err))?;
+    let source_kind_raw: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode paper_docs.source_kind", err))?;
+    let source_ref: String = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode paper_docs.source_ref", err))?;
+    let title: Option<String> = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode paper_docs.title", err))?;
+    let source_sha256: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode paper_docs.source_sha256", err))?;
+    let chunk_count_raw: i64 = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode paper_docs.chunk_count", err))?;
+    let claim_count_raw: i64 = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode paper_docs.claim_count", err))?;
+    let imported_at_ms: i64 = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode paper_docs.imported_at_ms", err))?;
+
+    let workspace_id = WorkspaceId::new(workspace_id_raw)
+        .map_err(|err| corrupted_row("paper_docs.workspace_id", err.to_string()))?;
+    let source_kind = PaperSourceKind::from_str(&source_kind_raw)
+        .map_err(|err| corrupted_row("paper_docs.source_kind", err.to_string()))?;
+    let chunk_count = i64_to_u32("paper_docs.chunk_count", chunk_count_raw)?;
+    let claim_count = i64_to_u32("paper_docs.claim_count", claim_count_raw)?;
+
+    Ok(PaperDocRecord {
+        doc_id,
+        workspace_id,
+        source_kind,
+        source_ref,
+        title,
+        source_sha256,
+        chunk_count,
+        claim_count,
+        imported_at_ms,
+    })
+}
+
+fn decode_paper_chunk_record(row: &Row<'_>) -> Result<PaperChunkRecord, CoreError> {
+    let chunk_id: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode paper_chunks.chunk_id", err))?;
+    let doc_id: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode paper_chunks.doc_id", err))?;
+    let kind_raw: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode paper_chunks.kind", err))?;
+    let ordinal_raw: i64 = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode paper_chunks.ordinal", err))?;
+    let label: Option<String> = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode paper_chunks.label", err))?;
+    let title: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode paper_chunks.title", err))?;
+    let content: String = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode paper_chunks.content", err))?;
+    let source_file: Option<String> = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode paper_chunks.source_file", err))?;
+    let line_start_raw: Option<i64> = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode paper_chunks.line_start", err))?;
+
+    let kind = PaperChunkKind::from_str(&kind_raw)
+        .map_err(|err| corrupted_row("paper_chunks.kind", err.to_string()))?;
+    let ordinal = i64_to_u32("paper_chunks.ordinal", ordinal_raw)?;
+    let line_start = match line_start_raw {
+        Some(v) => Some(i64_to_u32("paper_chunks.line_start", v)?),
+        None => None,
+    };
+
+    Ok(PaperChunkRecord {
+        chunk_id,
+        doc_id,
+        kind,
+        ordinal,
+        label,
+        title,
+        content,
+        source_file,
+        line_start,
+    })
+}
+
+fn decode_paper_claim_record(row: &Row<'_>) -> Result<PaperClaimRecord, CoreError> {
+    let claim_id: String = row
+        .get(0)
+        .map_err(|err| sqlite_err("decode paper_claims.claim_id", err))?;
+    let doc_id: String = row
+        .get(1)
+        .map_err(|err| sqlite_err("decode paper_claims.doc_id", err))?;
+    let table_id: String = row
+        .get(2)
+        .map_err(|err| sqlite_err("decode paper_claims.table_id", err))?;
+    let method_label: String = row
+        .get(3)
+        .map_err(|err| sqlite_err("decode paper_claims.method_label", err))?;
+    let metric_name: String = row
+        .get(4)
+        .map_err(|err| sqlite_err("decode paper_claims.metric_name", err))?;
+    let goal_raw: String = row
+        .get(5)
+        .map_err(|err| sqlite_err("decode paper_claims.goal", err))?;
+    let expected_value: f64 = row
+        .get(6)
+        .map_err(|err| sqlite_err("decode paper_claims.expected_value", err))?;
+    let tolerance: Option<f64> = row
+        .get(7)
+        .map_err(|err| sqlite_err("decode paper_claims.tolerance", err))?;
+    let unit: Option<String> = row
+        .get(8)
+        .map_err(|err| sqlite_err("decode paper_claims.unit", err))?;
+    let dataset: Option<String> = row
+        .get(9)
+        .map_err(|err| sqlite_err("decode paper_claims.dataset", err))?;
+    let status_raw: String = row
+        .get(10)
+        .map_err(|err| sqlite_err("decode paper_claims.status", err))?;
+
+    let goal = GuardGoal::from_str(&goal_raw)
+        .map_err(|err| corrupted_row("paper_claims.goal", err.to_string()))?;
+    let status = PaperClaimStatus::from_str(&status_raw)
+        .map_err(|err| corrupted_row("paper_claims.status", err.to_string()))?;
+    if !expected_value.is_finite() {
+        return Err(corrupted_row(
+            "paper_claims.expected_value",
+            "expected_value must be finite",
+        ));
+    }
+    if !tolerance.is_none_or(|t| t.is_finite() && t >= 0.0) {
+        return Err(corrupted_row(
+            "paper_claims.tolerance",
+            "tolerance must be finite and non-negative",
+        ));
+    }
+
+    Ok(PaperClaimRecord {
+        claim_id,
+        doc_id,
+        table_id,
+        method_label,
+        metric_name,
+        goal,
+        expected_value,
+        tolerance,
+        unit,
+        dataset,
+        status,
+    })
 }
 
 struct ArtifactSearchRow {
