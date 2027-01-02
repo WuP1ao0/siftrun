@@ -1162,6 +1162,8 @@ fn l1_diagnostic_and_summary_fatal_parity_across_all_families() -> Result<(), Bo
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(
@@ -1237,6 +1239,8 @@ fn l1_diagnostic_and_summary_fatal_parity_across_all_families() -> Result<(), Bo
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(envelope.status, EnvelopeStatus::Ok);
@@ -1319,6 +1323,8 @@ fn l1_diagnostic_and_summary_linear_time_on_adversarial_inputs() -> Result<(), B
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(
@@ -1389,6 +1395,8 @@ fn sqlite_store_and_worker_search_and_metrics_e2e_parity() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(cpp_env.status, EnvelopeStatus::Ok);
@@ -1438,6 +1446,8 @@ fn sqlite_store_and_worker_search_and_metrics_e2e_parity() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(10),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(phrase_env.status, EnvelopeStatus::Ok);
@@ -1492,6 +1502,8 @@ fn sqlite_store_and_worker_search_and_metrics_e2e_parity() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(10),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(dual_env.status, EnvelopeStatus::Ok);
@@ -1565,6 +1577,8 @@ fn sqlite_store_and_worker_search_and_metrics_e2e_parity() -> Result<(), Box<dyn
             metric_names: Some(filter_names),
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(worker_metrics_env.status, EnvelopeStatus::Ok);
@@ -1679,6 +1693,8 @@ fn sqlite_and_worker_dual_stream_shared_seq_cursor_pagination_lock() -> Result<(
                     metric_names: None,
                     cursor: cursor.clone(),
                     limit: Some(limit),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             assert!(
@@ -1727,6 +1743,8 @@ fn sqlite_and_worker_dual_stream_shared_seq_cursor_pagination_lock() -> Result<(
                 metric_names: None,
                 cursor: tail_cursor.clone(),
                 limit: Some(1),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -2045,6 +2063,8 @@ fn l2_cycle23_inductor_hf_pip_compaction_and_notice_antifp_lock() -> Result<(), 
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -2152,6 +2172,8 @@ fn l2_cycle24_epoch_bracket_coords_notebook_rollup_and_ssh_traversal_lock()
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
@@ -2422,6 +2444,8 @@ fn l2_cycle25_multiword_markdown_and_deepspeed_vllm_lock() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
@@ -2530,6 +2554,8 @@ fn l2_cycle25_multiword_markdown_and_deepspeed_vllm_lock() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -2618,6 +2644,8 @@ fn l2_cycle26_quoted_phrase_store_parity_metrics_and_ray_lightning_lock()
             metric_names: None,
             cursor: None,
             limit: Some(3),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -2730,6 +2758,8 @@ fn l2_cycle26_quoted_phrase_store_parity_metrics_and_ray_lightning_lock()
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
@@ -2822,6 +2852,8 @@ fn l2_cycle26_quoted_phrase_store_parity_metrics_and_ray_lightning_lock()
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -3049,6 +3081,8 @@ fn c27_keras3_bar_and_rich_table_border_compaction_lock() -> Result<(), Box<dyn 
             metric_names: Some(vec!["val_accuracy".to_owned(), "val_loss".to_owned()]),
             cursor: None,
             limit: Some(10),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
@@ -3073,6 +3107,8 @@ fn c27_keras3_bar_and_rich_table_border_compaction_lock() -> Result<(), Box<dyn 
             metric_names: None,
             cursor: None,
             limit: Some(50),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -3229,6 +3265,8 @@ fn c27_nn_module_dump_compaction_and_summary_parity_lock() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(50),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -3269,6 +3307,8 @@ fn c27_nn_module_dump_compaction_and_summary_parity_lock() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -3340,6 +3380,8 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -3407,6 +3449,8 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -3505,6 +3549,8 @@ fn assert_c28_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -3581,6 +3627,8 @@ fn assert_c28_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -3708,6 +3756,8 @@ fn c28_iou_range_metrics_zero_corruption_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -3845,6 +3895,8 @@ fn c28_hf_banner_hygiene_and_peft_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -4033,6 +4085,8 @@ fn assert_c29_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -4109,6 +4163,8 @@ fn assert_c29_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -4260,6 +4316,8 @@ fn c29_hf_logger_compaction_and_signal_preservation_lock() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(25),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -4299,6 +4357,8 @@ fn c29_hf_logger_compaction_and_signal_preservation_lock() -> Result<(), Box<dyn
             metric_names: Some(vec!["loss".to_owned()]),
             cursor: None,
             limit: Some(10),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -4331,6 +4391,8 @@ fn c29_hf_logger_compaction_and_signal_preservation_lock() -> Result<(), Box<dyn
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -4501,6 +4563,8 @@ fn assert_c30_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -4577,6 +4641,8 @@ fn assert_c30_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -4684,6 +4750,8 @@ fn c30_pt23_cpp_compaction_and_error_preservation_lock() -> Result<(), Box<dyn E
             metric_names: None,
             cursor: None,
             limit: Some(25),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -4725,6 +4793,8 @@ fn c30_pt23_cpp_compaction_and_error_preservation_lock() -> Result<(), Box<dyn E
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -4902,6 +4972,8 @@ fn c30_sacrebleu_v1_and_grad_norm_metrics_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5128,6 +5200,8 @@ fn assert_c31_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -5204,6 +5278,8 @@ fn assert_c31_fatal_parity_batch(
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(
@@ -5285,6 +5361,8 @@ fn c31_nccl_info_antifp_differential_parity_lock() -> Result<(), Box<dyn Error>>
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5344,6 +5422,8 @@ fn c31_nccl_info_antifp_differential_parity_lock() -> Result<(), Box<dyn Error>>
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5398,6 +5478,8 @@ fn c31_nccl_info_antifp_differential_parity_lock() -> Result<(), Box<dyn Error>>
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5521,6 +5603,8 @@ fn c31_split_metrics_zero_collision_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5586,6 +5670,8 @@ fn c31_split_metrics_zero_collision_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded_antifp.len() <= MAX_ENVELOPE_BYTES);
@@ -5691,6 +5777,8 @@ fn c31_s3_mamba_compaction_and_fatal_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(25),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5732,6 +5820,8 @@ fn c31_s3_mamba_compaction_and_fatal_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -5801,6 +5891,8 @@ fn c31_s3_mamba_compaction_and_fatal_lock() -> Result<(), Box<dyn Error>> {
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded_diff_tail.len() <= MAX_ENVELOPE_BYTES);
@@ -5913,13 +6005,18 @@ fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<
         serialized.len(),
         siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES
     );
-    assert_eq!(siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES, 4_400);
+    assert_eq!(siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES, 4_900);
     assert!(serialized.contains("include_artifacts_tree"));
     assert!(serialized.contains("capture_artifacts"));
     assert!(serialized.contains("artifacts"));
+    assert!(serialized.contains("compare"));
+    assert!(serialized.contains("compare_exp_ids"));
+    assert!(serialized.contains("external_runs"));
     assert!(!serialized.contains("$defs"));
     let mode: LogQueryMode = serde_json::from_str("\"artifacts\"")?;
     assert_eq!(mode, LogQueryMode::Artifacts);
+    let cmp_mode: LogQueryMode = serde_json::from_str("\"compare\"")?;
+    assert_eq!(cmp_mode, LogQueryMode::Compare);
     let mut submit = ExpSubmitInput {
         name: "phase_a_parity".to_owned(),
         command: vec!["python".to_owned(), "train.py".to_owned()],
@@ -5950,6 +6047,7 @@ struct ParityInMemoryState {
     events: HashMap<ExperimentId, Vec<ExperimentEventRecord>>,
     metrics: HashMap<ExperimentId, Vec<MetricRecord>>,
     artifacts: Vec<(ExperimentId, ArtifactEntry, i64, u64)>,
+    run_lineages: BTreeMap<ExperimentId, siftrun_core::RunLineage>,
     next_event_id: i64,
     next_metric_id: i64,
     next_artifact_id: u64,
@@ -6337,6 +6435,29 @@ impl ExperimentStore for InMemoryStore {
             .map(|(_, entry, _, _)| entry.clone())
             .collect())
     }
+
+    fn record_run_lineage(&self, lineage: &siftrun_core::RunLineage) -> Result<(), CoreError> {
+        lineage.validate()?;
+        let mut guard = lock_parity_store(&self.state);
+        if !guard.experiments.contains_key(&lineage.exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {}",
+                lineage.exp_id
+            )));
+        }
+        guard
+            .run_lineages
+            .insert(lineage.exp_id.clone(), lineage.clone());
+        Ok(())
+    }
+
+    fn get_run_lineage(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<siftrun_core::RunLineage>, CoreError> {
+        let guard = lock_parity_store(&self.state);
+        Ok(guard.run_lineages.get(exp_id).cloned())
+    }
 }
 
 fn seed_parity_brief_store<S: ExperimentStore>(
@@ -6596,6 +6717,267 @@ fn phase_a_repro_brief_sqlite_and_in_memory_parity_lock() -> Result<(), Box<dyn 
     assert_eq!(
         sqlite_brief.open_failures[0].exp_id,
         ExperimentId::new("exp_parity_after_ok_fail")?
+    );
+    Ok(())
+}
+
+fn seed_parity_compare_store<S: ExperimentStore>(
+    store: &S,
+    workspace_id: &WorkspaceId,
+) -> Result<(ExperimentId, ExperimentId, ExperimentId), Box<dyn Error>> {
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: workspace_id.clone(),
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })?;
+
+    struct ParityCompareRunSpec {
+        exp_raw: &'static str,
+        name: &'static str,
+        lr: &'static str,
+        ts: i64,
+        loss: f64,
+        acc: f64,
+        zero_m: f64,
+        dirty: bool,
+    }
+
+    let runs = [
+        ParityCompareRunSpec {
+            exp_raw: "exp_cmp_par_1",
+            name: "baseline",
+            lr: "1e-3",
+            ts: 1_000,
+            loss: 0.40,
+            acc: 80.0,
+            zero_m: 0.0,
+            dirty: false,
+        },
+        ParityCompareRunSpec {
+            exp_raw: "exp_cmp_par_2",
+            name: "tuned_lr",
+            lr: "3e-4",
+            ts: 2_000,
+            loss: 0.30,
+            acc: 88.0,
+            zero_m: 2.5,
+            dirty: true,
+        },
+        ParityCompareRunSpec {
+            exp_raw: "exp_cmp_par_3",
+            name: "low_lr",
+            lr: "1e-4",
+            ts: 3_000,
+            loss: 0.20,
+            acc: 92.0,
+            zero_m: 5.0,
+            dirty: false,
+        },
+    ];
+
+    let mut ids = Vec::new();
+    for (idx, spec) in runs.iter().enumerate() {
+        let exp_raw = spec.exp_raw;
+        let name = spec.name;
+        let lr = spec.lr;
+        let ts = spec.ts;
+        let loss = spec.loss;
+        let acc = spec.acc;
+        let zero_m = spec.zero_m;
+        let dirty = spec.dirty;
+        let exp_id = ExperimentId::new(exp_raw)?;
+        let cmd = vec![
+            "python".to_owned(),
+            "train.py".to_owned(),
+            "--lr".to_owned(),
+            lr.to_owned(),
+            "--epochs".to_owned(),
+            "10".to_owned(),
+        ];
+        store.create_experiment(&NewExperiment {
+            exp_id: exp_id.clone(),
+            workspace_id: workspace_id.clone(),
+            name: name.to_owned(),
+            idempotency_key: None,
+            command: cmd,
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 60,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: ts,
+        })?;
+        store.transition_status(&StatusTransition {
+            exp_id: exp_id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "started".to_owned(),
+            exit_code: None,
+            os_pid: None,
+            now_ms: ts + 100,
+        })?;
+        store.transition_status(&StatusTransition {
+            exp_id: exp_id.clone(),
+            expected_from: ExperimentStatus::Running,
+            to_status: ExperimentStatus::Succeeded,
+            reason: "completed_zero_exit".to_owned(),
+            exit_code: Some(0),
+            os_pid: None,
+            now_ms: ts + 200,
+        })?;
+        let mut metrics = vec![
+            ExtractedMetric::from_f64("loss", Some(1), None, loss + 0.25, None, false),
+            ExtractedMetric::from_f64("loss", Some(2), None, loss, None, false),
+            ExtractedMetric::from_f64("acc", Some(2), None, acc, Some("%".to_owned()), false),
+            ExtractedMetric::from_f64("zero_m", Some(2), None, zero_m, None, false),
+        ];
+        if idx == 1 {
+            metrics.push(ExtractedMetric::from_f64(
+                "loss",
+                Some(3),
+                None,
+                f64::NAN,
+                None,
+                true,
+            ));
+        }
+        store.record_metrics(&exp_id, 1, ts + 250, &metrics)?;
+
+        let mut hp = BTreeMap::new();
+        hp.insert("lr".to_owned(), lr.to_owned());
+        hp.insert("epochs".to_owned(), "10".to_owned());
+        if idx == 1 {
+            hp.insert("warmup".to_owned(), "50".to_owned());
+        }
+        store.record_run_lineage(&siftrun_core::RunLineage {
+            exp_id: exp_id.clone(),
+            git_head: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            git_dirty: dirty,
+            dirty_diff_sha256: if dirty {
+                Some(siftrun_core::sha256_hex(b"dirty-patch"))
+            } else {
+                None
+            },
+            diff_truncated: false,
+            command_fingerprint: siftrun_core::sha256_hex(format!("cmd-{exp_raw}").as_bytes()),
+            env_fingerprint: siftrun_core::sha256_hex(b"env-common"),
+            hyperparams: hp,
+            created_at_ms: ts,
+        })?;
+        store.record_run_artifacts(
+            &exp_id,
+            &[
+                ArtifactEntry {
+                    path_rel: format!("checkpoints/{name}.pt"),
+                    change_kind: ArtifactChangeKind::Created,
+                    size_bytes: 1_024 + (idx as u64) * 512,
+                    sha256: None,
+                    mtime_ms: Some(ts + 200),
+                    is_text: false,
+                    text_excerpt: None,
+                },
+                ArtifactEntry {
+                    path_rel: format!("reports/{name}.json"),
+                    change_kind: ArtifactChangeKind::Created,
+                    size_bytes: 256,
+                    sha256: None,
+                    mtime_ms: Some(ts + 200),
+                    is_text: true,
+                    text_excerpt: Some("ok".to_owned()),
+                },
+            ],
+            ts + 200,
+        )?;
+        ids.push(exp_id);
+    }
+    Ok((ids[0].clone(), ids[1].clone(), ids[2].clone()))
+}
+
+#[test]
+fn phase_b_compare_multi_run_sqlite_and_in_memory_parity_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("compare_parity_lock")?;
+    let wandb_dir = ws.path().join("ext_wandb").join("files");
+    std::fs::create_dir_all(&wandb_dir)?;
+    std::fs::write(
+        wandb_dir.join("wandb-summary.json"),
+        r#"{"_step": 10, "val/loss": 0.22}"#,
+    )?;
+    std::fs::write(
+        wandb_dir.join("config.yaml"),
+        "lr:\n  desc: null\n  value: 0.0002\n",
+    )?;
+
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let sqlite_store = Arc::new(SqliteExperimentStore::open(&db_path)?);
+    let memory_store = Arc::new(InMemoryStore::new());
+    let workspace_id = WorkspaceId::new("default")?;
+
+    let (exp_1, exp_2, exp_3) = seed_parity_compare_store(sqlite_store.as_ref(), &workspace_id)?;
+    let (mem_1, mem_2, mem_3) = seed_parity_compare_store(memory_store.as_ref(), &workspace_id)?;
+    assert_eq!((&exp_1, &exp_2, &exp_3), (&mem_1, &mem_2, &mem_3));
+
+    let reader: Arc<dyn siftrun_core::ExternalRunReader> =
+        Arc::new(siftrun_log::DefaultExternalRunReader);
+    let sqlite_worker = make_worker(
+        ws.path(),
+        Arc::clone(&sqlite_store) as Arc<dyn ExperimentStore>,
+    )?
+    .with_external_run_reader(Arc::clone(&reader));
+    let memory_worker = make_worker(
+        ws.path(),
+        Arc::clone(&memory_store) as Arc<dyn ExperimentStore>,
+    )?
+    .with_external_run_reader(reader);
+
+    let input = LogAndMetricsInput {
+        exp_id: exp_1.clone(),
+        mode: LogQueryMode::Compare,
+        query: None,
+        stream: None,
+        metric_names: None,
+        cursor: None,
+        limit: None,
+        compare_exp_ids: Some(vec![exp_2.clone(), exp_3.clone()]),
+        external_runs: Some(vec!["ext_wandb".to_owned()]),
+    };
+
+    let sqlite_json =
+        sqlite_worker.query_log_and_metrics_json(RequestId::new("req_cmp_parity")?, input.clone());
+    let memory_json =
+        memory_worker.query_log_and_metrics_json(RequestId::new("req_cmp_parity")?, input);
+
+    assert!(sqlite_json.len() <= MAX_ENVELOPE_BYTES);
+    assert_eq!(sqlite_json.as_str(), memory_json.as_str());
+
+    let sqlite_env: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(sqlite_json.as_str())?;
+    let memory_env: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(memory_json.as_str())?;
+    assert_eq!(sqlite_env, memory_env);
+    assert_eq!(sqlite_env.status, EnvelopeStatus::Ok);
+    let cmp = sqlite_env
+        .data
+        .and_then(|d| d.compare)
+        .ok_or("missing compare payload")?;
+    cmp.validate()?;
+    assert_eq!(cmp.baseline_exp_id, exp_1);
+    assert_eq!(cmp.compared_exp_ids, vec![exp_1, exp_2, exp_3]);
+    assert_eq!(cmp.rows.len(), 3);
+    assert_eq!(cmp.lineage.len(), 3);
+    assert_eq!(cmp.artifact_summary.len(), 3);
+    assert_eq!(cmp.external_runs.len(), 1);
+    assert_eq!(cmp.external_runs[0].format, "wandb_offline");
+    assert_eq!(cmp.hyperparam_diff.len(), 2);
+
+    let sqlite_brief = siftrun_worker::build_repro_brief(sqlite_store.as_ref(), &workspace_id)?;
+    let memory_brief = siftrun_worker::build_repro_brief(memory_store.as_ref(), &workspace_id)?;
+    assert_eq!(sqlite_brief, memory_brief);
+    assert_eq!(
+        sqlite_brief.best_runs[0].git_head.as_deref(),
+        Some("0123456789ab")
     );
     Ok(())
 }

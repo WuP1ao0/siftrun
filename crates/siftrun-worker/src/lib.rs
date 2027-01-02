@@ -1,5 +1,6 @@
 pub mod auditor;
 pub mod brief;
+pub mod compare;
 pub mod config;
 mod dedup;
 mod framing;
@@ -26,6 +27,7 @@ pub use auditor::{
     NOOP_AUDITOR_ID, NoopPaperAuditor,
 };
 pub use brief::build_repro_brief;
+pub use compare::{CompareExecutionContext, build_compare_data};
 pub use config::{
     DEFAULT_AUDIT_TIMEOUT_MS, DEFAULT_MAX_RAW_ARTIFACT_BYTES, DEFAULT_STREAM_FLUSH_BYTES,
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, WorkerConfig,

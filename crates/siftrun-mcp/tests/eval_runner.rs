@@ -161,6 +161,7 @@ fn evaluate_ground_truth(
             anomalies_detected: anomalies,
             artifact_ref: Some(ArtifactRef::new(format!("eval/{}.raw.log", case.case_id))?),
             artifacts: Vec::new(),
+            compare: None,
         };
         let bounded = ResponseEnvelope::ok(
             "log_and_metrics",

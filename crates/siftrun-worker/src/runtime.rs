@@ -10,21 +10,23 @@ use std::time::{Duration, Instant};
 use siftrun_core::{
     ArtifactDelta, ArtifactEntry, ArtifactRef, AuditMode, AuditRequest, AuditSeverity,
     AuditSummary, AuditVerdict, AuditorStatus, BoundedJson, CancelToken, CaptureArtifactsSpec,
-    Clock, CommandExecutor, ControlAction, CoreError, DEFAULT_LOG_LIMIT, DEFAULT_RECENT_LIMIT,
-    ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination, ExpControlData, ExpControlInput,
-    ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord, ExperimentStatus,
-    ExperimentStore, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord, LogLineView,
-    LogProcessor, LogQueryMode, LogStream, LogStreamSink, MAX_ENVELOPE_BYTES, MAX_ID_LEN,
-    MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT, MetricPointView, MetricQuery, NewExperiment,
-    NewLogChunk, PaperAuditor, RequestId, ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS,
-    StatusTransition, TruncationMeta, WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput,
-    encode_seq_cursor, truncate_utf8_bytes, validate_env_map, validate_experiment_name,
-    validate_relative_path, validate_timeout_secs, validate_wait_secs,
+    Clock, CommandExecutor, CompressionStats, ControlAction, CoreError, DEFAULT_LOG_LIMIT,
+    DEFAULT_RECENT_LIMIT, ExecRequest, ExecTargetKind, ExecTargetSpec, ExecTermination,
+    ExpControlData, ExpControlInput, ExpSubmitData, ExpSubmitInput, ExperimentId, ExperimentRecord,
+    ExperimentStatus, ExperimentStore, ExternalRunReader, LogAndMetricsData, LogAndMetricsInput,
+    LogChunkRecord, LogLineView, LogProcessor, LogQueryMode, LogStream, LogStreamSink,
+    MAX_ENVELOPE_BYTES, MAX_ID_LEN, MAX_LOG_LIMIT, MAX_REASON_LEN, MAX_RECENT_LIMIT,
+    MetricPointView, MetricQuery, NewExperiment, NewLogChunk, PaperAuditor, RequestId,
+    ResponseEnvelope, RuntimeEnvSnapshot, SAFE_RPC_WAIT_SECS, StatusTransition, TruncationMeta,
+    WorkspaceRecord, WorkspaceStatusData, WorkspaceStatusInput, encode_seq_cursor,
+    truncate_utf8_bytes, validate_env_map, validate_experiment_name, validate_relative_path,
+    validate_timeout_secs, validate_wait_secs,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 use crate::brief::build_repro_brief;
+use crate::compare::{CompareExecutionContext, build_compare_data, maybe_persist_compare_overflow};
 use crate::config::WorkerConfig;
 use crate::dedup::CrossChunkMetricDedup;
 use crate::framing::StreamCoalescer;
@@ -557,6 +559,7 @@ pub struct WorkerRuntime {
     auditor: Arc<dyn PaperAuditor>,
     clock: Arc<dyn Clock>,
     config: WorkerConfig,
+    external_run_reader: Option<Arc<dyn ExternalRunReader>>,
     active_tasks: Arc<Mutex<HashMap<ExperimentId, ActiveTaskEntry>>>,
     id_counter: AtomicU64,
     audit_cache: Mutex<Option<CachedWorkspaceAudit>>,
@@ -593,6 +596,7 @@ impl WorkerRuntime {
             auditor,
             clock,
             config,
+            external_run_reader: None,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             id_counter: AtomicU64::new(1),
             audit_cache: Mutex::new(None),
@@ -602,6 +606,11 @@ impl WorkerRuntime {
             artifact_captures: Arc::new(Mutex::new(HashMap::new())),
             artifact_deltas: Arc::new(Mutex::new(ArtifactDeltaCache::new())),
         })
+    }
+
+    pub fn with_external_run_reader(mut self, reader: Arc<dyn ExternalRunReader>) -> Self {
+        self.external_run_reader = Some(reader);
+        self
     }
 
     pub fn config(&self) -> &WorkerConfig {
@@ -756,6 +765,28 @@ impl WorkerRuntime {
         result.unwrap_or_default()
     }
 
+    async fn capture_and_record_lineage(&self, record: &ExperimentRecord) {
+        let store = Arc::clone(&self.store);
+        let exp_id = record.exp_id.clone();
+        let workspace_root = self.config.workspace_root.clone();
+        let cwd_rel = record.cwd_rel.clone();
+        let command = record.command.clone();
+        let env = record.env.clone();
+        let created_at_ms = record.created_at_ms;
+        let _ = tokio::task::spawn_blocking(move || {
+            let lineage = crate::lineage::capture_run_lineage(
+                &exp_id,
+                &workspace_root,
+                &cwd_rel,
+                &command,
+                &env,
+                created_at_ms,
+            );
+            let _ = store.record_run_lineage(&lineage);
+        })
+        .await;
+    }
+
     fn build_inline_summary(
         &self,
         exp_id: &ExperimentId,
@@ -773,6 +804,8 @@ impl WorkerRuntime {
                 metric_names: None,
                 cursor: None,
                 limit: Some(INLINE_SUMMARY_LIMIT),
+                compare_exp_ids: None,
+                external_runs: None,
             },
             max_data_bytes,
         )
@@ -1045,6 +1078,8 @@ impl WorkerRuntime {
             self.rollback_emitted_audit_signature(audit_rollback_sig.as_ref());
             return Err(err);
         }
+
+        self.capture_and_record_lineage(&record).await;
 
         if blocked_by_audit_fail {
             let failed_record = self.store.transition_status(&StatusTransition {
@@ -1702,6 +1737,8 @@ impl WorkerRuntime {
             return Err(err);
         }
 
+        self.capture_and_record_lineage(&created).await;
+
         if blocked_by_audit_fail {
             let failed_record = self.store.transition_status(&StatusTransition {
                 exp_id: created.exp_id.clone(),
@@ -1792,7 +1829,15 @@ impl WorkerRuntime {
     ) -> ResponseEnvelope<LogAndMetricsData> {
         let mode = input.mode;
         match self.query_log_and_metrics_inner(input) {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                if mode == LogQueryMode::Compare {
+                    maybe_persist_compare_overflow(
+                        &self.config.workspace_root,
+                        TOOL_LOG_AND_METRICS,
+                        &request_id,
+                        &mut outcome.data,
+                    );
+                }
                 let mut envelope =
                     ResponseEnvelope::ok(TOOL_LOG_AND_METRICS, request_id, outcome.data);
                 if let Some(meta) = outcome.page_meta {
@@ -1834,6 +1879,44 @@ impl WorkerRuntime {
         input: LogAndMetricsInput,
         max_data_bytes: Option<usize>,
     ) -> Result<LogQueryOutcome, CoreError> {
+        input.validate()?;
+        if input.mode == LogQueryMode::Compare {
+            let row_limit = match input.limit {
+                Some(raw) => {
+                    let bounded = validate_bounded_limit(
+                        Some(raw),
+                        DEFAULT_LOG_LIMIT,
+                        MAX_LOG_LIMIT,
+                        "limit",
+                    )?;
+                    Some(usize::try_from(bounded).unwrap_or(usize::MAX))
+                }
+                None => None,
+            };
+            let ctx = CompareExecutionContext {
+                store: self.store.as_ref(),
+                workspace_id: &self.config.workspace.workspace_id,
+                workspace_root: &self.config.workspace_root,
+                external_run_reader: self.external_run_reader.as_deref(),
+            };
+            let (compare_data, anomalies_detected) = build_compare_data(&ctx, &input, row_limit)?;
+            return Ok(LogQueryOutcome {
+                data: LogAndMetricsData {
+                    exp_id: input.exp_id,
+                    mode: input.mode,
+                    compression: CompressionStats::from_totals(0, 0, false),
+                    log_lines: Vec::new(),
+                    metrics: Vec::new(),
+                    anomalies_detected,
+                    artifact_ref: None,
+                    artifacts: Vec::new(),
+                    compare: Some(compare_data),
+                },
+                page_meta: None,
+                fetched_chunks: Vec::new(),
+                max_items: row_limit.unwrap_or(usize::MAX),
+            });
+        }
         if self.store.get_experiment(&input.exp_id)?.is_none() {
             return Err(CoreError::NotFound(format!(
                 "experiment not found: {}",
@@ -1903,6 +1986,7 @@ impl WorkerRuntime {
                     anomalies_detected: 0,
                     artifact_ref,
                     artifacts,
+                    compare: None,
                 },
                 page_meta: None,
                 fetched_chunks: Vec::new(),
@@ -1990,6 +2074,7 @@ impl WorkerRuntime {
                     anomalies_detected: assembled.anomalies_detected,
                     artifact_ref,
                     artifacts: Vec::new(),
+                    compare: None,
                 },
                 page_meta: None,
                 fetched_chunks: Vec::new(),
@@ -1998,7 +2083,9 @@ impl WorkerRuntime {
         }
 
         let (fetched_chunks, metric_records) = match input.mode {
-            LogQueryMode::Summary | LogQueryMode::Artifacts => (Vec::new(), Vec::new()),
+            LogQueryMode::Summary | LogQueryMode::Artifacts | LogQueryMode::Compare => {
+                (Vec::new(), Vec::new())
+            }
             LogQueryMode::Search => {
                 let query = input
                     .query
@@ -2088,7 +2175,10 @@ impl WorkerRuntime {
                     })
                 })
             }
-            LogQueryMode::Summary | LogQueryMode::Metrics | LogQueryMode::Artifacts => None,
+            LogQueryMode::Summary
+            | LogQueryMode::Metrics
+            | LogQueryMode::Artifacts
+            | LogQueryMode::Compare => None,
         };
         let metrics: Vec<MetricPointView> = metric_records
             .into_iter()
@@ -2104,9 +2194,10 @@ impl WorkerRuntime {
             .collect();
 
         let anomalies_detected = match input.mode {
-            LogQueryMode::Summary | LogQueryMode::Metrics | LogQueryMode::Artifacts => {
-                metrics.iter().filter(|m| m.is_anomaly).count()
-            }
+            LogQueryMode::Summary
+            | LogQueryMode::Metrics
+            | LogQueryMode::Artifacts
+            | LogQueryMode::Compare => metrics.iter().filter(|m| m.is_anomaly).count(),
             LogQueryMode::Search | LogQueryMode::Tail => self
                 .store
                 .query_metrics(&MetricQuery {
@@ -2129,6 +2220,7 @@ impl WorkerRuntime {
                 anomalies_detected,
                 artifact_ref,
                 artifacts: Vec::new(),
+                compare: None,
             },
             page_meta,
             fetched_chunks,

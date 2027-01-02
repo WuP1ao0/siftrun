@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::artifacts::{ArtifactDelta, ArtifactEntry, CaptureArtifactsSpec};
 use crate::audit::{AuditSummary, AuditorStatus};
@@ -7,7 +7,8 @@ use crate::constants::MAX_WAIT_SECS;
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome, truncate_utf8_bytes};
 use crate::error::CoreError;
 use crate::exec::{ExecTargetSpec, LogStream};
-use crate::ids::{ArtifactRef, ExperimentId, WorkspaceId};
+use crate::ids::{ArtifactRef, ExperimentId, WorkspaceId, validate_relative_path};
+use crate::lineage::{CompareData, MAX_COMPARE_EXPERIMENTS, MAX_EXTERNAL_RUNS_PER_COMPARE};
 use crate::log::{CompressionStats, LogLineView, MetricPointView};
 use crate::status::{ExperimentStatus, StatusCounts};
 use crate::store::ExperimentBrief;
@@ -294,6 +295,7 @@ pub enum LogQueryMode {
     Tail,
     Metrics,
     Artifacts,
+    Compare,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -305,6 +307,78 @@ pub struct LogAndMetricsInput {
     pub metric_names: Option<Vec<String>>,
     pub cursor: Option<String>,
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_exp_ids: Option<Vec<ExperimentId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_runs: Option<Vec<String>>,
+}
+
+impl LogAndMetricsInput {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.mode != LogQueryMode::Compare {
+            if self
+                .compare_exp_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                return Err(CoreError::InvalidInput(
+                    "compare_exp_ids is only valid when mode is compare".to_owned(),
+                ));
+            }
+            if self
+                .external_runs
+                .as_ref()
+                .is_some_and(|runs| !runs.is_empty())
+            {
+                return Err(CoreError::InvalidInput(
+                    "external_runs is only valid when mode is compare".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+
+        let mut distinct = HashSet::new();
+        distinct.insert(self.exp_id.as_str());
+        if let Some(extra_ids) = &self.compare_exp_ids {
+            for exp_id in extra_ids {
+                distinct.insert(exp_id.as_str());
+            }
+        }
+        if distinct.len() < 2 {
+            return Err(CoreError::InvalidInput(
+                "compare mode requires at least 2 distinct experiment IDs".to_owned(),
+            ));
+        }
+        if distinct.len() > MAX_COMPARE_EXPERIMENTS {
+            return Err(CoreError::InvalidInput(format!(
+                "compare mode supports at most {MAX_COMPARE_EXPERIMENTS} distinct experiment IDs, got {}",
+                distinct.len()
+            )));
+        }
+
+        if let Some(runs) = &self.external_runs {
+            if runs.len() > MAX_EXTERNAL_RUNS_PER_COMPARE {
+                return Err(CoreError::InvalidInput(format!(
+                    "external_runs count {} exceeds limit {MAX_EXTERNAL_RUNS_PER_COMPARE}",
+                    runs.len()
+                )));
+            }
+            for raw_path in runs {
+                if raw_path.trim().is_empty() {
+                    return Err(CoreError::InvalidInput(
+                        "external_runs path must not be empty".to_owned(),
+                    ));
+                }
+                if raw_path.chars().any(char::is_control) {
+                    return Err(CoreError::InvalidInput(
+                        "external_runs path must not contain control characters".to_owned(),
+                    ));
+                }
+                let _ = validate_relative_path(raw_path)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -319,10 +393,30 @@ pub struct LogAndMetricsData {
     pub artifact_ref: Option<ArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<CompareData>,
 }
 
 impl EnvelopeShrinkable for LogAndMetricsData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
+        if let Some(compare) = self.compare.as_mut() {
+            if let Some(mut outcome) = compare.shrink_step() {
+                if outcome.artifact_ref.is_none() {
+                    outcome.artifact_ref = self.artifact_ref.clone();
+                }
+                return Some(outcome);
+            }
+            let artifact_ref = self
+                .artifact_ref
+                .clone()
+                .or_else(|| compare.artifact_ref.clone());
+            self.compare = None;
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref,
+            });
+        }
         if let Some(removed) = self.log_lines.pop() {
             let cursor = self
                 .log_lines
@@ -365,7 +459,11 @@ impl EnvelopeShrinkable for LogAndMetricsData {
     }
 
     fn artifact_ref(&self) -> Option<ArtifactRef> {
-        self.artifact_ref.clone()
+        self.artifact_ref.clone().or_else(|| {
+            self.compare
+                .as_ref()
+                .and_then(|compare| compare.artifact_ref.clone())
+        })
     }
 }
 

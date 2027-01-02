@@ -130,6 +130,13 @@ impl SiftrunMcpServer {
                         ));
                     }
                 };
+                if let Err(err) = input.validate() {
+                    return Ok(bounded_error_response(
+                        TOOL_LOG_AND_METRICS,
+                        request_id,
+                        err,
+                    ));
+                }
                 let runtime = Arc::clone(&self.runtime);
                 let req_id_for_task = request_id.clone();
                 let outcome = tokio::task::spawn_blocking(move || {

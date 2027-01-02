@@ -305,6 +305,8 @@ fn submit_with_passing_auditor_executes_and_persists_compacted_logs_and_metrics(
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(log_env.status, EnvelopeStatus::Ok);
@@ -738,6 +740,8 @@ fn warning_auditor_clamps_findings_and_bounded_envelope_never_exceeds_4096_bytes
                 metric_names: None,
                 cursor: None,
                 limit: Some(100),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded_logs.len() <= MAX_ENVELOPE_BYTES);
@@ -822,6 +826,8 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
                 metric_names: None,
                 cursor: None,
                 limit: Some(10),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(search_env.status, EnvelopeStatus::Ok);
@@ -844,6 +850,8 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
                 metric_names: Some(vec!["loss".to_owned()]),
                 cursor: None,
                 limit: Some(10),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
@@ -1070,6 +1078,8 @@ fn query_log_and_metrics_cursor_and_validation_work() -> Result<(), Box<dyn Erro
                 metric_names: None,
                 cursor: Some(siftrun_core::encode_seq_cursor(1)),
                 limit: Some(10),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(paged.status, EnvelopeStatus::Ok);
@@ -1088,6 +1098,8 @@ fn query_log_and_metrics_cursor_and_validation_work() -> Result<(), Box<dyn Erro
                 metric_names: None,
                 cursor: None,
                 limit: Some(10),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(empty_search.status, EnvelopeStatus::Error);
@@ -1243,6 +1255,8 @@ fn summary_prioritizes_fatal_stderr_and_anomalies_within_4kb_envelope() -> Resul
             metric_names: None,
             cursor: None,
             limit: Some(100),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded_summary.len() <= MAX_ENVELOPE_BYTES);
@@ -1299,6 +1313,8 @@ fn summary_prioritizes_fatal_stderr_and_anomalies_within_4kb_envelope() -> Resul
             metric_names: None,
             cursor: None,
             limit: Some(100),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(full_metrics_env.status, EnvelopeStatus::Ok);
@@ -1371,6 +1387,8 @@ fn summary_normal_healthy_run_returns_concise_tail_and_latest_metrics_within_4kb
             metric_names: None,
             cursor: None,
             limit: Some(50),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -1460,6 +1478,8 @@ fn summary_preserves_earlier_fatal_stderr_after_many_trailing_stdout_chunks()
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -1562,6 +1582,8 @@ fn summary_counts_all_anomalies_above_cap_and_respects_stream_filter() -> Result
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -2028,6 +2050,8 @@ fn search_mode_long_chunk_returns_matching_lines_first_within_limit_and_4kb_budg
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(oom_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2059,6 +2083,8 @@ fn search_mode_long_chunk_returns_matching_lines_first_within_limit_and_4kb_budg
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(nan_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2078,6 +2104,8 @@ fn search_mode_long_chunk_returns_matching_lines_first_within_limit_and_4kb_budg
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(nccl_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2098,6 +2126,8 @@ fn search_mode_long_chunk_returns_matching_lines_first_within_limit_and_4kb_budg
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(phrase_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2555,6 +2585,8 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                     metric_names: None,
                     cursor: None,
                     limit: Some(20),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             assert!(summary_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2572,6 +2604,8 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                     metric_names: None,
                     cursor: None,
                     limit: Some(50),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             assert!(metrics_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2838,6 +2872,8 @@ fn tail_forward_cursor_pagination_walks_all_single_and_multiline_chunks_without_
                 metric_names: None,
                 cursor: cursor.clone(),
                 limit: Some(3),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -2879,6 +2915,8 @@ fn tail_forward_cursor_pagination_walks_all_single_and_multiline_chunks_without_
             metric_names: None,
             cursor: None,
             limit: Some(3),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(latest_tail_json.len() <= MAX_ENVELOPE_BYTES);
@@ -2931,6 +2969,8 @@ fn tail_forward_cursor_pagination_walks_all_single_and_multiline_chunks_without_
                 metric_names: None,
                 cursor: multi_cursor.clone(),
                 limit: Some(3),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3023,6 +3063,8 @@ fn search_lookahead_pagination_and_4kb_overflow_preserve_cursor_contract()
                 metric_names: None,
                 cursor: search_cursor.clone(),
                 limit: Some(3),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3090,6 +3132,8 @@ fn search_lookahead_pagination_and_4kb_overflow_preserve_cursor_contract()
                 metric_names: None,
                 cursor: overflow_tail_cursor.clone(),
                 limit: Some(100),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3130,6 +3174,8 @@ fn search_lookahead_pagination_and_4kb_overflow_preserve_cursor_contract()
                 metric_names: None,
                 cursor: overflow_search_cursor.clone(),
                 limit: Some(100),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3248,6 +3294,8 @@ fn in_memory_store_query_metrics_returns_latest_limit_in_ascending_order()
             metric_names: Some(vec!["train/loss".to_owned()]),
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(metrics_env.status, EnvelopeStatus::Ok);
@@ -3363,6 +3411,8 @@ fn live_idle_flush_exposes_running_logs_and_metrics_without_duplicates_on_finish
                     metric_names: None,
                     cursor: None,
                     limit: Some(10),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             let metrics_env = runtime.query_log_and_metrics(
@@ -3375,6 +3425,8 @@ fn live_idle_flush_exposes_running_logs_and_metrics_without_duplicates_on_finish
                     metric_names: Some(vec!["loss".to_owned()]),
                     cursor: None,
                     limit: Some(10),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             if let Some(tail_data) = tail_env.data
@@ -3759,6 +3811,8 @@ fn summary_distills_deep_chained_python_traceback_within_4kb_and_keeps_short_ver
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3828,6 +3882,8 @@ fn summary_distills_deep_chained_python_traceback_within_4kb_and_keeps_short_ver
             metric_names: None,
             cursor: None,
             limit: Some(8),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(tight_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3884,6 +3940,8 @@ fn summary_distills_deep_chained_python_traceback_within_4kb_and_keeps_short_ver
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(short_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -3944,6 +4002,8 @@ fn summary_distills_deep_chained_python_traceback_within_4kb_and_keeps_short_ver
             metric_names: None,
             cursor: None,
             limit: Some(14),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(dc_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -4052,6 +4112,8 @@ fn summary_demotes_benign_stderr_warnings_below_anomalies_and_context_stdout()
             metric_names: None,
             cursor: None,
             limit: Some(4),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(tight_json.len() <= MAX_ENVELOPE_BYTES);
@@ -4084,6 +4146,8 @@ fn summary_demotes_benign_stderr_warnings_below_anomalies_and_context_stdout()
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(full_json.len() <= MAX_ENVELOPE_BYTES);
@@ -4880,6 +4944,8 @@ fn submit_with_execution_error_emits_synthetic_stderr_into_inline_summary_and_ta
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(tail_json.len() <= MAX_ENVELOPE_BYTES);
@@ -4978,6 +5044,8 @@ fn submit_with_silent_timeout_emits_synthetic_stderr_into_inline_summary()
                 metric_names: None,
                 cursor: None,
                 limit: Some(1),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(prio_json.len() <= MAX_ENVELOPE_BYTES);
@@ -5057,6 +5125,8 @@ fn cancelled_experiment_returning_err_does_not_emit_synthetic_execution_error()
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         let summary_data = summary_env.data.ok_or("missing cancel summary data")?;
@@ -5135,6 +5205,8 @@ fn summary_stdout_pytest_fatal_scoped_ahead_of_35_distinct_teardown_lines()
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5179,6 +5251,8 @@ fn summary_stdout_pytest_fatal_scoped_ahead_of_35_distinct_teardown_lines()
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(tight.len() <= MAX_ENVELOPE_BYTES);
@@ -5265,6 +5339,8 @@ fn summary_stdout_compiler_and_ninja_fatal_scoped_ahead_of_35_distinct_teardown_
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5322,6 +5398,8 @@ fn summary_stdout_compiler_and_ninja_fatal_scoped_ahead_of_35_distinct_teardown_
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(tight.len() <= MAX_ENVELOPE_BYTES);
@@ -5369,6 +5447,8 @@ fn summary_stdout_compiler_and_ninja_fatal_scoped_ahead_of_35_distinct_teardown_
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let fallback_data = fallback_env.data.ok_or("missing fallback summary data")?;
@@ -5515,6 +5595,8 @@ fn summary_deduplicates_8rank_ddp_oom_traceback_and_preserves_user_frames_under_
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5623,6 +5705,8 @@ fn summary_deduplicates_8rank_ddp_oom_traceback_and_preserves_user_frames_under_
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(compacted_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5720,6 +5804,8 @@ fn summary_preserves_heterogeneous_multirank_errors_without_false_merging()
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5810,6 +5896,8 @@ fn summary_deduplicates_openmpi_and_plain_rank_prefixed_tracebacks() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5888,6 +5976,8 @@ fn summary_collapses_standalone_duplicate_rank_fatal_lines_and_keeps_single_rank
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -5938,6 +6028,8 @@ fn summary_collapses_standalone_duplicate_rank_fatal_lines_and_keeps_single_rank
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(single_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6020,6 +6112,8 @@ fn summary_deduplicates_six_identical_nonrank_dataloader_tracebacks_within_4kb()
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6108,6 +6202,8 @@ fn summary_preserves_two_distinct_nonrank_tracebacks_without_false_merging()
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6207,6 +6303,8 @@ fn summary_preserves_chronological_order_across_cross_chunk_split_stderr_traceba
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6389,6 +6487,8 @@ fn submit_with_silent_nonzero_exit_emits_diagnostic_and_hint_into_inline_summary
                 metric_names: None,
                 cursor: None,
                 limit: Some(1),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         let sig_data = sig_env.data.ok_or("missing signal priority summary data")?;
@@ -6526,6 +6626,8 @@ fn summary_spare_slots_anchor_start_to_end_trajectory_and_case_tolerant_metric_f
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6577,6 +6679,8 @@ fn summary_spare_slots_anchor_start_to_end_trajectory_and_case_tolerant_metric_f
             metric_names: Some(vec!["Train/Loss".to_owned(), "Val/Acc@1".to_owned()]),
             cursor: None,
             limit: Some(50),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(case_tolerant_env.status, EnvelopeStatus::Ok);
@@ -6671,6 +6775,8 @@ fn summary_trajectory_preserves_twelve_distinct_latest_metrics_and_anomalies_fir
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(wide_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6742,6 +6848,8 @@ fn summary_trajectory_preserves_twelve_distinct_latest_metrics_and_anomalies_fir
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(anom_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -6851,6 +6959,8 @@ fn raw_artifact_cap_bounds_disk_file_while_preserving_compacted_logs_and_final_m
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(tail_env.status, EnvelopeStatus::Ok);
@@ -6872,6 +6982,8 @@ fn raw_artifact_cap_bounds_disk_file_while_preserving_compacted_logs_and_final_m
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(summary_env.status, EnvelopeStatus::Ok);
@@ -6995,6 +7107,7 @@ fn assemble_summary_bounded_envelope(
         anomalies_detected: output.anomalies_detected,
         artifact_ref: None,
         artifacts: Vec::new(),
+        compare: None,
     };
     let env = ResponseEnvelope::ok("log_and_metrics", RequestId::new("req_c13_summary")?, data);
     let bounded = env.into_bounded_json();
@@ -7469,6 +7582,8 @@ fn search_unicode_case_folding_parity_and_safe_truncation_around_match()
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(rt_env.status, EnvelopeStatus::Ok);
@@ -8122,6 +8237,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         anomalies_detected: tight.anomalies_detected,
         artifact_ref: None,
         artifacts: Vec::new(),
+        compare: None,
     };
     let tight_len = serde_json::to_string(&tight_data)?.len();
     assert!(tight_len <= cap);
@@ -8169,6 +8285,7 @@ fn assemble_summary_honors_custom_max_data_bytes_for_fatal_and_nonfatal_runs()
         anomalies_detected: nonfatal.anomalies_detected,
         artifact_ref: None,
         artifacts: Vec::new(),
+        compare: None,
     };
     let nonfatal_len = serde_json::to_string(&nonfatal_data)?.len();
     assert!(nonfatal_len <= nonfatal_cap);
@@ -8255,6 +8372,8 @@ fn summary_recovers_early_fatal_chunk_past_100_chunks_for_summary_and_inline_sta
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(summary_json.len() <= MAX_ENVELOPE_BYTES);
@@ -8351,6 +8470,8 @@ fn summary_recovers_early_fatal_chunk_past_100_chunks_for_summary_and_inline_sta
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         let stderr_first_data = stderr_first_env
@@ -8399,6 +8520,8 @@ fn summary_recovers_early_fatal_chunk_past_100_chunks_for_summary_and_inline_sta
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert_eq!(normal_env.status, EnvelopeStatus::Ok);
@@ -8450,6 +8573,8 @@ fn summary_recovers_early_fatal_chunk_past_100_chunks_for_summary_and_inline_sta
                 metric_names: None,
                 cursor: None,
                 limit: Some(12),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         let many_data = many_env.data.ok_or("missing many_fatals summary data")?;
@@ -8674,6 +8799,8 @@ fn summary_early_fatal_recovery_handles_shared_seq_cutoff_page_boundary_and_satu
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(cutoff_json.len() <= MAX_ENVELOPE_BYTES);
@@ -8762,6 +8889,8 @@ fn summary_early_fatal_recovery_handles_shared_seq_cutoff_page_boundary_and_satu
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(page_json.len() <= MAX_ENVELOPE_BYTES);
@@ -8833,6 +8962,8 @@ fn summary_early_fatal_recovery_handles_shared_seq_cutoff_page_boundary_and_satu
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let sat_all_data = sat_all_env
@@ -8855,6 +8986,8 @@ fn summary_early_fatal_recovery_handles_shared_seq_cutoff_page_boundary_and_satu
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let sat_only_data = sat_only_env
@@ -8969,6 +9102,8 @@ fn summary_deduplicates_volatile_8gpu_oom_and_6pid_dataloader_while_keeping_dist
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(oom_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -9034,6 +9169,8 @@ fn summary_deduplicates_volatile_8gpu_oom_and_6pid_dataloader_while_keeping_dist
             metric_names: None,
             cursor: None,
             limit: Some(16),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(distinct_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -9100,6 +9237,8 @@ fn summary_deduplicates_volatile_8gpu_oom_and_6pid_dataloader_while_keeping_dist
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(pid_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -9158,6 +9297,8 @@ fn summary_deduplicates_volatile_8gpu_oom_and_6pid_dataloader_while_keeping_dist
             metric_names: None,
             cursor: None,
             limit: Some(12),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(standalone_bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -10008,6 +10149,8 @@ fn search_exact_cpp_and_quoted_phrase_reject_false_positives_and_rank_exact_firs
             metric_names: None,
             cursor: None,
             limit: Some(5),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(cpp_rt_env.status, EnvelopeStatus::Ok);
@@ -10517,6 +10660,8 @@ fn dual_stream_shared_seq_cursor_walk_is_lossless_for_search_and_tail() -> Resul
                     metric_names: None,
                     cursor: cursor.clone(),
                     limit: Some(limit),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -10564,6 +10709,8 @@ fn dual_stream_shared_seq_cursor_walk_is_lossless_for_search_and_tail() -> Resul
                     metric_names: None,
                     cursor: cursor.clone(),
                     limit: Some(limit),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -10624,6 +10771,8 @@ fn dual_stream_shared_seq_cursor_walk_is_lossless_for_search_and_tail() -> Resul
             metric_names: None,
             cursor: None,
             limit: Some(2),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(page1_env.status, EnvelopeStatus::Ok);
@@ -10646,6 +10795,8 @@ fn dual_stream_shared_seq_cursor_walk_is_lossless_for_search_and_tail() -> Resul
             metric_names: None,
             cursor: Some(page1_cursor),
             limit: Some(2),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(page2_env.status, EnvelopeStatus::Ok);
@@ -10717,6 +10868,8 @@ fn dual_stream_4kb_overflow_preserves_composite_cursor_for_search_and_tail()
                 metric_names: None,
                 cursor: search_cursor.clone(),
                 limit: Some(100),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -10772,6 +10925,8 @@ fn dual_stream_4kb_overflow_preserves_composite_cursor_for_search_and_tail()
                     metric_names: None,
                     cursor: tail_cursor.clone(),
                     limit: Some(100),
+                    compare_exp_ids: None,
+                    external_runs: None,
                 },
             );
             assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
@@ -10882,6 +11037,8 @@ fn multiline_chunk_4kb_overflow_preserves_shared_seq_composite_cursor() -> Resul
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(p1_json.len() <= MAX_ENVELOPE_BYTES);
@@ -10916,6 +11073,8 @@ fn multiline_chunk_4kb_overflow_preserves_shared_seq_composite_cursor() -> Resul
                 metric_names: None,
                 cursor: p1_meta.next_cursor,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(p2_json.len() <= MAX_ENVELOPE_BYTES);
@@ -11911,6 +12070,8 @@ fn inmemory_store_search_quoted_phrase_skips_hyphenated_decoys_under_limit()
             metric_names: None,
             cursor: None,
             limit: Some(3),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert_eq!(search_env.status, EnvelopeStatus::Ok);
@@ -13406,6 +13567,8 @@ fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<
                 metric_names: None,
                 cursor: None,
                 limit: Some(50),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(turn3_metrics_json.len() <= MAX_ENVELOPE_BYTES);
@@ -16337,6 +16500,8 @@ fn snapshot_runtime_captures_delta_persists_once_and_serves_artifacts_queries()
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         let artifacts_data = artifacts_env.data.ok_or("missing artifacts data")?;
@@ -16367,6 +16532,8 @@ fn snapshot_runtime_captures_delta_persists_once_and_serves_artifacts_queries()
                 metric_names: None,
                 cursor: None,
                 limit: Some(20),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         let search_data = search_env.data.ok_or("missing artifact search data")?;
@@ -16631,6 +16798,8 @@ fn log_and_metrics_artifacts_mode_scopes_queries_and_fits_envelope() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let list_data = list_env.data.ok_or("missing list data")?;
@@ -16651,6 +16820,8 @@ fn log_and_metrics_artifacts_mode_scopes_queries_and_fits_envelope() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let scoped_data = scoped_env.data.ok_or("missing scoped data")?;
@@ -16667,6 +16838,8 @@ fn log_and_metrics_artifacts_mode_scopes_queries_and_fits_envelope() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(
@@ -16687,6 +16860,8 @@ fn log_and_metrics_artifacts_mode_scopes_queries_and_fits_envelope() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     assert!(huge_json.len() <= MAX_ENVELOPE_BYTES);
@@ -16969,6 +17144,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
                 exp_id.as_str()
             ))?),
             artifacts,
+            compare: None,
         },
     )
     .into_bounded_json();
@@ -17089,6 +17265,8 @@ fn log_and_metrics_artifacts_fts_scopes_limit_and_scans_beyond_100() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(1),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let starve_data = starve_env.data.ok_or("missing starve data")?;
@@ -17105,6 +17283,8 @@ fn log_and_metrics_artifacts_fts_scopes_limit_and_scans_beyond_100() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(20),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let leak_data = leak_env.data.ok_or("missing leak data")?;
@@ -17126,6 +17306,8 @@ fn log_and_metrics_artifacts_fts_scopes_limit_and_scans_beyond_100() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(10),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let dup_data = dup_env.data.ok_or("missing dup data")?;
@@ -17142,6 +17324,8 @@ fn log_and_metrics_artifacts_fts_scopes_limit_and_scans_beyond_100() -> Result<(
             metric_names: None,
             cursor: None,
             limit: Some(10),
+            compare_exp_ids: None,
+            external_runs: None,
         },
     );
     let beyond_data = beyond_env.data.ok_or("missing beyond data")?;
@@ -19215,5 +19399,1384 @@ fn in_memory_store_phase_b_lineage_and_queued_fifo_parity() -> Result<(), Box<dy
     let queued_b = store.list_queued_experiments(&ws_b, 10)?;
     assert_eq!(queued_b.len(), 1);
     assert_eq!(queued_b[0].exp_id, exp_other_ws.exp_id);
+    Ok(())
+}
+
+struct StubExternalRunReader {
+    summaries: HashMap<String, siftrun_core::ExternalRunSummary>,
+}
+
+impl siftrun_core::ExternalRunReader for StubExternalRunReader {
+    fn read_external_run(&self, path: &std::path::Path) -> siftrun_core::ExternalRunSummary {
+        let key = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if let Some(summary) = self.summaries.get(key) {
+            return summary.clone();
+        }
+        siftrun_core::ExternalRunSummary {
+            path: path.to_string_lossy().into_owned(),
+            format: "unknown".to_owned(),
+            status: "unavailable".to_owned(),
+            metrics: Vec::new(),
+            hyperparams: BTreeMap::new(),
+            skipped_records: 0,
+            degraded_note: Some("stub missing entry".to_owned()),
+        }
+    }
+}
+
+struct UnsupportedLineageStore {
+    inner: Arc<InMemoryStore>,
+}
+
+impl ExperimentStore for UnsupportedLineageStore {
+    fn ensure_workspace(&self, record: &WorkspaceRecord) -> Result<(), CoreError> {
+        self.inner.ensure_workspace(record)
+    }
+
+    fn create_experiment(
+        &self,
+        exp: &NewExperiment,
+    ) -> Result<siftrun_core::ExperimentRecord, CoreError> {
+        self.inner.create_experiment(exp)
+    }
+
+    fn find_by_idempotency_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: &str,
+    ) -> Result<Option<siftrun_core::ExperimentRecord>, CoreError> {
+        self.inner.find_by_idempotency_key(workspace_id, key)
+    }
+
+    fn get_experiment(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<siftrun_core::ExperimentRecord>, CoreError> {
+        self.inner.get_experiment(exp_id)
+    }
+
+    fn list_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<siftrun_core::ExperimentBrief>, CoreError> {
+        self.inner.list_experiments(workspace_id, limit)
+    }
+
+    fn transition_status(
+        &self,
+        transition: &StatusTransition,
+    ) -> Result<siftrun_core::ExperimentRecord, CoreError> {
+        self.inner.transition_status(transition)
+    }
+
+    fn set_experiment_pid(
+        &self,
+        exp_id: &ExperimentId,
+        os_pid: u32,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.inner.set_experiment_pid(exp_id, os_pid, now_ms)
+    }
+
+    fn list_experiment_events(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Vec<siftrun_core::ExperimentEventRecord>, CoreError> {
+        self.inner.list_experiment_events(exp_id)
+    }
+
+    fn append_log_chunk(&self, chunk: &NewLogChunk) -> Result<LogChunkRecord, CoreError> {
+        self.inner.append_log_chunk(chunk)
+    }
+
+    fn search_logs_fts(
+        &self,
+        exp_id: &ExperimentId,
+        query: &str,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        self.inner
+            .search_logs_fts(exp_id, query, stream, after_seq, limit)
+    }
+
+    fn list_log_chunks(
+        &self,
+        exp_id: &ExperimentId,
+        stream: Option<LogStream>,
+        after_seq: Option<u64>,
+        limit: u32,
+        tail: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        self.inner
+            .list_log_chunks(exp_id, stream, after_seq, limit, tail)
+    }
+
+    fn log_compression_stats(&self, exp_id: &ExperimentId) -> Result<CompressionStats, CoreError> {
+        self.inner.log_compression_stats(exp_id)
+    }
+
+    fn record_metrics(
+        &self,
+        exp_id: &ExperimentId,
+        source_seq: u64,
+        recorded_at_ms: i64,
+        metrics: &[ExtractedMetric],
+    ) -> Result<(), CoreError> {
+        self.inner
+            .record_metrics(exp_id, source_seq, recorded_at_ms, metrics)
+    }
+
+    fn query_metrics(&self, query: &MetricQuery) -> Result<Vec<MetricRecord>, CoreError> {
+        self.inner.query_metrics(query)
+    }
+
+    fn record_audit(
+        &self,
+        exp_id: &ExperimentId,
+        summary: &AuditSummary,
+        created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.inner.record_audit(exp_id, summary, created_at_ms)
+    }
+
+    fn get_latest_audit(&self, exp_id: &ExperimentId) -> Result<Option<AuditSummary>, CoreError> {
+        self.inner.get_latest_audit(exp_id)
+    }
+
+    fn mark_stale_running_as_orphaned(
+        &self,
+        workspace_id: &WorkspaceId,
+        exp_id: Option<&ExperimentId>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ExperimentId>, CoreError> {
+        self.inner
+            .mark_stale_running_as_orphaned(workspace_id, exp_id, reason, now_ms)
+    }
+
+    fn workspace_counts(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<siftrun_core::StatusCounts, CoreError> {
+        self.inner.workspace_counts(workspace_id)
+    }
+
+    fn list_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        self.inner.list_run_artifacts(exp_id, limit)
+    }
+}
+
+#[test]
+fn exp_submit_captures_lineage_populates_repro_brief_git_head_and_degrades_on_unsupported_store()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("submit_auto_lineage_brief")?;
+        init_committed_git_repo(&temp.path)?;
+
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(
+            vec![(LogStream::Stdout, b"step=1 loss=0.321\n".to_vec())],
+            Some(0),
+            Some(9901),
+        ));
+        let clock = Arc::new(FakeClock::new(1_700_007_000_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+
+        let submit = runtime
+            .submit_experiment(
+                RequestId::new("req_auto_lin_1")?,
+                ExpSubmitInput {
+                    name: "lineage_train".to_owned(),
+                    command: vec![
+                        "python".to_owned(),
+                        "train.py".to_owned(),
+                        "--lr".to_owned(),
+                        "1e-3".to_owned(),
+                        "--epochs".to_owned(),
+                        "10".to_owned(),
+                    ],
+                    cwd_rel: None,
+                    env: BTreeMap::new(),
+                    target: ExecTargetSpec::Local,
+                    timeout_secs: Some(60),
+                    run_audit: Some(false),
+                    idempotency_key: None,
+                    wait_secs: Some(10),
+                    capture_artifacts: None,
+                },
+            )
+            .await;
+        assert_eq!(submit.status, EnvelopeStatus::Ok);
+        let exp_id = submit.data.ok_or("missing submit data")?.exp_id;
+
+        let lineage = store
+            .get_run_lineage(&exp_id)?
+            .ok_or("expected automatically persisted RunLineage")?;
+        lineage.validate()?;
+        let full_head = lineage
+            .git_head
+            .as_deref()
+            .ok_or("expected git_head from committed repo")?;
+        assert_eq!(full_head.len(), 40);
+        assert!(!lineage.git_dirty);
+        assert_eq!(
+            lineage.hyperparams.get("lr").map(String::as_str),
+            Some("1e-3")
+        );
+        assert_eq!(
+            lineage.hyperparams.get("epochs").map(String::as_str),
+            Some("10")
+        );
+
+        let status = runtime
+            .workspace_status(
+                RequestId::new("req_auto_lin_brief")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        assert_eq!(status.status, EnvelopeStatus::Ok);
+        let brief = status
+            .data
+            .and_then(|d| d.repro_brief)
+            .ok_or("missing repro_brief")?;
+        assert_eq!(brief.best_runs.len(), 1);
+        let expected_short: String = full_head.chars().take(12).collect();
+        assert_eq!(
+            brief.best_runs[0].git_head.as_deref(),
+            Some(expected_short.as_str())
+        );
+
+        let fallback_inner = Arc::new(InMemoryStore::new());
+        let fallback_store: Arc<dyn ExperimentStore> = Arc::new(UnsupportedLineageStore {
+            inner: Arc::clone(&fallback_inner),
+        });
+        let fallback_runtime = WorkerRuntime::new(
+            fallback_store,
+            executors_from_iter([Arc::new(FakeExecutor::completing(
+                vec![(LogStream::Stdout, b"step=1 loss=0.5\n".to_vec())],
+                Some(0),
+                Some(9902),
+            )) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::new(FakeClock::new(1_700_007_100_000)),
+            make_config(temp.path.clone(), false, 1_000)?,
+        )?;
+        let fallback_submit = fallback_runtime
+            .submit_experiment(
+                RequestId::new("req_unsup_lin_1")?,
+                sample_submit_input("unsupported_lineage_run", None),
+            )
+            .await;
+        assert_eq!(fallback_submit.status, EnvelopeStatus::Ok);
+        let fallback_exp = fallback_submit
+            .data
+            .ok_or("missing fallback submit")?
+            .exp_id;
+        let finished = fallback_runtime.wait_for_experiment(&fallback_exp).await?;
+        assert_eq!(finished.status, ExperimentStatus::Succeeded);
+        let fallback_status = fallback_runtime
+            .workspace_status(
+                RequestId::new("req_unsup_lin_brief")?,
+                WorkspaceStatusInput {
+                    recent_limit: Some(5),
+                    include_runtime_env: None,
+                    include_artifacts_tree: None,
+                    include_repro_brief: Some(true),
+                },
+            )
+            .await;
+        assert_eq!(fallback_status.status, EnvelopeStatus::Ok);
+        let fallback_brief = fallback_status
+            .data
+            .and_then(|d| d.repro_brief)
+            .ok_or("missing fallback repro_brief")?;
+        assert_eq!(fallback_brief.best_runs.len(), 1);
+        assert_eq!(fallback_brief.best_runs[0].git_head, None);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn compare_mode_two_and_four_runs_deltas_zero_baseline_non_finite_and_hyperparam_diff()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("compare_2_and_4_runs")?;
+        init_committed_git_repo(&temp.path)?;
+        let store = Arc::new(InMemoryStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_007_200_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([
+                Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9910)))
+                    as Arc<dyn siftrun_core::CommandExecutor>,
+            ]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            Arc::clone(&clock) as Arc<dyn siftrun_core::Clock>,
+            config,
+        )?;
+
+        let submit_run = |name: &str, args: Vec<String>| {
+            let rt = &runtime;
+            let owned_name = name.to_owned();
+            async move {
+                let env = rt
+                    .submit_experiment(
+                        RequestId::new(format!("req_{owned_name}"))?,
+                        ExpSubmitInput {
+                            name: owned_name,
+                            command: args,
+                            cwd_rel: None,
+                            env: BTreeMap::new(),
+                            target: ExecTargetSpec::Local,
+                            timeout_secs: Some(60),
+                            run_audit: Some(false),
+                            idempotency_key: None,
+                            wait_secs: Some(10),
+                            capture_artifacts: None,
+                        },
+                    )
+                    .await;
+                assert_eq!(env.status, EnvelopeStatus::Ok);
+                Ok::<ExperimentId, Box<dyn Error>>(env.data.ok_or("missing submit data")?.exp_id)
+            }
+        };
+
+        let exp_1 = submit_run(
+            "run_base",
+            vec![
+                "python".to_owned(),
+                "train.py".to_owned(),
+                "--lr".to_owned(),
+                "1e-3".to_owned(),
+                "--epochs".to_owned(),
+                "10".to_owned(),
+            ],
+        )
+        .await?;
+        clock.advance(1_000);
+        let exp_2 = submit_run(
+            "run_cand",
+            vec![
+                "python".to_owned(),
+                "train.py".to_owned(),
+                "--lr".to_owned(),
+                "3e-4".to_owned(),
+                "--epochs".to_owned(),
+                "10".to_owned(),
+                "--warmup".to_owned(),
+                "100".to_owned(),
+            ],
+        )
+        .await?;
+        clock.advance(1_000);
+        let exp_3 = submit_run(
+            "run_three",
+            vec![
+                "python".to_owned(),
+                "train.py".to_owned(),
+                "--lr".to_owned(),
+                "1e-4".to_owned(),
+                "--epochs".to_owned(),
+                "10".to_owned(),
+            ],
+        )
+        .await?;
+        clock.advance(1_000);
+        let exp_4 = submit_run(
+            "run_four",
+            vec![
+                "python".to_owned(),
+                "train.py".to_owned(),
+                "--lr".to_owned(),
+                "5e-4".to_owned(),
+                "--epochs".to_owned(),
+                "10".to_owned(),
+            ],
+        )
+        .await?;
+
+        store.record_metrics(
+            &exp_1,
+            1,
+            1_700_007_200_100,
+            &[
+                ExtractedMetric::from_f64("loss", Some(1), None, 0.80, None, false),
+                ExtractedMetric::from_f64("loss", Some(2), None, 0.40, None, false),
+                ExtractedMetric::from_f64("acc", Some(1), None, 75.0, Some("%".to_owned()), false),
+                ExtractedMetric::from_f64("acc", Some(2), None, 80.0, Some("%".to_owned()), false),
+                ExtractedMetric::from_f64("zero_metric", Some(1), None, 0.0, None, false),
+                ExtractedMetric::from_f64("nan_only", Some(1), None, f64::NAN, None, true),
+            ],
+        )?;
+        store.record_metrics(
+            &exp_2,
+            1,
+            1_700_007_201_100,
+            &[
+                ExtractedMetric::from_f64("loss", Some(1), None, 0.60, None, false),
+                ExtractedMetric::from_f64("loss", Some(2), None, 0.30, None, false),
+                ExtractedMetric::from_f64("loss", Some(3), None, f64::NAN, None, true),
+                ExtractedMetric::from_f64("acc", Some(1), None, 90.0, Some("%".to_owned()), false),
+                ExtractedMetric::from_f64("acc", Some(2), None, 88.0, Some("%".to_owned()), false),
+                ExtractedMetric::from_f64("zero_metric", Some(1), None, 2.5, None, false),
+                ExtractedMetric::from_f64("nan_only", Some(1), None, 1.0, None, false),
+            ],
+        )?;
+        store.record_metrics(
+            &exp_3,
+            1,
+            1_700_007_202_100,
+            &[
+                ExtractedMetric::from_f64("loss", Some(1), None, 0.50, None, false),
+                ExtractedMetric::from_f64("extra_score", Some(1), None, 0.91, None, false),
+            ],
+        )?;
+        store.record_metrics(
+            &exp_4,
+            1,
+            1_700_007_203_100,
+            &[
+                ExtractedMetric::from_f64("loss", Some(1), None, 0.20, None, false),
+                ExtractedMetric::from_f64("extra_score", Some(1), None, 0.95, None, false),
+            ],
+        )?;
+
+        store.record_run_artifacts(
+            &exp_1,
+            &[ArtifactEntry {
+                path_rel: "checkpoints/base.pt".to_owned(),
+                change_kind: ArtifactChangeKind::Created,
+                size_bytes: 2048,
+                sha256: None,
+                mtime_ms: Some(1_700_007_200_200),
+                is_text: false,
+                text_excerpt: None,
+            }],
+            1_700_007_200_200,
+        )?;
+
+        let env_2 = runtime.query_log_and_metrics(
+            RequestId::new("req_cmp_2")?,
+            LogAndMetricsInput {
+                exp_id: exp_1.clone(),
+                mode: LogQueryMode::Compare,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: None,
+                compare_exp_ids: Some(vec![exp_1.clone(), exp_2.clone(), exp_2.clone()]),
+                external_runs: None,
+            },
+        );
+        assert_eq!(env_2.status, EnvelopeStatus::Ok);
+        let data_2 = env_2.data.ok_or("missing 2-run compare data")?;
+        assert_eq!(data_2.anomalies_detected, 2);
+        let cmp_2 = data_2.compare.ok_or("missing compare payload")?;
+        cmp_2.validate()?;
+        assert_eq!(cmp_2.baseline_exp_id, exp_1);
+        assert_eq!(cmp_2.compared_exp_ids, vec![exp_1.clone(), exp_2.clone()]);
+        assert_eq!(cmp_2.lineage.len(), 2);
+        assert_eq!(cmp_2.lineage[0].git_head.as_deref().map(str::len), Some(12));
+        assert_eq!(cmp_2.artifact_summary.len(), 1);
+        assert_eq!(cmp_2.artifact_summary[0].exp_id, exp_1);
+        assert_eq!(
+            cmp_2.artifact_summary[0].top_paths,
+            vec!["checkpoints/base.pt".to_owned()]
+        );
+
+        let loss_row = cmp_2
+            .rows
+            .iter()
+            .find(|r| r.metric_name == "loss")
+            .ok_or("missing loss row")?;
+        assert!((loss_row.baseline_value.ok_or("base loss")? - 0.40).abs() <= 1e-9);
+        assert_eq!(loss_row.values[0].delta_abs, Some(0.0));
+        assert_eq!(loss_row.values[0].delta_pct, Some(0.0));
+        assert!((loss_row.values[1].final_value.ok_or("cand loss")? - 0.30).abs() <= 1e-9);
+        assert!((loss_row.values[1].delta_abs.ok_or("delta_abs")? - (-0.10)).abs() <= 1e-9);
+        assert!((loss_row.values[1].delta_pct.ok_or("delta_pct")? - (-25.0)).abs() <= 1e-9);
+        assert_eq!(loss_row.values[1].special_value_count, 1);
+
+        let acc_row = cmp_2
+            .rows
+            .iter()
+            .find(|r| r.metric_name == "acc")
+            .ok_or("missing acc row")?;
+        assert_eq!(acc_row.unit.as_deref(), Some("%"));
+        assert!((acc_row.values[1].best_value.ok_or("best acc")? - 90.0).abs() <= 1e-9);
+        assert!((acc_row.values[1].delta_abs.ok_or("acc delta_abs")? - 8.0).abs() <= 1e-9);
+        assert!((acc_row.values[1].delta_pct.ok_or("acc delta_pct")? - 10.0).abs() <= 1e-9);
+
+        let zero_row = cmp_2
+            .rows
+            .iter()
+            .find(|r| r.metric_name == "zero_metric")
+            .ok_or("missing zero_metric row")?;
+        assert_eq!(zero_row.baseline_value, Some(0.0));
+        assert_eq!(zero_row.values[0].delta_abs, Some(0.0));
+        assert_eq!(zero_row.values[0].delta_pct, None);
+        assert!((zero_row.values[1].delta_abs.ok_or("zero delta_abs")? - 2.5).abs() <= 1e-9);
+        assert_eq!(zero_row.values[1].delta_pct, None);
+
+        let nan_row = cmp_2
+            .rows
+            .iter()
+            .find(|r| r.metric_name == "nan_only")
+            .ok_or("missing nan_only row")?;
+        assert_eq!(nan_row.baseline_value, None);
+        assert_eq!(nan_row.values[0].special_value_count, 1);
+        assert_eq!(nan_row.values[1].delta_abs, None);
+        assert_eq!(nan_row.values[1].delta_pct, None);
+
+        let hp_keys: Vec<&str> = cmp_2
+            .hyperparam_diff
+            .iter()
+            .map(|d| d.key.as_str())
+            .collect();
+        assert_eq!(hp_keys, vec!["lr", "warmup"]);
+        assert_eq!(
+            cmp_2.hyperparam_diff[0].values.get(&exp_1),
+            Some(&Some("1e-3".to_owned()))
+        );
+        assert_eq!(
+            cmp_2.hyperparam_diff[0].values.get(&exp_2),
+            Some(&Some("3e-4".to_owned()))
+        );
+        assert_eq!(cmp_2.hyperparam_diff[1].values.get(&exp_1), Some(&None));
+        assert_eq!(
+            cmp_2.hyperparam_diff[1].values.get(&exp_2),
+            Some(&Some("100".to_owned()))
+        );
+
+        let env_4 = runtime.query_log_and_metrics(
+            RequestId::new("req_cmp_4")?,
+            LogAndMetricsInput {
+                exp_id: exp_1.clone(),
+                mode: LogQueryMode::Compare,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: None,
+                compare_exp_ids: Some(vec![exp_2.clone(), exp_3.clone(), exp_4.clone()]),
+                external_runs: None,
+            },
+        );
+        assert_eq!(env_4.status, EnvelopeStatus::Ok);
+        let cmp_4 = env_4
+            .data
+            .and_then(|d| d.compare)
+            .ok_or("missing 4-run compare payload")?;
+        cmp_4.validate()?;
+        assert_eq!(
+            cmp_4.compared_exp_ids,
+            vec![exp_1.clone(), exp_2.clone(), exp_3.clone(), exp_4.clone()]
+        );
+        let row_names: Vec<&str> = cmp_4.rows.iter().map(|r| r.metric_name.as_str()).collect();
+        assert_eq!(
+            row_names,
+            vec!["loss", "acc", "zero_metric", "nan_only", "extra_score"]
+        );
+        let loss_4 = &cmp_4.rows[0];
+        assert_eq!(loss_4.values.len(), 4);
+        assert!((loss_4.values[3].delta_abs.ok_or("r4 delta_abs")? - (-0.20)).abs() <= 1e-9);
+        assert!((loss_4.values[3].delta_pct.ok_or("r4 delta_pct")? - (-50.0)).abs() <= 1e-9);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn compare_mode_validates_cardinality_workspace_isolation_and_external_paths()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("compare_validation_rules")?;
+    let store = Arc::new(InMemoryStore::new());
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let ws_id = config.workspace.workspace_id.clone();
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9920)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_300_000)),
+        config,
+    )?;
+
+    let mut exp_ids = Vec::new();
+    for idx in 0..9usize {
+        let rec = store.create_experiment(&make_queued_experiment_fixture(
+            &ws_id,
+            &format!("exp_val_{idx:02}"),
+            1_700_007_300_000 + idx as i64,
+        )?)?;
+        exp_ids.push(rec.exp_id);
+    }
+    let other_ws = WorkspaceId::new("other_ws")?;
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: other_ws.clone(),
+        root_path: "/tmp/other_ws".to_owned(),
+        config_version: 1,
+        created_at_ms: 1_700_007_300_000,
+        updated_at_ms: 1_700_007_300_000,
+    })?;
+    let cross_ws_exp = store
+        .create_experiment(&make_queued_experiment_fixture(
+            &other_ws,
+            "exp_other_ws_01",
+            1_700_007_300_100,
+        )?)?
+        .exp_id;
+
+    let err_missing_peers = runtime.query_log_and_metrics(
+        RequestId::new("req_val_1")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: None,
+            external_runs: None,
+        },
+    );
+    assert_eq!(err_missing_peers.status, EnvelopeStatus::Error);
+    assert_eq!(
+        err_missing_peers.error.map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let err_dup_only = runtime.query_log_and_metrics(
+        RequestId::new("req_val_2")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_ids[0].clone()]),
+            external_runs: None,
+        },
+    );
+    assert_eq!(
+        err_dup_only.error.map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let err_nine = runtime.query_log_and_metrics(
+        RequestId::new("req_val_3")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(exp_ids[1..9].to_vec()),
+            external_runs: None,
+        },
+    );
+    assert_eq!(
+        err_nine.error.map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let err_cross_ws = runtime.query_log_and_metrics(
+        RequestId::new("req_val_4")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![cross_ws_exp]),
+            external_runs: None,
+        },
+    );
+    assert_eq!(
+        err_cross_ws.error.map(|e| e.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let err_not_found = runtime.query_log_and_metrics(
+        RequestId::new("req_val_5")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![ExperimentId::new("exp_missing_peer")?]),
+            external_runs: None,
+        },
+    );
+    assert_eq!(
+        err_not_found.error.map(|e| e.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let err_too_many_ext = runtime.query_log_and_metrics(
+        RequestId::new("req_val_6")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_ids[1].clone()]),
+            external_runs: Some(vec![
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+                "e".to_owned(),
+            ]),
+        },
+    );
+    assert_eq!(
+        err_too_many_ext.error.map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    let err_traversal = runtime.query_log_and_metrics(
+        RequestId::new("req_val_7")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_ids[1].clone()]),
+            external_runs: Some(vec!["../escape".to_owned()]),
+        },
+    );
+    assert_eq!(
+        err_traversal.error.map(|e| e.code),
+        Some(ErrorCode::PathTraversalDenied)
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = TempWorkspace::new("compare_symlink_outside")?;
+        std::fs::write(outside.path.join("wandb-summary.json"), r#"{"loss":0.1}"#)?;
+        let link_path = temp.path.join("escaped_link");
+        std::os::unix::fs::symlink(&outside.path, &link_path)?;
+        let err_symlink = runtime.query_log_and_metrics(
+            RequestId::new("req_val_8")?,
+            LogAndMetricsInput {
+                exp_id: exp_ids[0].clone(),
+                mode: LogQueryMode::Compare,
+                query: None,
+                stream: None,
+                metric_names: None,
+                cursor: None,
+                limit: None,
+                compare_exp_ids: Some(vec![exp_ids[1].clone()]),
+                external_runs: Some(vec!["escaped_link".to_owned()]),
+            },
+        );
+        assert_eq!(
+            err_symlink.error.map(|e| e.code),
+            Some(ErrorCode::PathTraversalDenied)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn compare_mode_reads_external_runs_via_injected_reader_and_degrades_missing_paths()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("compare_external_reader")?;
+    std::fs::create_dir_all(temp.path.join("ext/tb_run"))?;
+    std::fs::create_dir_all(temp.path.join("ext/wb_run"))?;
+
+    let mut stub_map = HashMap::new();
+    stub_map.insert(
+        "tb_run".to_owned(),
+        siftrun_core::ExternalRunSummary {
+            path: "placeholder".to_owned(),
+            format: "tfevents".to_owned(),
+            status: "ok".to_owned(),
+            metrics: vec![siftrun_core::ExternalRunMetric {
+                tag: "train/loss".to_owned(),
+                min_value: Some(0.19),
+                max_value: Some(0.95),
+                last_value: Some(0.21),
+                last_step: Some(50),
+                count: 50,
+            }],
+            hyperparams: BTreeMap::new(),
+            skipped_records: 0,
+            degraded_note: None,
+        },
+    );
+    let mut wb_hp = BTreeMap::new();
+    wb_hp.insert("lr".to_owned(), "2e-4".to_owned());
+    stub_map.insert(
+        "wb_run".to_owned(),
+        siftrun_core::ExternalRunSummary {
+            path: "placeholder".to_owned(),
+            format: "wandb_offline".to_owned(),
+            status: "ok".to_owned(),
+            metrics: vec![siftrun_core::ExternalRunMetric {
+                tag: "val/acc".to_owned(),
+                min_value: Some(88.0),
+                max_value: Some(93.5),
+                last_value: Some(93.5),
+                last_step: Some(10),
+                count: 10,
+            }],
+            hyperparams: wb_hp,
+            skipped_records: 0,
+            degraded_note: None,
+        },
+    );
+    let reader: Arc<dyn siftrun_core::ExternalRunReader> = Arc::new(StubExternalRunReader {
+        summaries: stub_map,
+    });
+
+    let store = Arc::new(InMemoryStore::new());
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let ws_id = config.workspace.workspace_id.clone();
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9930)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_400_000)),
+        config,
+    )?
+    .with_external_run_reader(reader);
+
+    let exp_a = store
+        .create_experiment(&make_queued_experiment_fixture(
+            &ws_id,
+            "exp_ext_a",
+            1_700_007_400_001,
+        )?)?
+        .exp_id;
+    let exp_b = store
+        .create_experiment(&make_queued_experiment_fixture(
+            &ws_id,
+            "exp_ext_b",
+            1_700_007_400_002,
+        )?)?
+        .exp_id;
+
+    let env = runtime.query_log_and_metrics(
+        RequestId::new("req_ext_1")?,
+        LogAndMetricsInput {
+            exp_id: exp_a,
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_b]),
+            external_runs: Some(vec![
+                "ext/tb_run".to_owned(),
+                "ext/wb_run".to_owned(),
+                "ext/missing_run".to_owned(),
+            ]),
+        },
+    );
+    assert_eq!(env.status, EnvelopeStatus::Ok);
+    let cmp = env
+        .data
+        .and_then(|d| d.compare)
+        .ok_or("missing compare payload")?;
+    cmp.validate()?;
+    assert_eq!(cmp.external_runs.len(), 3);
+    assert_eq!(cmp.external_runs[0].path, "ext/tb_run");
+    assert_eq!(cmp.external_runs[0].format, "tfevents");
+    assert_eq!(cmp.external_runs[0].status, "ok");
+    assert_eq!(cmp.external_runs[1].path, "ext/wb_run");
+    assert_eq!(cmp.external_runs[1].format, "wandb_offline");
+    assert_eq!(cmp.external_runs[1].status, "ok");
+    assert_eq!(
+        cmp.external_runs[1]
+            .hyperparams
+            .get("lr")
+            .map(String::as_str),
+        Some("2e-4")
+    );
+    assert_eq!(cmp.external_runs[2].path, "ext/missing_run");
+    assert_eq!(cmp.external_runs[2].status, "unavailable");
+    assert!(cmp.external_runs[2].degraded_note.is_some());
+    Ok(())
+}
+
+fn seed_heavy_eight_run_compare_fixture(
+    store: &InMemoryStore,
+    ws_id: &WorkspaceId,
+) -> Result<Vec<ExperimentId>, Box<dyn Error>> {
+    let mut exp_ids = Vec::new();
+    for run_idx in 0..8usize {
+        let rec = store.create_experiment(&NewExperiment {
+            exp_id: ExperimentId::new(format!("exp_heavy_run_{run_idx:02}"))?,
+            workspace_id: ws_id.clone(),
+            name: format!("heavy_{run_idx:02}"),
+            idempotency_key: None,
+            command: vec![
+                "python".to_owned(),
+                "train.py".to_owned(),
+                format!("--lr=1e-{}", run_idx + 1),
+                format!("--wd=0.0{}", run_idx + 1),
+            ],
+            cwd_rel: ".".to_owned(),
+            env: BTreeMap::new(),
+            target: ExecTargetSpec::Local,
+            timeout_secs: 60,
+            attempt_number: 1,
+            parent_exp_id: None,
+            created_at_ms: 1_700_007_500_000 + run_idx as i64,
+        })?;
+        let mut hp = BTreeMap::new();
+        hp.insert("lr".to_owned(), format!("1e-{}", run_idx + 1));
+        hp.insert("wd".to_owned(), format!("0.0{}", run_idx + 1));
+        hp.insert("seed".to_owned(), format!("{}", 100 + run_idx));
+        store.record_run_lineage(&siftrun_core::RunLineage {
+            exp_id: rec.exp_id.clone(),
+            git_head: Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()),
+            git_dirty: run_idx % 2 == 1,
+            dirty_diff_sha256: if run_idx % 2 == 1 {
+                Some(siftrun_core::sha256_hex(
+                    format!("diff_{run_idx}").as_bytes(),
+                ))
+            } else {
+                None
+            },
+            diff_truncated: false,
+            command_fingerprint: siftrun_core::sha256_hex(format!("cmd_{run_idx}").as_bytes()),
+            env_fingerprint: siftrun_core::sha256_hex(b"env_shared"),
+            hyperparams: hp,
+            created_at_ms: 1_700_007_500_000 + run_idx as i64,
+        })?;
+
+        let mut metrics = Vec::new();
+        for metric_idx in 0..16usize {
+            metrics.push(ExtractedMetric::from_f64(
+                format!("layer_{metric_idx:02}_loss"),
+                Some(10),
+                Some(1),
+                0.50 - (run_idx as f64) * 0.02 + (metric_idx as f64) * 0.01,
+                None,
+                false,
+            ));
+        }
+        store.record_metrics(&rec.exp_id, 1, 1_700_007_500_100 + run_idx as i64, &metrics)?;
+        store.record_run_artifacts(
+            &rec.exp_id,
+            &[ArtifactEntry {
+                path_rel: format!("checkpoints/run_{run_idx:02}_best.pt"),
+                change_kind: ArtifactChangeKind::Created,
+                size_bytes: 4096 + run_idx as u64,
+                sha256: None,
+                mtime_ms: Some(1_700_007_500_200),
+                is_text: false,
+                text_excerpt: None,
+            }],
+            1_700_007_500_200,
+        )?;
+        exp_ids.push(rec.exp_id);
+    }
+    Ok(exp_ids)
+}
+
+#[test]
+fn compare_mode_eight_run_overflow_shrinks_within_4096b_and_persists_full_json_artifact()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("compare_8_run_overflow")?;
+    let store = Arc::new(InMemoryStore::new());
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let ws_id = config.workspace.workspace_id.clone();
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9940)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_500_000)),
+        config,
+    )?;
+
+    let exp_ids = seed_heavy_eight_run_compare_fixture(&store, &ws_id)?;
+
+    let bounded = runtime.query_log_and_metrics_json(
+        RequestId::new("req_heavy_8_runs")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(exp_ids[1..].to_vec()),
+            external_runs: None,
+        },
+    );
+    assert!(
+        bounded.len() <= MAX_ENVELOPE_BYTES,
+        "heavy 8-run compare exceeded 4096B: {}",
+        bounded.len()
+    );
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    assert!(parsed.truncated);
+    let meta = parsed
+        .truncation_meta
+        .ok_or("expected truncation_meta for heavy 8-run compare")?;
+    assert!(meta.total_bytes > MAX_ENVELOPE_BYTES);
+    let art_ref = meta
+        .artifact_ref
+        .ok_or("expected truncation_meta.artifact_ref")?;
+    assert!(art_ref.as_str().starts_with(".siftrun/compare/"));
+    assert!(art_ref.as_str().ends_with(".json"));
+    let data = parsed.data.ok_or("missing shrunk data")?;
+    assert_eq!(data.artifact_ref.as_ref(), Some(&art_ref));
+
+    let artifact_path = temp.path.join(art_ref.as_str());
+    assert!(
+        artifact_path.is_file(),
+        "expected persisted compare artifact at {}",
+        artifact_path.display()
+    );
+    let persisted_raw = std::fs::read_to_string(&artifact_path)?;
+    let full_compare: siftrun_core::CompareData = serde_json::from_str(&persisted_raw)?;
+    full_compare.validate()?;
+    assert_eq!(full_compare.baseline_exp_id, exp_ids[0]);
+    assert_eq!(full_compare.compared_exp_ids, exp_ids);
+    assert_eq!(full_compare.rows.len(), 16);
+    assert_eq!(full_compare.lineage.len(), 8);
+    assert_eq!(full_compare.artifact_summary.len(), 8);
+    assert_eq!(full_compare.hyperparam_diff.len(), 3);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn compare_overflow_artifact_blocks_windows_ntfs_directory_junction_escape()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempWorkspace::new("compare_win_junction_ws")?;
+    let victim = TempWorkspace::new("compare_win_junction_victim")?;
+    let siftrun_dir = temp.path.join(".siftrun");
+    std::fs::create_dir_all(&siftrun_dir)?;
+    let compare_junction = siftrun_dir.join("compare");
+
+    let output = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&compare_junction)
+        .arg(&victim.path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "mklink /J failed with status: {}",
+        output.status
+    );
+
+    let store = Arc::new(InMemoryStore::new());
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let ws_id = config.workspace.workspace_id.clone();
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9941)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_500_000)),
+        config,
+    )?;
+    let exp_ids = seed_heavy_eight_run_compare_fixture(&store, &ws_id)?;
+
+    let envelope = runtime.query_log_and_metrics(
+        RequestId::new("req_win_junction_cmp")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(exp_ids[1..].to_vec()),
+            external_runs: None,
+        },
+    );
+    assert_eq!(envelope.status, EnvelopeStatus::Ok);
+    assert_eq!(
+        envelope.data.as_ref().and_then(|d| d.artifact_ref.as_ref()),
+        None
+    );
+
+    let bounded = envelope.into_bounded_json();
+    assert!(
+        bounded.len() <= MAX_ENVELOPE_BYTES,
+        "envelope exceeded 4096B under blocked junction: {}",
+        bounded.len()
+    );
+    let parsed: ResponseEnvelope<LogAndMetricsData> = serde_json::from_str(bounded.as_str())?;
+    assert_eq!(parsed.status, EnvelopeStatus::Ok);
+    assert!(parsed.truncated);
+    assert_eq!(parsed.data.and_then(|d| d.artifact_ref), None);
+    assert_eq!(
+        parsed.truncation_meta.and_then(|meta| meta.artifact_ref),
+        None
+    );
+    assert!(std::fs::read_dir(&victim.path)?.next().is_none());
+
+    let _ = std::fs::remove_dir(&compare_junction);
+
+    let dot_ws = TempWorkspace::new("compare_win_dot_junction_ws")?;
+    let dot_victim = TempWorkspace::new("compare_win_dot_junction_victim")?;
+    let dot_junction = dot_ws.path.join(".siftrun");
+    let dot_output = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&dot_junction)
+        .arg(&dot_victim.path)
+        .output()?;
+    assert!(
+        dot_output.status.success(),
+        "mklink /J on .siftrun failed with status: {}",
+        dot_output.status
+    );
+
+    let dot_store = Arc::new(InMemoryStore::new());
+    let dot_cfg = make_config(dot_ws.path.clone(), false, 1_000)?;
+    let dot_ws_id = dot_cfg.workspace.workspace_id.clone();
+    let dot_runtime = WorkerRuntime::new(
+        Arc::clone(&dot_store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9945)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_500_000)),
+        dot_cfg,
+    )?;
+    let dot_ids = seed_heavy_eight_run_compare_fixture(&dot_store, &dot_ws_id)?;
+    let dot_env = dot_runtime.query_log_and_metrics(
+        RequestId::new("req_win_dot_junction_cmp")?,
+        LogAndMetricsInput {
+            exp_id: dot_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(dot_ids[1..].to_vec()),
+            external_runs: None,
+        },
+    );
+    assert_eq!(dot_env.status, EnvelopeStatus::Ok);
+    assert_eq!(
+        dot_env.data.as_ref().and_then(|d| d.artifact_ref.as_ref()),
+        None
+    );
+    let dot_bounded = dot_env.into_bounded_json();
+    assert!(dot_bounded.len() <= MAX_ENVELOPE_BYTES);
+    assert!(std::fs::read_dir(&dot_victim.path)?.next().is_none());
+
+    let _ = std::fs::remove_dir(&dot_junction);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_overflow_artifact_blocks_unix_symlink_directory_and_file_escape()
+-> Result<(), Box<dyn Error>> {
+    let probe_ws = TempWorkspace::new("compare_unix_probe_ws")?;
+    let probe_store = Arc::new(InMemoryStore::new());
+    let probe_cfg = make_config(probe_ws.path.clone(), false, 1_000)?;
+    let probe_ws_id = probe_cfg.workspace.workspace_id.clone();
+    let probe_runtime = WorkerRuntime::new(
+        Arc::clone(&probe_store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9942)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_500_000)),
+        probe_cfg,
+    )?;
+    let probe_ids = seed_heavy_eight_run_compare_fixture(&probe_store, &probe_ws_id)?;
+    let probe_env = probe_runtime.query_log_and_metrics(
+        RequestId::new("req_unix_symlink_probe")?,
+        LogAndMetricsInput {
+            exp_id: probe_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(probe_ids[1..].to_vec()),
+            external_runs: None,
+        },
+    );
+    let expected_rel = probe_env
+        .data
+        .and_then(|d| d.artifact_ref)
+        .ok_or("expected probe artifact_ref")?;
+    let expected_file_name = expected_rel
+        .as_str()
+        .rsplit('/')
+        .next()
+        .ok_or("missing artifact filename")?
+        .to_owned();
+
+    let temp = TempWorkspace::new("compare_unix_dir_symlink_ws")?;
+    let victim = TempWorkspace::new("compare_unix_dir_symlink_victim")?;
+    let siftrun_dir = temp.path.join(".siftrun");
+    std::fs::create_dir_all(&siftrun_dir)?;
+    std::os::unix::fs::symlink(&victim.path, siftrun_dir.join("compare"))?;
+
+    let store = Arc::new(InMemoryStore::new());
+    let config = make_config(temp.path.clone(), false, 1_000)?;
+    let ws_id = config.workspace.workspace_id.clone();
+    let runtime = WorkerRuntime::new(
+        Arc::clone(&store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9943)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_500_000)),
+        config,
+    )?;
+    let exp_ids = seed_heavy_eight_run_compare_fixture(&store, &ws_id)?;
+
+    let dir_env = runtime.query_log_and_metrics(
+        RequestId::new("req_unix_dir_symlink")?,
+        LogAndMetricsInput {
+            exp_id: exp_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(exp_ids[1..].to_vec()),
+            external_runs: None,
+        },
+    );
+    assert_eq!(dir_env.status, EnvelopeStatus::Ok);
+    assert_eq!(
+        dir_env.data.as_ref().and_then(|d| d.artifact_ref.as_ref()),
+        None
+    );
+    let dir_bounded = dir_env.into_bounded_json();
+    assert!(dir_bounded.len() <= MAX_ENVELOPE_BYTES);
+    let dir_parsed: ResponseEnvelope<LogAndMetricsData> =
+        serde_json::from_str(dir_bounded.as_str())?;
+    assert_eq!(dir_parsed.status, EnvelopeStatus::Ok);
+    assert!(dir_parsed.truncated);
+    assert_eq!(dir_parsed.data.and_then(|d| d.artifact_ref), None);
+    assert!(std::fs::read_dir(&victim.path)?.next().is_none());
+
+    let file_ws = TempWorkspace::new("compare_unix_file_symlink_ws")?;
+    let file_victim = TempWorkspace::new("compare_unix_file_symlink_victim")?;
+    let compare_dir = file_ws.path.join(".siftrun").join("compare");
+    std::fs::create_dir_all(&compare_dir)?;
+    let outside_target = file_victim.path.join("escaped.json");
+    std::os::unix::fs::symlink(&outside_target, compare_dir.join(&expected_file_name))?;
+
+    let file_store = Arc::new(InMemoryStore::new());
+    let file_cfg = make_config(file_ws.path.clone(), false, 1_000)?;
+    let file_ws_id = file_cfg.workspace.workspace_id.clone();
+    let file_runtime = WorkerRuntime::new(
+        Arc::clone(&file_store) as Arc<dyn ExperimentStore>,
+        executors_from_iter([
+            Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(9944)))
+                as Arc<dyn siftrun_core::CommandExecutor>,
+        ]),
+        Arc::new(FakeLogProcessor),
+        Arc::new(PassingAuditorStub::new()),
+        Arc::new(FakeClock::new(1_700_007_500_000)),
+        file_cfg,
+    )?;
+    let file_ids = seed_heavy_eight_run_compare_fixture(&file_store, &file_ws_id)?;
+
+    let file_env = file_runtime.query_log_and_metrics(
+        RequestId::new("req_unix_file_symlink")?,
+        LogAndMetricsInput {
+            exp_id: file_ids[0].clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(file_ids[1..].to_vec()),
+            external_runs: None,
+        },
+    );
+    assert_eq!(file_env.status, EnvelopeStatus::Ok);
+    assert_eq!(
+        file_env.data.as_ref().and_then(|d| d.artifact_ref.as_ref()),
+        None
+    );
+    let file_bounded = file_env.into_bounded_json();
+    assert!(file_bounded.len() <= MAX_ENVELOPE_BYTES);
+    assert!(!outside_target.exists());
+    assert!(std::fs::read_dir(&file_victim.path)?.next().is_none());
     Ok(())
 }

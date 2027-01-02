@@ -17,7 +17,7 @@ pub const TOOL_WORKSPACE_STATUS: &str = "workspace_status";
 pub const TOOL_EXP_SUBMIT: &str = "exp_submit";
 pub const TOOL_EXP_CONTROL: &str = "exp_control";
 pub const TOOL_LOG_AND_METRICS: &str = "log_and_metrics";
-pub const MAX_TOOLS_LIST_BYTES: usize = 4400;
+pub const MAX_TOOLS_LIST_BYTES: usize = 4900;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorkspaceStatusArgs {
@@ -202,6 +202,7 @@ pub enum LogQueryModeArgs {
     Tail,
     Metrics,
     Artifacts,
+    Compare,
 }
 
 impl From<LogQueryModeArgs> for LogQueryMode {
@@ -212,6 +213,7 @@ impl From<LogQueryModeArgs> for LogQueryMode {
             LogQueryModeArgs::Tail => Self::Tail,
             LogQueryModeArgs::Metrics => Self::Metrics,
             LogQueryModeArgs::Artifacts => Self::Artifacts,
+            LogQueryModeArgs::Compare => Self::Compare,
         }
     }
 }
@@ -235,11 +237,9 @@ impl From<LogStreamArgs> for LogStream {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct LogAndMetricsArgs {
-    #[schemars(description = "Exp ID.")]
+    #[schemars(description = "Exp ID (baseline in compare).")]
     pub exp_id: String,
-    #[schemars(
-        description = "summary (first: tracebacks+metrics), metrics (latest), search (FTS5/substr), tail (cursor)."
-    )]
+    #[schemars(description = "summary (first), metrics, search (FTS5), tail, artifacts, compare.")]
     pub mode: LogQueryModeArgs,
     #[serde(default)]
     #[schemars(description = "Query (for mode=\"search\").")]
@@ -256,12 +256,28 @@ pub struct LogAndMetricsArgs {
     #[serde(default)]
     #[schemars(description = "Max items (default 20, max 100).")]
     pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Peer exp IDs to compare (2..=8 total).")]
+    pub compare_exp_ids: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Rel paths to tfevents/wandb runs (<=4).")]
+    pub external_runs: Option<Vec<String>>,
 }
 
 impl TryFrom<LogAndMetricsArgs> for LogAndMetricsInput {
     type Error = CoreError;
 
     fn try_from(args: LogAndMetricsArgs) -> Result<Self, Self::Error> {
+        let compare_exp_ids = match args.compare_exp_ids {
+            Some(raw_ids) => {
+                let mut parsed = Vec::with_capacity(raw_ids.len());
+                for raw in raw_ids {
+                    parsed.push(ExperimentId::new(raw)?);
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
         Ok(Self {
             exp_id: ExperimentId::new(args.exp_id)?,
             mode: args.mode.into(),
@@ -270,6 +286,8 @@ impl TryFrom<LogAndMetricsArgs> for LogAndMetricsInput {
             metric_names: args.metric_names,
             cursor: args.cursor,
             limit: args.limit,
+            compare_exp_ids,
+            external_runs: args.external_runs,
         })
     }
 }
@@ -371,7 +389,7 @@ pub fn build_tool_catalog() -> Result<Vec<Tool>, McpAppError> {
 
     let log_and_metrics_tool = Tool::new(
         TOOL_LOG_AND_METRICS,
-        "Query logs/metrics/artifacts (<=4KB). Use mode=\"summary\" first for distilled tracebacks + latest metrics.",
+        "Query logs/metrics/artifacts/compare (<=4KB). Use mode=\"summary\" first for tracebacks + latest metrics.",
         log_and_metrics_schema,
     )
     .with_annotations(
@@ -502,10 +520,23 @@ mod tests {
                 "search",
                 "tail",
                 "metrics",
-                "artifacts"
+                "artifacts",
+                "compare"
             ]))
         );
         assert!(mode_prop.get("oneOf").is_none());
+
+        for field_name in ["compare_exp_ids", "external_runs"] {
+            let prop = &log_and_metrics.input_schema["properties"][field_name];
+            let desc = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing description for {field_name}"))?;
+            assert!(
+                desc.len() <= 60,
+                "{field_name} description exceeded 60 chars: {desc}"
+            );
+        }
 
         let stream_prop = &log_and_metrics.input_schema["properties"]["stream"];
         let stream_enum = stream_prop
@@ -652,7 +683,7 @@ mod tests {
         assert_eq!(submit_required.len(), 2);
 
         let serialized = serde_json::to_string(&ListToolsResult::with_all_items(tools))?;
-        assert_eq!(serialized.len(), 4351);
+        assert_eq!(serialized.len(), 4605);
         assert!(
             serialized.len() <= MAX_TOOLS_LIST_BYTES,
             "tools/list serialized bytes {} exceeded limit {}",
@@ -918,6 +949,44 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&LogQueryMode::Artifacts)?,
             "\"artifacts\""
+        );
+
+        let log_compare: LogAndMetricsArgs = serde_json::from_value(json!({
+            "exp_id": "exp_01",
+            "mode": "compare",
+            "compare_exp_ids": ["exp_02", "exp_03"],
+            "external_runs": ["runs/wandb_01"]
+        }))?;
+        assert!(matches!(log_compare.mode, LogQueryModeArgs::Compare));
+        let compare_input = LogAndMetricsInput::try_from(log_compare)?;
+        compare_input.validate()?;
+        assert_eq!(compare_input.mode, LogQueryMode::Compare);
+        assert_eq!(
+            compare_input.compare_exp_ids,
+            Some(vec![
+                ExperimentId::new("exp_02")?,
+                ExperimentId::new("exp_03")?
+            ])
+        );
+        assert_eq!(
+            compare_input.external_runs,
+            Some(vec!["runs/wandb_01".to_owned()])
+        );
+        assert_eq!(
+            serde_json::to_string(&LogQueryMode::Compare)?,
+            "\"compare\""
+        );
+
+        let bad_compare_peer: LogAndMetricsArgs = serde_json::from_value(json!({
+            "exp_id": "exp_01",
+            "mode": "compare",
+            "compare_exp_ids": ["../escape"]
+        }))?;
+        assert_eq!(
+            LogAndMetricsInput::try_from(bad_compare_peer)
+                .err()
+                .map(|e| e.code()),
+            Some(siftrun_core::ErrorCode::PathTraversalDenied)
         );
         Ok(())
     }
