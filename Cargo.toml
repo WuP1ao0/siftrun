@@ -47,3 +47,6 @@ unimplemented = "deny"
 print_stdout = "deny"
 dbg_macro = "deny"
 exit = "deny"
+
+[profile.release]
+strip = "symbols"
