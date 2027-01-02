@@ -3,6 +3,7 @@ pub mod brief;
 pub mod config;
 mod dedup;
 mod framing;
+pub mod gpu_lease;
 pub mod lineage;
 pub mod runtime;
 pub mod snapshot;
