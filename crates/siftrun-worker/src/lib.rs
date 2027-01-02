@@ -3,6 +3,7 @@ pub mod brief;
 pub mod compare;
 pub mod config;
 mod dedup;
+pub mod env_bootstrap;
 mod framing;
 pub mod gpu_lease;
 pub mod gpu_queue;
