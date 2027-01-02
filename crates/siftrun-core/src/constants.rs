@@ -28,3 +28,10 @@ pub const MAX_SNAPSHOT_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_ARTIFACT_DELTA_ENTRIES: usize = 128;
 pub const MAX_ARTIFACT_EXCERPT_BYTES: usize = 64 * 1024;
 pub const MAX_REPRO_BRIEF_BYTES: usize = 800;
+
+pub const MAX_GPU_PROBE_BYTES: usize = 64 * 1024;
+pub const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_EXTERNAL_RUN_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_HYPERPARAMS_COUNT: usize = 32;
+pub const MAX_HYPERPARAM_VALUE_BYTES: usize = 64;
+pub const GPU_LEASE_TTL_MS: i64 = 120_000;

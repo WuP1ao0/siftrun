@@ -7,8 +7,11 @@ pub mod constants;
 pub mod envelope;
 pub mod error;
 pub mod exec;
+pub mod gpu;
+pub mod guard;
 pub mod hash;
 pub mod ids;
+pub mod lineage;
 pub mod log;
 pub mod status;
 pub mod store;
@@ -29,12 +32,14 @@ pub use clock::{Clock, SystemClock};
 pub use config::{SshProfileConfig, WorkspaceConfig};
 pub use constants::{
     AUDIT_SUMMARY_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION, DEFAULT_LOG_LIMIT, DEFAULT_RECENT_LIMIT,
-    DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, MAX_ARTIFACT_DELTA_ENTRIES, MAX_ARTIFACT_EXCERPT_BYTES,
-    MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE, MAX_ENV_ENTRIES, MAX_ENV_ENTRY_BYTES,
-    MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES, MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN,
-    MAX_REASON_LEN, MAX_RECENT_LIMIT, MAX_REPRO_BRIEF_BYTES, MAX_SNAPSHOT_FILE_BYTES,
-    MAX_TIMEOUT_SECS, MAX_WAIT_SECS, MAX_WORKSPACE_WALK_DEPTH, MAX_WORKSPACE_WALK_ENTRIES,
-    SAFE_RPC_WAIT_SECS, SQLITE_SCHEMA_VERSION,
+    DEFAULT_TIMEOUT_SECS, ENVELOPE_VERSION, GPU_LEASE_TTL_MS, MAX_ARTIFACT_DELTA_ENTRIES,
+    MAX_ARTIFACT_EXCERPT_BYTES, MAX_ARTIFACT_REF_LEN, MAX_AUDIT_FINDINGS_INLINE, MAX_ENV_ENTRIES,
+    MAX_ENV_ENTRY_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_FALLBACK_BYTES, MAX_EXTERNAL_RUN_BYTES,
+    MAX_GIT_OUTPUT_BYTES, MAX_GPU_PROBE_BYTES, MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS_COUNT,
+    MAX_ID_LEN, MAX_LOG_LIMIT, MAX_NAME_LEN, MAX_REASON_LEN, MAX_RECENT_LIMIT,
+    MAX_REPRO_BRIEF_BYTES, MAX_SNAPSHOT_FILE_BYTES, MAX_TIMEOUT_SECS, MAX_WAIT_SECS,
+    MAX_WORKSPACE_WALK_DEPTH, MAX_WORKSPACE_WALK_ENTRIES, SAFE_RPC_WAIT_SECS,
+    SQLITE_SCHEMA_VERSION,
 };
 pub use envelope::{
     BoundedJson, EnvelopeShrinkable, EnvelopeStatus, ResponseEnvelope, ShrinkOutcome,
@@ -45,10 +50,25 @@ pub use exec::{
     CancelFuture, CancelToken, CommandExecutor, ExecOutcome, ExecRequest, ExecTargetKind,
     ExecTargetSpec, ExecTermination, LogStream, LogStreamSink,
 };
-pub use hash::{Sha256, sha256_hex};
+pub use gpu::{
+    GpuDevice, GpuInventory, GpuLeaseView, GpuPolicy, GpuProbe, QueueSnapshot, QueuedRunView,
+};
+pub use guard::{
+    DEFAULT_GUARD_NAN_PATIENCE, DEFAULT_GUARD_PATIENCE_STEPS, DEFAULT_GUARD_PLATEAU_EPSILON,
+    EarlyStopGuard, GUARD_PLATEAU_MIN_WARMUP_STEPS, GuardDecision, GuardGoal, GuardState,
+    GuardTrigger, GuardVerdict, evaluate_guard,
+};
+pub use hash::{
+    Sha256, canonical_command_fingerprint, canonical_env_fingerprint, crc32c, extract_hyperparams,
+    masked_crc32c, sha256_hex,
+};
 pub use ids::{
     ArtifactRef, ExperimentId, RequestId, WorkspaceId, validate_env_map, validate_experiment_name,
     validate_relative_path, validate_timeout_secs,
+};
+pub use lineage::{
+    CompareData, CompareRow, CompareRunValue, ExternalRunMetric, ExternalRunSummary,
+    HyperparamDiff, LineageView, RunLineage,
 };
 pub use log::{
     CompressionStats, ExtractedMetric, LogLineView, LogProcessor, MetricPointView,
