@@ -3359,6 +3359,7 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                     wait_secs: None,
                     capture_artifacts: None,
                     guard: None,
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -3429,6 +3430,7 @@ fn c27_debian_frontend_default_and_override_e2e_lock() -> Result<(), Box<dyn Err
                     wait_secs: None,
                     capture_artifacts: None,
                     guard: None,
+                    gpu_policy: None,
                 },
             )
             .await;
@@ -6009,8 +6011,11 @@ fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<
     );
     assert_eq!(siftrun_mcp::schema::MAX_TOOLS_LIST_BYTES, 5_200);
     assert!(serialized.contains("include_artifacts_tree"));
+    assert!(serialized.contains("include_gpu_live"));
     assert!(serialized.contains("capture_artifacts"));
     assert!(serialized.contains("guard"));
+    assert!(serialized.contains("gpu_policy"));
+    assert!(serialized.contains("queue"));
     assert!(serialized.contains("artifacts"));
     assert!(serialized.contains("compare"));
     assert!(serialized.contains("compare_exp_ids"));
@@ -6035,6 +6040,7 @@ fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<
             max_entries: Some(8),
         }),
         guard: None,
+        gpu_policy: None,
     };
     submit.validate()?;
     submit.capture_artifacts = Some(siftrun_core::CaptureArtifactsSpec {
@@ -6053,6 +6059,7 @@ struct ParityInMemoryState {
     artifacts: Vec<(ExperimentId, ArtifactEntry, i64, u64)>,
     run_lineages: BTreeMap<ExperimentId, siftrun_core::RunLineage>,
     experiment_guards: HashMap<ExperimentId, siftrun_core::EarlyStopGuard>,
+    gpu_policies: HashMap<ExperimentId, siftrun_core::GpuPolicy>,
     next_event_id: i64,
     next_metric_id: i64,
     next_artifact_id: u64,
@@ -6464,6 +6471,32 @@ impl ExperimentStore for InMemoryStore {
         Ok(guard.run_lineages.get(exp_id).cloned())
     }
 
+    fn list_queued_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = lock_parity_store(&self.state);
+        let mut items: Vec<ExperimentRecord> = guard
+            .experiments
+            .values()
+            .filter(|rec| {
+                &rec.workspace_id == workspace_id && rec.status == ExperimentStatus::Queued
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.exp_id.cmp(&right.exp_id))
+        });
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(items)
+    }
+
     fn set_experiment_guard(
         &self,
         exp_id: &ExperimentId,
@@ -6500,6 +6533,44 @@ impl ExperimentStore for InMemoryStore {
             )));
         }
         Ok(state.experiment_guards.get(exp_id).cloned())
+    }
+
+    fn set_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+        policy: Option<&siftrun_core::GpuPolicy>,
+    ) -> Result<(), CoreError> {
+        if let Some(p) = policy {
+            p.validate()?;
+        }
+        let mut guard = lock_parity_store(&self.state);
+        if !guard.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        match policy {
+            Some(p) => {
+                guard.gpu_policies.insert(exp_id.clone(), *p);
+            }
+            None => {
+                guard.gpu_policies.remove(exp_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_experiment_gpu_policy(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Option<siftrun_core::GpuPolicy>, CoreError> {
+        let guard = lock_parity_store(&self.state);
+        if !guard.experiments.contains_key(exp_id) {
+            return Err(CoreError::NotFound(format!(
+                "experiment not found: {exp_id}"
+            )));
+        }
+        Ok(guard.gpu_policies.get(exp_id).copied())
     }
 }
 
@@ -7221,5 +7292,153 @@ fn phase_b_experiment_guard_sqlite_and_in_memory_parity_lock() -> Result<(), Box
     memory_store.set_experiment_guard(&exp_id, None)?;
     assert_eq!(sqlite_store.get_experiment_guard(&exp_id)?, None);
     assert_eq!(memory_store.get_experiment_guard(&exp_id)?, None);
+    Ok(())
+}
+
+#[test]
+fn phase_b_gpu_policy_sqlite_and_in_memory_parity_lock() -> Result<(), Box<dyn Error>> {
+    use siftrun_core::{ErrorCode, GpuPolicy};
+
+    let ws = TempWorkspace::new("gpu_policy_parity_lock")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let sqlite_store = SqliteExperimentStore::open(&db_path)?;
+    let memory_store = InMemoryStore::new();
+    let workspace_id = WorkspaceId::new("default")?;
+
+    let ws_rec = WorkspaceRecord {
+        workspace_id: workspace_id.clone(),
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    sqlite_store.ensure_workspace(&ws_rec)?;
+    memory_store.ensure_workspace(&ws_rec)?;
+
+    let exp_id = ExperimentId::new("exp_gpu_pol_parity_01")?;
+    let new_exp = NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id,
+        name: "gpu_policy_parity".to_owned(),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms: 2_000,
+    };
+    sqlite_store.create_experiment(&new_exp)?;
+    memory_store.create_experiment(&new_exp)?;
+
+    assert_eq!(
+        sqlite_store.get_experiment_gpu_policy(&exp_id)?,
+        memory_store.get_experiment_gpu_policy(&exp_id)?
+    );
+    assert_eq!(sqlite_store.get_experiment_gpu_policy(&exp_id)?, None);
+
+    let variants = [
+        GpuPolicy::Auto,
+        GpuPolicy::None,
+        GpuPolicy::Pin { index: 2 },
+        GpuPolicy::MinVramMb { mb: 16_384 },
+    ];
+    for policy in variants {
+        sqlite_store.set_experiment_gpu_policy(&exp_id, Some(&policy))?;
+        memory_store.set_experiment_gpu_policy(&exp_id, Some(&policy))?;
+        let sqlite_got = sqlite_store.get_experiment_gpu_policy(&exp_id)?;
+        let memory_got = memory_store.get_experiment_gpu_policy(&exp_id)?;
+        assert_eq!(sqlite_got, Some(policy));
+        assert_eq!(memory_got, sqlite_got);
+    }
+
+    let invalid = GpuPolicy::MinVramMb { mb: 0 };
+    assert_eq!(
+        sqlite_store
+            .set_experiment_gpu_policy(&exp_id, Some(&invalid))
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_gpu_policy(&exp_id, Some(&invalid))
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        sqlite_store.get_experiment_gpu_policy(&exp_id)?,
+        Some(GpuPolicy::MinVramMb { mb: 16_384 })
+    );
+    assert_eq!(
+        memory_store.get_experiment_gpu_policy(&exp_id)?,
+        Some(GpuPolicy::MinVramMb { mb: 16_384 })
+    );
+
+    sqlite_store.set_experiment_gpu_policy(&exp_id, None)?;
+    memory_store.set_experiment_gpu_policy(&exp_id, None)?;
+    assert_eq!(sqlite_store.get_experiment_gpu_policy(&exp_id)?, None);
+    assert_eq!(memory_store.get_experiment_gpu_policy(&exp_id)?, None);
+
+    let missing_id = ExperimentId::new("exp_gpu_pol_missing")?;
+    assert_eq!(
+        sqlite_store
+            .get_experiment_gpu_policy(&missing_id)
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        memory_store
+            .get_experiment_gpu_policy(&missing_id)
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        sqlite_store
+            .set_experiment_gpu_policy(&missing_id, Some(&GpuPolicy::Auto))
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_gpu_policy(&missing_id, Some(&GpuPolicy::Auto))
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        sqlite_store
+            .set_experiment_gpu_policy(&missing_id, None)
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_gpu_policy(&missing_id, None)
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        sqlite_store
+            .set_experiment_gpu_policy(&missing_id, Some(&invalid))
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        memory_store
+            .set_experiment_gpu_policy(&missing_id, Some(&invalid))
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
     Ok(())
 }

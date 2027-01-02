@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use siftrun_core::{
-    Clock, CommandExecutor, ExperimentId, ExperimentStore, ExternalRunReader, LogProcessor,
-    PaperAuditor, SystemClock,
+    Clock, CommandExecutor, ExperimentId, ExperimentStore, ExternalRunReader, GpuProbe,
+    LogProcessor, PaperAuditor, SystemClock,
 };
-use siftrun_exec::LocalExecutor;
 #[cfg(feature = "ssh")]
 use siftrun_exec::SshExecutor;
+use siftrun_exec::{CommandGpuProbe, LocalExecutor};
 use siftrun_log::{DefaultExternalRunReader, DeterministicLogProcessor};
 use siftrun_store::SqliteExperimentStore;
 use siftrun_worker::{
@@ -34,6 +34,7 @@ pub fn bootstrap_runtime(loaded: LoadedWorkspace) -> Result<BootstrappedRuntime,
         worker_config = worker_config.with_audit_timeout_ms(timeout_ms);
     }
     let external_run_reader: Arc<dyn ExternalRunReader> = Arc::new(DefaultExternalRunReader);
+    let gpu_probe: Arc<dyn GpuProbe> = Arc::new(CommandGpuProbe::new());
     let runtime = Arc::new(
         WorkerRuntime::new(
             store,
@@ -43,7 +44,8 @@ pub fn bootstrap_runtime(loaded: LoadedWorkspace) -> Result<BootstrappedRuntime,
             clock,
             worker_config,
         )?
-        .with_external_run_reader(external_run_reader),
+        .with_external_run_reader(external_run_reader)
+        .with_gpu_probe(gpu_probe),
     );
 
     let recovered_orphans = runtime.recover_orphans()?;

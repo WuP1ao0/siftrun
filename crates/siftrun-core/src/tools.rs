@@ -7,6 +7,7 @@ use crate::constants::MAX_WAIT_SECS;
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome, truncate_utf8_bytes};
 use crate::error::CoreError;
 use crate::exec::{ExecTargetSpec, LogStream};
+use crate::gpu::{GpuInventory, GpuLeaseView, GpuPolicy, QueueSnapshot};
 use crate::guard::{EarlyStopGuard, GuardVerdict};
 use crate::ids::{ArtifactRef, ExperimentId, WorkspaceId, validate_relative_path};
 use crate::lineage::{CompareData, MAX_COMPARE_EXPERIMENTS, MAX_EXTERNAL_RUNS_PER_COMPARE};
@@ -65,6 +66,8 @@ pub struct WorkspaceStatusInput {
     pub include_artifacts_tree: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_repro_brief: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_gpu_live: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -81,6 +84,8 @@ pub struct WorkspaceStatusData {
     pub artifacts_tree: Option<Vec<ArtifactEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repro_brief: Option<ReproBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_live: Option<GpuInventory>,
 }
 
 impl EnvelopeShrinkable for WorkspaceStatusData {
@@ -117,6 +122,13 @@ impl EnvelopeShrinkable for WorkspaceStatusData {
                 artifact_ref: None,
             });
         }
+        if self.gpu_live.take().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
+        }
         if self.runtime_env.take().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
@@ -145,6 +157,8 @@ pub struct ExpSubmitInput {
     pub capture_artifacts: Option<CaptureArtifactsSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<EarlyStopGuard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_policy: Option<GpuPolicy>,
 }
 
 impl ExpSubmitInput {
@@ -154,6 +168,9 @@ impl ExpSubmitInput {
         }
         if let Some(guard) = &self.guard {
             guard.validate()?;
+        }
+        if let Some(policy) = &self.gpu_policy {
+            policy.validate()?;
         }
         Ok(())
     }
@@ -174,6 +191,10 @@ pub struct ExpSubmitData {
     pub artifact_delta: Option<ArtifactDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_verdict: Option<GuardVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_lease: Option<GpuLeaseView>,
     pub next_hint: String,
 }
 
@@ -189,6 +210,13 @@ impl EnvelopeShrinkable for ExpSubmitData {
         }
         if let Some(outcome) = shrink_artifact_delta(&mut self.artifact_delta) {
             return Some(outcome);
+        }
+        if self.gpu_lease.take().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
         }
         if self.next_hint.len() > 80 {
             self.next_hint = truncate_utf8_bytes(&self.next_hint, 80);
@@ -227,6 +255,8 @@ pub enum ControlAction {
     Cancel,
     Retry,
     RecoverOrphans,
+    #[serde(rename = "queue")]
+    Queue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -261,6 +291,10 @@ pub struct ExpControlData {
     pub artifact_delta: Option<ArtifactDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_verdict: Option<GuardVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_lease: Option<GpuLeaseView>,
 }
 
 impl EnvelopeShrinkable for ExpControlData {
@@ -270,6 +304,17 @@ impl EnvelopeShrinkable for ExpControlData {
         }
         if let Some(outcome) = shrink_artifact_delta(&mut self.artifact_delta) {
             return Some(outcome);
+        }
+        if let Some(queue) = self.queue.as_mut() {
+            if let Some(outcome) = queue.shrink_step() {
+                return Some(outcome);
+            }
+            self.queue = None;
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
         }
         if self.recovered_exp_ids.pop().is_some() {
             return Some(ShrinkOutcome {
@@ -282,6 +327,13 @@ impl EnvelopeShrinkable for ExpControlData {
             && let Some(outcome) = shrink_audit_summary(summary)
         {
             return Some(outcome);
+        }
+        if self.gpu_lease.take().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: None,
+            });
         }
         if let Some(outcome) = shrink_guard_verdict(&mut self.guard_verdict, None) {
             return Some(outcome);
