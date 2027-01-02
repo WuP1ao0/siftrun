@@ -345,6 +345,7 @@ fn measure_summary_base_bytes(
         anomalies_detected,
         artifact_ref: artifact_ref.cloned(),
         artifacts: Vec::new(),
+        compare: None,
     };
     serde_json::to_string(&skeleton).map_or(MAX_ENVELOPE_BYTES, |s| s.len())
 }

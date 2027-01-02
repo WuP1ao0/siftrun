@@ -78,13 +78,17 @@ fn select_best_runs(
             limit: MAX_LOG_LIMIT,
         })?;
         let (target_metric, best_value) = select_best_metric(&metrics);
+        let git_head = match store.get_run_lineage(&experiment.exp_id) {
+            Ok(Some(lineage)) => lineage.git_head.as_deref().and_then(short_git_head),
+            Ok(None) | Err(_) => None,
+        };
         runs.push(BriefRun {
             exp_id: experiment.exp_id.clone(),
             name: experiment.name.clone(),
             exit_code: experiment.exit_code,
             target_metric,
             best_value,
-            git_head: None,
+            git_head,
         });
     }
     Ok(runs)
@@ -287,6 +291,15 @@ fn failure_reason_code(
 fn is_generic_lifecycle_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     GENERIC_LIFECYCLE_REASONS.contains(&lower.as_str())
+}
+
+pub(crate) fn short_git_head(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(12).collect())
+    }
 }
 
 pub(crate) fn is_checkpoint_path(path_rel: &str) -> bool {

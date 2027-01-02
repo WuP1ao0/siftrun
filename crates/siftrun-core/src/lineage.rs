@@ -1,11 +1,19 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::constants::{MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS_COUNT};
 use crate::envelope::{EnvelopeShrinkable, ShrinkOutcome};
 use crate::error::CoreError;
 use crate::ids::{ArtifactRef, ExperimentId};
 
+pub const MAX_COMPARE_EXPERIMENTS: usize = 8;
+pub const MAX_EXTERNAL_RUNS_PER_COMPARE: usize = 4;
+
 const MAX_GIT_HEAD_LEN: usize = 64;
+
+pub trait ExternalRunReader: Send + Sync {
+    fn read_external_run(&self, path: &Path) -> ExternalRunSummary;
+}
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
@@ -327,6 +335,24 @@ impl ExternalRunSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompareArtifactSummary {
+    pub exp_id: ExperimentId,
+    pub total_count: usize,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_paths: Vec<String>,
+}
+
+impl CompareArtifactSummary {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for path in &self.top_paths {
+            validate_non_empty_no_control("compare artifact path", path)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CompareData {
     pub baseline_exp_id: ExperimentId,
@@ -338,6 +364,8 @@ pub struct CompareData {
     pub hyperparam_diff: Vec<HyperparamDiff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lineage: Vec<LineageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_summary: Vec<CompareArtifactSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_runs: Vec<ExternalRunSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +383,9 @@ impl CompareData {
         for item in &self.lineage {
             item.validate()?;
         }
+        for artifact in &self.artifact_summary {
+            artifact.validate()?;
+        }
         for external in &self.external_runs {
             external.validate()?;
         }
@@ -365,6 +396,13 @@ impl CompareData {
 impl EnvelopeShrinkable for CompareData {
     fn shrink_step(&mut self) -> Option<ShrinkOutcome> {
         if self.external_runs.pop().is_some() {
+            return Some(ShrinkOutcome {
+                omitted_delta: 1,
+                next_cursor: None,
+                artifact_ref: self.artifact_ref.clone(),
+            });
+        }
+        if self.artifact_summary.pop().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
                 next_cursor: None,
@@ -385,14 +423,14 @@ impl EnvelopeShrinkable for CompareData {
                 artifact_ref: self.artifact_ref.clone(),
             });
         }
-        if self.hyperparam_diff.pop().is_some() {
+        if self.rows.pop().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
                 next_cursor: None,
                 artifact_ref: self.artifact_ref.clone(),
             });
         }
-        if self.rows.pop().is_some() {
+        if self.hyperparam_diff.pop().is_some() {
             return Some(ShrinkOutcome {
                 omitted_delta: 1,
                 next_cursor: None,
@@ -608,6 +646,7 @@ mod tests {
                 LineageView::from(sample_lineage("exp_cmp_01")?),
                 LineageView::from(sample_lineage("exp_cmp_02")?),
             ],
+            artifact_summary: Vec::new(),
             external_runs: vec![ExternalRunSummary {
                 path: "external/events_run_01".to_owned(),
                 format: "event_log".to_owned(),
@@ -672,6 +711,241 @@ mod tests {
             parsed.truncation_meta.and_then(|meta| meta.artifact_ref),
             Some(ArtifactRef::new("artifacts/compare_01.json")?)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn log_and_metrics_input_validate_enforces_compare_mode_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tools::{LogAndMetricsInput, LogQueryMode};
+
+        let exp_a = ExperimentId::new("exp_cmp_val_a")?;
+        let exp_b = ExperimentId::new("exp_cmp_val_b")?;
+
+        let non_compare_with_peers = LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Summary,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_b.clone()]),
+            external_runs: None,
+        };
+        assert_eq!(
+            non_compare_with_peers.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+
+        let non_compare_with_ext = LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Metrics,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: None,
+            external_runs: Some(vec!["runs/tb".to_owned()]),
+        };
+        assert_eq!(
+            non_compare_with_ext.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+
+        let compare_single = LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_a.clone()]),
+            external_runs: None,
+        };
+        assert_eq!(
+            compare_single.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+
+        let mut nine_peers = Vec::new();
+        for idx in 0..8usize {
+            nine_peers.push(ExperimentId::new(format!("exp_cmp_peer_{idx}"))?);
+        }
+        let compare_too_many = LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(nine_peers),
+            external_runs: None,
+        };
+        assert_eq!(
+            compare_too_many.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+
+        let compare_too_many_ext = LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_b.clone()]),
+            external_runs: Some(vec![
+                "r1".to_owned(),
+                "r2".to_owned(),
+                "r3".to_owned(),
+                "r4".to_owned(),
+                "r5".to_owned(),
+            ]),
+        };
+        assert_eq!(
+            compare_too_many_ext.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+
+        let compare_traversal = LogAndMetricsInput {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_b.clone()]),
+            external_runs: Some(vec!["../escape".to_owned()]),
+        };
+        assert_eq!(
+            compare_traversal.validate().err().map(|e| e.code()),
+            Some(ErrorCode::PathTraversalDenied)
+        );
+
+        let compare_valid = LogAndMetricsInput {
+            exp_id: exp_a,
+            mode: LogQueryMode::Compare,
+            query: None,
+            stream: None,
+            metric_names: None,
+            cursor: None,
+            limit: None,
+            compare_exp_ids: Some(vec![exp_b]),
+            external_runs: Some(vec!["runs/wandb_01".to_owned()]),
+        };
+        compare_valid.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn log_and_metrics_compare_shrink_follows_deterministic_priority_and_preserves_artifact_ref()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::CompareArtifactSummary;
+        use crate::envelope::EnvelopeShrinkable;
+        use crate::log::CompressionStats;
+        use crate::tools::{LogAndMetricsData, LogQueryMode};
+
+        let exp_a = ExperimentId::new("exp_pri_a")?;
+        let exp_b = ExperimentId::new("exp_pri_b")?;
+        let artifact_ref = ArtifactRef::new(".siftrun/compare/0123456789abcdef.json")?;
+        let mut diff_vals = BTreeMap::new();
+        diff_vals.insert(exp_a.clone(), Some("1e-3".to_owned()));
+        diff_vals.insert(exp_b.clone(), Some("3e-4".to_owned()));
+
+        let mut data = LogAndMetricsData {
+            exp_id: exp_a.clone(),
+            mode: LogQueryMode::Compare,
+            compression: CompressionStats::from_totals(0, 0, false),
+            log_lines: Vec::new(),
+            metrics: Vec::new(),
+            anomalies_detected: 0,
+            artifact_ref: Some(artifact_ref.clone()),
+            artifacts: Vec::new(),
+            compare: Some(CompareData {
+                baseline_exp_id: exp_a.clone(),
+                compared_exp_ids: vec![exp_a.clone(), exp_b.clone()],
+                rows: vec![CompareRow {
+                    metric_name: "loss".to_owned(),
+                    unit: None,
+                    baseline_value: Some(0.5),
+                    values: Vec::new(),
+                }],
+                hyperparam_diff: vec![HyperparamDiff {
+                    key: "lr".to_owned(),
+                    values: diff_vals,
+                }],
+                lineage: vec![LineageView::from(sample_lineage("exp_pri_a")?)],
+                artifact_summary: vec![CompareArtifactSummary {
+                    exp_id: exp_a,
+                    total_count: 1,
+                    total_bytes: 128,
+                    top_paths: vec!["model.pt".to_owned()],
+                }],
+                external_runs: vec![ExternalRunSummary {
+                    path: "ext/tb".to_owned(),
+                    format: "tfevents".to_owned(),
+                    status: "ok".to_owned(),
+                    metrics: Vec::new(),
+                    hyperparams: BTreeMap::new(),
+                    skipped_records: 0,
+                    degraded_note: None,
+                }],
+                artifact_ref: Some(artifact_ref.clone()),
+            }),
+        };
+
+        let s1 = data.shrink_step().ok_or("step 1 external_runs")?;
+        assert_eq!(s1.artifact_ref, Some(artifact_ref.clone()));
+        assert!(
+            data.compare
+                .as_ref()
+                .is_some_and(|c| c.external_runs.is_empty())
+        );
+
+        let s2 = data.shrink_step().ok_or("step 2 artifact_summary")?;
+        assert_eq!(s2.artifact_ref, Some(artifact_ref.clone()));
+        assert!(
+            data.compare
+                .as_ref()
+                .is_some_and(|c| c.artifact_summary.is_empty())
+        );
+
+        let s3 = data.shrink_step().ok_or("step 3 lineage hyperparams")?;
+        assert_eq!(s3.artifact_ref, Some(artifact_ref.clone()));
+        assert!(
+            data.compare
+                .as_ref()
+                .is_some_and(|c| c.lineage[0].hyperparams.is_empty())
+        );
+
+        let s4 = data.shrink_step().ok_or("step 4 rows")?;
+        assert_eq!(s4.artifact_ref, Some(artifact_ref.clone()));
+        assert!(data.compare.as_ref().is_some_and(|c| c.rows.is_empty()));
+
+        let s5 = data.shrink_step().ok_or("step 5 hyperparam_diff")?;
+        assert_eq!(s5.artifact_ref, Some(artifact_ref.clone()));
+        assert!(
+            data.compare
+                .as_ref()
+                .is_some_and(|c| c.hyperparam_diff.is_empty())
+        );
+
+        let s6 = data.shrink_step().ok_or("step 6 lineage")?;
+        assert_eq!(s6.artifact_ref, Some(artifact_ref.clone()));
+        assert!(data.compare.as_ref().is_some_and(|c| c.lineage.is_empty()));
+
+        let s7 = data.shrink_step().ok_or("step 7 drop compare")?;
+        assert_eq!(s7.artifact_ref, Some(artifact_ref.clone()));
+        assert!(data.compare.is_none());
+        assert_eq!(data.artifact_ref, Some(artifact_ref));
+
+        assert!(data.shrink_step().is_none());
         Ok(())
     }
 }

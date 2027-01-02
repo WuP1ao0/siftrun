@@ -502,6 +502,8 @@ fn r06_envelope_overflow_guard() -> Result<(), Box<dyn Error>> {
                 metric_names: None,
                 cursor: None,
                 limit: Some(100),
+                compare_exp_ids: None,
+                external_runs: None,
             },
         );
         assert!(log_json.len() <= MAX_ENVELOPE_BYTES);

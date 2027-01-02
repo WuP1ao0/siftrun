@@ -9,10 +9,11 @@ use siftrun_core::{LogProcessor, LogStream, ProcessedLogChunk};
 pub use crate::ansi::{collapse_carriage_returns, strip_ansi_sequences};
 pub use crate::compact::CompactionConfig;
 pub use crate::external_runs::{
-    ExternalMetricSeries, ExternalRunFormat, ExternalRunParseResult, ExternalRunStatus,
-    MAX_EXTERNAL_SERIES, MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS, MAX_RECORD_BYTES,
-    MAX_TFEVENTS_FILES, MAX_TOTAL_BYTES, MAX_WANDB_CONFIG_BYTES, MAX_WANDB_OUTPUT_LOG_TAIL_BYTES,
-    MAX_WANDB_SUMMARY_BYTES, crc32c, masked_crc32c, parse_tfevents_bytes, read_tfevents_path,
+    DefaultExternalRunReader, ExternalMetricSeries, ExternalRunFormat, ExternalRunParseResult,
+    ExternalRunStatus, MAX_EXTERNAL_SERIES, MAX_HYPERPARAM_VALUE_BYTES, MAX_HYPERPARAMS,
+    MAX_RECORD_BYTES, MAX_TFEVENTS_FILES, MAX_TOTAL_BYTES, MAX_WANDB_CONFIG_BYTES,
+    MAX_WANDB_OUTPUT_LOG_TAIL_BYTES, MAX_WANDB_SUMMARY_BYTES, crc32c,
+    external_run_parse_result_to_summary, masked_crc32c, parse_tfevents_bytes, read_tfevents_path,
     read_wandb_offline_dir,
 };
 pub use crate::metrics::extract_metrics;

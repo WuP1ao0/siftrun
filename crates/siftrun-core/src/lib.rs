@@ -67,8 +67,9 @@ pub use ids::{
     validate_relative_path, validate_timeout_secs,
 };
 pub use lineage::{
-    CompareData, CompareRow, CompareRunValue, ExternalRunMetric, ExternalRunSummary,
-    HyperparamDiff, LineageView, RunLineage,
+    CompareArtifactSummary, CompareData, CompareRow, CompareRunValue, ExternalRunMetric,
+    ExternalRunReader, ExternalRunSummary, HyperparamDiff, LineageView, MAX_COMPARE_EXPERIMENTS,
+    MAX_EXTERNAL_RUNS_PER_COMPARE, RunLineage,
 };
 pub use log::{
     CompressionStats, ExtractedMetric, LogLineView, LogProcessor, MetricPointView,
@@ -132,6 +133,7 @@ mod tests {
             anomalies_detected: 0,
             artifact_ref: Some(artifact.clone()),
             artifacts: Vec::new(),
+            compare: None,
         };
 
         let bounded = ResponseEnvelope::ok("log_and_metrics", req_id, data).into_bounded_json();
@@ -607,6 +609,7 @@ mod tests {
             anomalies_detected: 0,
             artifact_ref: None,
             artifacts: Vec::new(),
+            compare: None,
         };
         let log_json = serde_json::to_string(&log_data)?;
         assert!(log_json.contains("\"log_lines\":[]"));
@@ -663,6 +666,7 @@ mod tests {
             anomalies_detected: 0,
             artifact_ref: Some(artifact.clone()),
             artifacts: Vec::new(),
+            compare: None,
         };
 
         let submit_data = ExpSubmitData {

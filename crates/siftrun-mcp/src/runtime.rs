@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use siftrun_core::{
-    Clock, CommandExecutor, ExperimentId, ExperimentStore, LogProcessor, PaperAuditor, SystemClock,
+    Clock, CommandExecutor, ExperimentId, ExperimentStore, ExternalRunReader, LogProcessor,
+    PaperAuditor, SystemClock,
 };
 use siftrun_exec::LocalExecutor;
 #[cfg(feature = "ssh")]
 use siftrun_exec::SshExecutor;
-use siftrun_log::DeterministicLogProcessor;
+use siftrun_log::{DefaultExternalRunReader, DeterministicLogProcessor};
 use siftrun_store::SqliteExperimentStore;
 use siftrun_worker::{
     ManuSiftAdapter, NoopPaperAuditor, WorkerConfig, WorkerRuntime, executors_from_iter,
@@ -32,14 +33,18 @@ pub fn bootstrap_runtime(loaded: LoadedWorkspace) -> Result<BootstrappedRuntime,
     if let Some(timeout_ms) = loaded.auditor.timeout_ms {
         worker_config = worker_config.with_audit_timeout_ms(timeout_ms);
     }
-    let runtime = Arc::new(WorkerRuntime::new(
-        store,
-        executors,
-        log_processor,
-        auditor,
-        clock,
-        worker_config,
-    )?);
+    let external_run_reader: Arc<dyn ExternalRunReader> = Arc::new(DefaultExternalRunReader);
+    let runtime = Arc::new(
+        WorkerRuntime::new(
+            store,
+            executors,
+            log_processor,
+            auditor,
+            clock,
+            worker_config,
+        )?
+        .with_external_run_reader(external_run_reader),
+    );
 
     let recovered_orphans = runtime.recover_orphans()?;
 

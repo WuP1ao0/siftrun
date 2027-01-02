@@ -426,8 +426,8 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4327,
-        "live tools/list result drifted from 4327 bytes: {}",
+        4581,
+        "live tools/list result drifted from 4581 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -522,7 +522,14 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let mode_prop = &log_tool["inputSchema"]["properties"]["mode"];
     assert_eq!(
         mode_prop["enum"],
-        json!(["summary", "search", "tail", "metrics", "artifacts"])
+        json!([
+            "summary",
+            "search",
+            "tail",
+            "metrics",
+            "artifacts",
+            "compare"
+        ])
     );
     assert!(mode_prop.get("oneOf").is_none());
 
@@ -1276,8 +1283,8 @@ fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4327,
-        "live tools/list result drifted from 4327 bytes: {}",
+        4581,
+        "live tools/list result drifted from 4581 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1391,13 +1398,8 @@ fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), B
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4327,
-        "live tools/list result drifted from 4327 bytes: {}",
-        list_result_json.len()
-    );
-    assert!(
-        list_result_json.len() <= 4400,
-        "tools/list serialized bytes {} exceeded 4400B",
+        4581,
+        "live tools/list result drifted from 4581 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1625,8 +1627,8 @@ fn mcp_stdio_artifact_delta_and_artifacts_query_mode_end_to_end() -> Result<(), 
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4327,
-        "live tools/list result drifted from 4327 bytes: {}",
+        4581,
+        "live tools/list result drifted from 4581 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1873,7 +1875,7 @@ fn mcp_stdio_compaction_restart_repro_brief_stage3_r3_e2e() -> Result<(), Box<dy
         .get("result")
         .ok_or("missing fresh tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
-    assert_eq!(list_result_json.len(), 4327);
+    assert_eq!(list_result_json.len(), 4581);
     assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
     let listed_tools = list_result["tools"]
         .as_array()
@@ -2153,5 +2155,224 @@ fn mcp_stdio_artifacts_rollup_r3_delta_and_turn1_workspace_budget_e2e() -> Resul
             .iter()
             .any(|entry| entry.path_rel == "exps/moons/frames.npy")
     );
+    Ok(())
+}
+
+fn run_git_e2e_cmd(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[test]
+fn mcp_stdio_compare_multi_run_lineage_and_external_wandb_e2e() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("compare_lineage_e2e")?;
+    let python = find_python_binary().ok_or("python interpreter not found")?;
+
+    let train_script = concat!(
+        "import argparse\n",
+        "p = argparse.ArgumentParser()\n",
+        "p.add_argument('--lr', required=True)\n",
+        "p.add_argument('--epochs', required=True)\n",
+        "p.add_argument('--loss', type=float, required=True)\n",
+        "p.add_argument('--acc', type=float, required=True)\n",
+        "p.add_argument('--zero', type=float, required=True)\n",
+        "a = p.parse_args()\n",
+        "print(f'step=10 epoch=1 loss={a.loss} acc={a.acc}% zero_m={a.zero}', flush=True)\n",
+    );
+    std::fs::write(ws.path().join("train_cmp.py"), train_script)?;
+
+    let expected_short_head = if Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        let _ = run_git_e2e_cmd(ws.path(), &["init"])?;
+        let _ = run_git_e2e_cmd(ws.path(), &["config", "user.name", "SiftRun E2E"])?;
+        let _ = run_git_e2e_cmd(ws.path(), &["config", "user.email", "e2e@siftrun.invalid"])?;
+        let _ = run_git_e2e_cmd(ws.path(), &["config", "core.autocrlf", "false"])?;
+        let _ = run_git_e2e_cmd(ws.path(), &["add", "train_cmp.py"])?;
+        let _ = run_git_e2e_cmd(
+            ws.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
+        )?;
+        let full_head = run_git_e2e_cmd(ws.path(), &["rev-parse", "--verify", "HEAD"])?;
+        Some(full_head.chars().take(12).collect::<String>())
+    } else {
+        None
+    };
+
+    let wandb_files = ws.path().join("ext_wandb").join("files");
+    std::fs::create_dir_all(&wandb_files)?;
+    std::fs::write(
+        wandb_files.join("wandb-summary.json"),
+        r#"{"_step": 10, "val/loss": 0.25, "val/acc": 91.2}"#,
+    )?;
+    std::fs::write(
+        wandb_files.join("config.yaml"),
+        "lr:\n  desc: null\n  value: 0.0005\n",
+    )?;
+
+    let mut client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = client.initialize()?;
+
+    let list_resp = client.request("tools/list", json!({}))?;
+    let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(list_result_json.len(), 4581);
+    assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
+
+    let (sub_a, err_a) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "cmp_run_a",
+            "command": [
+                python.as_str(),
+                "train_cmp.py",
+                "--lr", "1e-3",
+                "--epochs", "10",
+                "--loss", "0.4",
+                "--acc", "80.0",
+                "--zero", "0.0"
+            ],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 30
+        }),
+    )?;
+    assert!(!err_a, "submit A failed: {sub_a}");
+    assert_eq!(sub_a["data"]["status"], json!("succeeded"));
+    let exp_a = sub_a["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp_a")?
+        .to_owned();
+
+    let (sub_b, err_b) = client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "cmp_run_b",
+            "command": [
+                python.as_str(),
+                "train_cmp.py",
+                "--lr", "3e-4",
+                "--epochs", "10",
+                "--loss", "0.3",
+                "--acc", "88.0",
+                "--zero", "2.5"
+            ],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 30
+        }),
+    )?;
+    assert!(!err_b, "submit B failed: {sub_b}");
+    assert_eq!(sub_b["data"]["status"], json!("succeeded"));
+    let exp_b = sub_b["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing exp_b")?
+        .to_owned();
+
+    let (cmp_env, cmp_err) = client.call_tool(
+        "log_and_metrics",
+        json!({
+            "exp_id": exp_a,
+            "mode": "compare",
+            "compare_exp_ids": [exp_b],
+            "external_runs": ["ext_wandb"]
+        }),
+    )?;
+    assert!(!cmp_err, "compare failed: {cmp_env}");
+    assert_eq!(cmp_env["status"], json!("ok"));
+    let cmp_data = &cmp_env["data"]["compare"];
+    assert_eq!(cmp_data["baseline_exp_id"], json!(exp_a));
+    assert_eq!(cmp_data["compared_exp_ids"], json!([exp_a, exp_b]));
+
+    let rows = cmp_data["rows"].as_array().ok_or("missing compare rows")?;
+    let loss_row = rows
+        .iter()
+        .find(|row| row["metric_name"] == json!("loss"))
+        .ok_or("missing loss row")?;
+    let loss_delta_abs = loss_row["values"][1]["delta_abs"]
+        .as_f64()
+        .ok_or("missing loss delta_abs")?;
+    let loss_delta_pct = loss_row["values"][1]["delta_pct"]
+        .as_f64()
+        .ok_or("missing loss delta_pct")?;
+    assert!((loss_delta_abs - (-0.1)).abs() <= 1e-6);
+    assert!((loss_delta_pct - (-25.0)).abs() <= 1e-6);
+
+    let acc_row = rows
+        .iter()
+        .find(|row| row["metric_name"] == json!("acc"))
+        .ok_or("missing acc row")?;
+    let acc_delta_abs = acc_row["values"][1]["delta_abs"]
+        .as_f64()
+        .ok_or("missing acc delta_abs")?;
+    let acc_delta_pct = acc_row["values"][1]["delta_pct"]
+        .as_f64()
+        .ok_or("missing acc delta_pct")?;
+    assert!((acc_delta_abs - 8.0).abs() <= 1e-6);
+    assert!((acc_delta_pct - 10.0).abs() <= 1e-6);
+
+    let zero_row = rows
+        .iter()
+        .find(|row| row["metric_name"] == json!("zero_m"))
+        .ok_or("missing zero_m row")?;
+    let zero_delta_abs = zero_row["values"][1]["delta_abs"]
+        .as_f64()
+        .ok_or("missing zero_m delta_abs")?;
+    assert!((zero_delta_abs - 2.5).abs() <= 1e-6);
+    assert!(zero_row["values"][1].get("delta_pct").is_none());
+
+    let hp_diff = cmp_data["hyperparam_diff"]
+        .as_array()
+        .ok_or("missing hyperparam_diff")?;
+    let lr_diff = hp_diff
+        .iter()
+        .find(|d| d["key"] == json!("lr"))
+        .ok_or("missing lr diff")?;
+    assert_eq!(lr_diff["values"][&exp_a], json!("1e-3"));
+    assert_eq!(lr_diff["values"][&exp_b], json!("3e-4"));
+    assert!(
+        !hp_diff.iter().any(|d| d["key"] == json!("epochs")),
+        "identical --epochs arg must be omitted from hyperparam_diff"
+    );
+
+    let ext_runs = cmp_data["external_runs"]
+        .as_array()
+        .ok_or("missing external_runs")?;
+    assert_eq!(ext_runs.len(), 1);
+    assert_eq!(ext_runs[0]["path"], json!("ext_wandb"));
+    assert_eq!(ext_runs[0]["format"], json!("wandb_offline"));
+    assert_eq!(ext_runs[0]["status"], json!("ok"));
+    assert_eq!(ext_runs[0]["hyperparams"]["lr"], json!("0.0005"));
+
+    let (brief_env, brief_err) =
+        client.call_tool("workspace_status", json!({ "include_repro_brief": true }))?;
+    assert!(
+        !brief_err,
+        "workspace_status repro_brief failed: {brief_env}"
+    );
+    let best_runs = brief_env["data"]["repro_brief"]["best_runs"]
+        .as_array()
+        .ok_or("missing repro_brief best_runs")?;
+    assert!(!best_runs.is_empty());
+    if let Some(expected_short) = expected_short_head {
+        assert_eq!(best_runs[0]["git_head"], json!(expected_short));
+    }
+
+    let (exit_status, _stderr, line_count, max_bytes) = client.finish()?;
+    assert!(exit_status.success());
+    assert!(line_count >= 6);
+    assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }

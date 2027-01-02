@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use siftrun_core::{MAX_EXTERNAL_RUN_BYTES, MAX_HYPERPARAMS_COUNT, truncate_utf8_bytes};
+use siftrun_core::{
+    ExternalRunMetric, ExternalRunReader, ExternalRunSummary, MAX_EXTERNAL_RUN_BYTES,
+    MAX_HYPERPARAMS_COUNT, truncate_utf8_bytes,
+};
 pub use siftrun_core::{MAX_HYPERPARAM_VALUE_BYTES, crc32c, masked_crc32c};
 
 use crate::ansi;
@@ -24,6 +27,8 @@ pub const MAX_HYPERPARAMS: usize = MAX_HYPERPARAMS_COUNT;
 
 const TFEVENTS_FILE_PREFIX: &str = "events.out.tfevents.";
 const MEMORY_SOURCE_LABEL: &str = "<memory>";
+const MAX_DEGRADED_NOTE_BYTES: usize = 256;
+const WANDB_MARKER_FILES: &[&str] = &["wandb-summary.json", "config.yaml", "output.log"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1483,6 +1488,199 @@ fn unquote_yaml_scalar(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn strip_control_chars(raw: &str) -> String {
+    raw.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+fn sanitize_source_path(raw: &str) -> String {
+    let cleaned = strip_control_chars(raw);
+    if cleaned.trim().is_empty() {
+        "<unknown>".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_degraded_note(raw: &str) -> Option<String> {
+    let cleaned = strip_control_chars(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(trimmed, MAX_DEGRADED_NOTE_BYTES))
+    }
+}
+
+fn unavailable_external_summary(path: &Path, reason: impl AsRef<str>) -> ExternalRunSummary {
+    ExternalRunSummary {
+        path: sanitize_source_path(&path.to_string_lossy()),
+        format: "unknown".to_owned(),
+        status: "unavailable".to_owned(),
+        metrics: Vec::new(),
+        hyperparams: BTreeMap::new(),
+        skipped_records: 0,
+        degraded_note: sanitize_degraded_note(reason.as_ref()),
+    }
+}
+
+pub fn external_run_parse_result_to_summary(res: &ExternalRunParseResult) -> ExternalRunSummary {
+    let format = match res.format {
+        Some(ExternalRunFormat::Tfevents) => "tfevents",
+        Some(ExternalRunFormat::WandbOffline) => "wandb_offline",
+        None => "unknown",
+    };
+    let status = match res.status {
+        ExternalRunStatus::Ok => "ok",
+        ExternalRunStatus::Degraded => "degraded",
+        ExternalRunStatus::Unavailable => "unavailable",
+    };
+    let metrics = res
+        .metrics
+        .values()
+        .filter_map(|series| {
+            let tag = sanitize_metric_tag(&series.tag)?.to_owned();
+            Some(ExternalRunMetric {
+                tag,
+                min_value: series.min.filter(|val| val.is_finite()),
+                max_value: series.max.filter(|val| val.is_finite()),
+                last_value: series.last.filter(|val| val.is_finite()),
+                last_step: series.last_step,
+                count: series.count,
+            })
+        })
+        .collect();
+    let mut hyperparams = BTreeMap::new();
+    for (raw_key, raw_value) in &res.hyperparams {
+        if hyperparams.len() >= MAX_HYPERPARAMS {
+            break;
+        }
+        let cleaned_key = strip_control_chars(raw_key);
+        let key = cleaned_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let cleaned_val = strip_control_chars(raw_value);
+        let val = truncate_utf8_bytes(&cleaned_val, MAX_HYPERPARAM_VALUE_BYTES);
+        hyperparams.insert(key.to_owned(), val);
+    }
+    ExternalRunSummary {
+        path: sanitize_source_path(&res.source_path),
+        format: format.to_owned(),
+        status: status.to_owned(),
+        metrics,
+        hyperparams,
+        skipped_records: res.skipped_records,
+        degraded_note: res.reason.as_deref().and_then(sanitize_degraded_note),
+    }
+}
+
+fn dir_contains_tfevents(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(TFEVENTS_FILE_PREFIX))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_looks_like_wandb_offline(dir: &Path) -> bool {
+    for marker in WANDB_MARKER_FILES {
+        if std::fs::symlink_metadata(dir.join(marker)).is_ok() {
+            return true;
+        }
+    }
+    let files_dir = dir.join("files");
+    if let Ok(meta) = std::fs::symlink_metadata(&files_dir)
+        && (meta.file_type().is_dir() || meta.file_type().is_symlink())
+    {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        for marker in WANDB_MARKER_FILES {
+            if std::fs::symlink_metadata(files_dir.join(marker)).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultExternalRunReader;
+
+impl ExternalRunReader for DefaultExternalRunReader {
+    fn read_external_run(&self, path: &Path) -> ExternalRunSummary {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return unavailable_external_summary(
+                    path,
+                    format!("external run path unavailable: {}", err.kind()),
+                );
+            }
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            return unavailable_external_summary(path, "symlink paths are not permitted");
+        }
+        if file_type.is_file() {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if file_name.starts_with(TFEVENTS_FILE_PREFIX) || file_name.contains("tfevents") {
+                let parsed = read_tfevents_path(path);
+                return external_run_parse_result_to_summary(&parsed);
+            }
+            if file_name == "wandb-summary.json" {
+                let Some(parent) = path.parent() else {
+                    return unavailable_external_summary(
+                        path,
+                        "wandb-summary.json has no parent directory",
+                    );
+                };
+                let parsed = read_wandb_offline_dir(parent);
+                let mut summary = external_run_parse_result_to_summary(&parsed);
+                summary.path = sanitize_source_path(&path.to_string_lossy());
+                return summary;
+            }
+            return unavailable_external_summary(path, "unrecognized external run file format");
+        }
+        if file_type.is_dir() {
+            if dir_contains_tfevents(path) {
+                let parsed = read_tfevents_path(path);
+                return external_run_parse_result_to_summary(&parsed);
+            }
+            if dir_looks_like_wandb_offline(path) {
+                let parsed = read_wandb_offline_dir(path);
+                return external_run_parse_result_to_summary(&parsed);
+            }
+            return unavailable_external_summary(
+                path,
+                "unrecognized external run directory: no tfevents or offline wandb files found",
+            );
+        }
+        unavailable_external_summary(
+            path,
+            "external run path is neither a regular file nor a directory",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -2624,6 +2822,96 @@ mod tests {
         assert!(approx_eq(log_first.max.ok_or("max")?, 1.5, 1e-6));
         assert!(approx_eq(log_first.last.ok_or("last")?, 0.25, 1e-6));
         to_core_external_run_summary(&log_res).validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn default_external_run_reader_auto_detects_tfevents_wandb_and_unavailable_paths()
+    -> Result<(), Box<dyn Error>> {
+        let reader = DefaultExternalRunReader;
+        let temp = TempDirGuard::new("default_reader")?;
+
+        let missing = reader.read_external_run(&temp.path().join("does_not_exist"));
+        missing.validate()?;
+        assert_eq!(missing.status, "unavailable");
+        assert_eq!(missing.format, "unknown");
+        assert!(missing.degraded_note.is_some());
+
+        let unknown_file = temp.path().join("notes.txt");
+        std::fs::write(&unknown_file, "hello")?;
+        let unknown_file_summary = reader.read_external_run(&unknown_file);
+        unknown_file_summary.validate()?;
+        assert_eq!(unknown_file_summary.status, "unavailable");
+        assert_eq!(unknown_file_summary.format, "unknown");
+
+        let empty_dir = temp.path().join("empty_dir");
+        std::fs::create_dir(&empty_dir)?;
+        let empty_dir_summary = reader.read_external_run(&empty_dir);
+        empty_dir_summary.validate()?;
+        assert_eq!(empty_dir_summary.status, "unavailable");
+
+        let tb_dir = temp.path().join("tb_run");
+        std::fs::create_dir(&tb_dir)?;
+        let tb_file = tb_dir.join("events.out.tfevents.1700000000.host");
+        let mut tb_bytes = Vec::new();
+        tb_bytes.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_000_001.0,
+            10,
+            &[("train/loss", 0.5)],
+        )));
+        tb_bytes.extend_from_slice(&wrap_tfrecord(&encode_scalar_event(
+            1_700_000_002.0,
+            20,
+            &[("train/loss", 0.25)],
+        )));
+        std::fs::write(&tb_file, &tb_bytes)?;
+
+        let tb_file_summary = reader.read_external_run(&tb_file);
+        tb_file_summary.validate()?;
+        assert_eq!(tb_file_summary.format, "tfevents");
+        assert_eq!(tb_file_summary.status, "ok");
+        assert_eq!(tb_file_summary.metrics.len(), 1);
+        assert_eq!(tb_file_summary.metrics[0].tag, "train/loss");
+        assert_eq!(tb_file_summary.metrics[0].last_step, Some(20));
+
+        let tb_dir_summary = reader.read_external_run(&tb_dir);
+        tb_dir_summary.validate()?;
+        assert_eq!(tb_dir_summary.format, "tfevents");
+        assert_eq!(tb_dir_summary.status, "ok");
+        assert_eq!(tb_dir_summary.metrics.len(), 1);
+
+        let wb_dir = temp.path().join("wandb_offline");
+        let wb_files = wb_dir.join("files");
+        std::fs::create_dir_all(&wb_files)?;
+        let wb_summary_file = wb_files.join("wandb-summary.json");
+        std::fs::write(
+            &wb_summary_file,
+            r#"{"_step": 42, "val/loss": 0.18, "val/acc": 92.5}"#,
+        )?;
+        std::fs::write(
+            wb_files.join("config.yaml"),
+            "lr:\n  desc: null\n  value: 0.0003\n",
+        )?;
+
+        let wb_dir_summary = reader.read_external_run(&wb_dir);
+        wb_dir_summary.validate()?;
+        assert_eq!(wb_dir_summary.format, "wandb_offline");
+        assert_eq!(wb_dir_summary.status, "ok");
+        assert_eq!(wb_dir_summary.metrics.len(), 2);
+        assert_eq!(
+            wb_dir_summary.hyperparams.get("lr").map(String::as_str),
+            Some("0.0003")
+        );
+
+        let wb_file_summary = reader.read_external_run(&wb_summary_file);
+        wb_file_summary.validate()?;
+        assert_eq!(wb_file_summary.format, "wandb_offline");
+        assert_eq!(wb_file_summary.status, "ok");
+        assert_eq!(wb_file_summary.metrics.len(), 2);
+        assert_eq!(
+            wb_file_summary.hyperparams.get("lr").map(String::as_str),
+            Some("0.0003")
+        );
         Ok(())
     }
 }
