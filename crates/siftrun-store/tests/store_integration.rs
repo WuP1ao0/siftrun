@@ -4958,6 +4958,7 @@ fn experiment_guard_crud_roundtrip_validation_not_found_and_corrupt_rows()
         patience_steps: 12,
         plateau_epsilon: 5e-4,
         nan_patience: 3,
+        min_warmup_steps: None,
     };
     store.set_experiment_guard(&exp.exp_id, Some(&min_guard))?;
     assert_eq!(store.get_experiment_guard(&exp.exp_id)?, Some(min_guard));
@@ -4969,6 +4970,7 @@ fn experiment_guard_crud_roundtrip_validation_not_found_and_corrupt_rows()
         patience_steps: 8,
         plateau_epsilon: 1e-3,
         nan_patience: 4,
+        min_warmup_steps: None,
     };
     store.set_experiment_guard(&exp.exp_id, Some(&max_guard))?;
     assert_eq!(
@@ -5115,6 +5117,7 @@ fn experiment_gpu_policy_and_guard_persist_across_reopen_without_mutating_other_
         patience_steps: 15,
         plateau_epsilon: 1e-4,
         nan_patience: 5,
+        min_warmup_steps: None,
     };
 
     let before = {

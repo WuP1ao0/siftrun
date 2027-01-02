@@ -1,7 +1,7 @@
 pub const ENVELOPE_VERSION: u32 = 1;
 pub const SQLITE_SCHEMA_VERSION: u32 = 3;
 pub const AUDIT_SUMMARY_SCHEMA_VERSION: u32 = 1;
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 pub const MAX_ENVELOPE_BYTES: usize = 4096;
 pub const MAX_ENVELOPE_FALLBACK_BYTES: usize = 512;
@@ -35,3 +35,15 @@ pub const MAX_EXTERNAL_RUN_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_HYPERPARAMS_COUNT: usize = 32;
 pub const MAX_HYPERPARAM_VALUE_BYTES: usize = 64;
 pub const GPU_LEASE_TTL_MS: i64 = 120_000;
+
+pub const MAX_INSTALL_STDOUT_BYTES: usize = 65_536;
+pub const MAX_PAPER_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PAPER_CHUNK_EXCERPT_BYTES: usize = 512;
+pub const MAX_PAPER_SECTION_BYTES: usize = 3_072;
+pub const MAX_PAPER_INPUT_DEPTH: usize = 8;
+pub const MAX_ASSET_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_BOOTSTRAP_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_PREFETCH_TIMEOUT_SECS: u64 = 1_800;
+pub const MAX_CONTAINER_MOUNTS: usize = 16;
+pub const MAX_PAPER_CLAIMS_PER_DOC: usize = 256;
+pub const MAX_SLURM_EXTRA_ARGS: usize = 16;

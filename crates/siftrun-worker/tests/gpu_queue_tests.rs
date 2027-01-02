@@ -2249,6 +2249,7 @@ fn r5_combined_early_stop_guard_and_gpu_queue_auto_promotion() -> Result<(), Box
         patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
         plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
         nan_patience: DEFAULT_GUARD_NAN_PATIENCE,
+        min_warmup_steps: None,
     };
 
     rt.block_on(async {
@@ -2471,6 +2472,7 @@ fn r5_guard_non_finite_releases_gpu_lease_and_promotes_waiter() -> Result<(), Bo
         patience_steps: DEFAULT_GUARD_PATIENCE_STEPS,
         plateau_epsilon: DEFAULT_GUARD_PLATEAU_EPSILON,
         nan_patience: 2,
+        min_warmup_steps: None,
     };
 
     rt.block_on(async {

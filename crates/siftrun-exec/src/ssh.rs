@@ -476,7 +476,7 @@ async fn execute_ssh(
 ) -> Result<ExecOutcome, CoreError> {
     let profile_name = match &request.target {
         ExecTargetSpec::Ssh { profile } => profile.as_str(),
-        ExecTargetSpec::Local => {
+        _ => {
             return Err(CoreError::InvalidInput(
                 "SshExecutor only accepts ssh execution targets".to_owned(),
             ));

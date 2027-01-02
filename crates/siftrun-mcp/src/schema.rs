@@ -119,6 +119,7 @@ impl From<EarlyStopGuardArgs> for EarlyStopGuard {
                 .plateau_epsilon
                 .unwrap_or(DEFAULT_GUARD_PLATEAU_EPSILON),
             nan_patience: args.nan_patience.unwrap_or(DEFAULT_GUARD_NAN_PATIENCE),
+            min_warmup_steps: None,
         }
     }
 }

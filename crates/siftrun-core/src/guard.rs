@@ -116,6 +116,16 @@ pub struct EarlyStopGuard {
     pub plateau_epsilon: f64,
     #[serde(default = "default_nan_patience")]
     pub nan_patience: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_warmup_steps: Option<u64>,
+}
+
+pub fn is_reserved_guard_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"guard."))
 }
 
 impl EarlyStopGuard {
@@ -154,6 +164,11 @@ impl EarlyStopGuard {
         if self.nan_patience == 0 {
             return Err(CoreError::InvalidInput(
                 "guard nan_patience must be greater than zero".to_owned(),
+            ));
+        }
+        if self.min_warmup_steps == Some(0) {
+            return Err(CoreError::InvalidInput(
+                "guard min_warmup_steps must be greater than zero".to_owned(),
             ));
         }
         Ok(())
@@ -292,10 +307,13 @@ pub fn evaluate_guard(
         }
     }
 
-    let warmup_steps = GUARD_PLATEAU_MIN_WARMUP_STEPS.max(u64::from(guard.patience_steps));
+    let warmup_steps = guard
+        .min_warmup_steps
+        .unwrap_or(GUARD_PLATEAU_MIN_WARMUP_STEPS)
+        .max(u64::from(guard.patience_steps));
     if guard.patience_steps > 0
         && state.observed_steps >= warmup_steps
-        && state.no_improve_steps >= guard.patience_steps
+        && u64::from(state.no_improve_steps) >= u64::from(guard.patience_steps)
     {
         state.triggered = true;
         let best_text = state
@@ -320,7 +338,7 @@ mod tests {
     use super::{
         DEFAULT_GUARD_NAN_PATIENCE, DEFAULT_GUARD_PATIENCE_STEPS, DEFAULT_GUARD_PLATEAU_EPSILON,
         EarlyStopGuard, GuardDecision, GuardGoal, GuardState, GuardTrigger, GuardVerdict,
-        evaluate_guard,
+        evaluate_guard, is_reserved_guard_reason,
     };
     use crate::error::ErrorCode;
     use crate::log::{MetricPointView, MetricSpecialValue};
@@ -359,7 +377,9 @@ mod tests {
         assert_eq!(parsed.patience_steps, DEFAULT_GUARD_PATIENCE_STEPS);
         assert_eq!(parsed.plateau_epsilon, DEFAULT_GUARD_PLATEAU_EPSILON);
         assert_eq!(parsed.nan_patience, DEFAULT_GUARD_NAN_PATIENCE);
+        assert_eq!(parsed.min_warmup_steps, None);
         let serialized = serde_json::to_string(&parsed)?;
+        assert!(!serialized.contains("\"min_warmup_steps\""));
         assert_eq!(serde_json::from_str::<EarlyStopGuard>(&serialized)?, parsed);
 
         for (raw, goal) in [("min", GuardGoal::Min), ("max", GuardGoal::Max)] {
@@ -409,6 +429,7 @@ mod tests {
             patience_steps: 10,
             plateau_epsilon: 1e-4,
             nan_patience: 5,
+            min_warmup_steps: None,
         };
         assert!(valid.validate().is_ok());
 
@@ -443,6 +464,10 @@ mod tests {
             },
             EarlyStopGuard {
                 nan_patience: 0,
+                ..valid.clone()
+            },
+            EarlyStopGuard {
+                min_warmup_steps: Some(0),
                 ..valid
             },
         ];
@@ -463,6 +488,7 @@ mod tests {
             patience_steps: 10,
             plateau_epsilon: 1e-4,
             nan_patience: 5,
+            min_warmup_steps: None,
         };
         let mut min_state = GuardState::default();
         assert_eq!(
@@ -505,6 +531,7 @@ mod tests {
             patience_steps: 10,
             plateau_epsilon: 1e-4,
             nan_patience: 5,
+            min_warmup_steps: None,
         };
         let mut max_state = GuardState::default();
         assert_eq!(
@@ -549,6 +576,7 @@ mod tests {
             patience_steps: 10,
             plateau_epsilon: 1e-4,
             nan_patience: 3,
+            min_warmup_steps: None,
         };
         let mut state = GuardState::default();
 
@@ -635,6 +663,7 @@ mod tests {
             patience_steps: 5,
             plateau_epsilon: 1e-4,
             nan_patience: 5,
+            min_warmup_steps: None,
         };
         let mut state = GuardState::default();
 
@@ -722,6 +751,7 @@ mod tests {
             patience_steps: 5,
             plateau_epsilon: 1e-4,
             nan_patience: 2,
+            min_warmup_steps: None,
         };
         let mut state = GuardState::default();
 
@@ -748,5 +778,108 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn min_warmup_steps_override_triggers_plateau_on_short_run_and_round_trips()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = EarlyStopGuard {
+            target_metric: "val_loss".to_owned(),
+            goal: GuardGoal::Min,
+            threshold: 0.05,
+            patience_steps: 4,
+            plateau_epsilon: 1e-4,
+            nan_patience: 5,
+            min_warmup_steps: Some(4),
+        };
+        guard.validate()?;
+        let json = serde_json::to_string(&guard)?;
+        assert!(json.contains("\"min_warmup_steps\":4"));
+        assert_eq!(serde_json::from_str::<EarlyStopGuard>(&json)?, guard);
+
+        let mut state = GuardState::default();
+        let mut stopped_step = None;
+        for step in 1..=10i64 {
+            let decision = evaluate_guard(&guard, &mut state, &finite_point("val_loss", step, 0.5));
+            if let GuardDecision::Stop(verdict) = decision {
+                assert_eq!(verdict.trigger, GuardTrigger::Plateau);
+                stopped_step = verdict.step;
+                break;
+            }
+        }
+        assert_eq!(stopped_step, Some(5));
+
+        let lower_warmup = EarlyStopGuard {
+            min_warmup_steps: Some(2),
+            ..guard.clone()
+        };
+        lower_warmup.validate()?;
+        let mut lower_state = GuardState::default();
+        for step in 1..=4i64 {
+            assert_eq!(
+                evaluate_guard(
+                    &lower_warmup,
+                    &mut lower_state,
+                    &finite_point("val_loss", step, 0.5)
+                ),
+                GuardDecision::Continue
+            );
+        }
+        assert!(matches!(
+            evaluate_guard(
+                &lower_warmup,
+                &mut lower_state,
+                &finite_point("val_loss", 5, 0.5)
+            ),
+            GuardDecision::Stop(GuardVerdict {
+                trigger: GuardTrigger::Plateau,
+                step: Some(5),
+                ..
+            })
+        ));
+
+        let higher_warmup = EarlyStopGuard {
+            min_warmup_steps: Some(8),
+            ..guard
+        };
+        higher_warmup.validate()?;
+        let mut higher_state = GuardState::default();
+        for step in 1..=7i64 {
+            assert_eq!(
+                evaluate_guard(
+                    &higher_warmup,
+                    &mut higher_state,
+                    &finite_point("val_loss", step, 0.5)
+                ),
+                GuardDecision::Continue
+            );
+        }
+        assert!(matches!(
+            evaluate_guard(
+                &higher_warmup,
+                &mut higher_state,
+                &finite_point("val_loss", 8, 0.5)
+            ),
+            GuardDecision::Stop(GuardVerdict {
+                trigger: GuardTrigger::Plateau,
+                step: Some(8),
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_guard_reason_matches_case_insensitive_trimmed_prefix() {
+        assert!(is_reserved_guard_reason("guard.target_reached"));
+        assert!(is_reserved_guard_reason("guard.non_finite"));
+        assert!(is_reserved_guard_reason("guard.plateau"));
+        assert!(is_reserved_guard_reason("  GUARD.custom  "));
+        assert!(is_reserved_guard_reason("\tGuard."));
+        assert!(!is_reserved_guard_reason("guard"));
+        assert!(!is_reserved_guard_reason("guard_plateau"));
+        assert!(!is_reserved_guard_reason("user.guard.plateau"));
+        assert!(!is_reserved_guard_reason(""));
+        assert!(!is_reserved_guard_reason("   "));
     }
 }
