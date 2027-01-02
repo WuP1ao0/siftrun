@@ -425,8 +425,8 @@ fn mcp_stdio_full_lifecycle_handshake_tools_and_stdout_purity() -> Result<(), Bo
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4212,
-        "live tools/list result drifted from 4212 bytes: {}",
+        4327,
+        "live tools/list result drifted from 4327 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1275,8 +1275,8 @@ fn exp_submit_omitted_target_defaults_to_local_and_returns_inline_summary()
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4212,
-        "live tools/list result drifted from 4212 bytes: {}",
+        4327,
+        "live tools/list result drifted from 4327 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1383,14 +1383,15 @@ fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), B
     );
     assert!(instructions.contains("wait_secs<=45"));
     assert!(instructions.contains("include_runtime_env"));
+    assert!(instructions.contains("include_repro_brief"));
 
     let list_resp = client.request("tools/list", json!({}))?;
     let list_result = list_resp.get("result").ok_or("missing tools/list result")?;
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4212,
-        "live tools/list result drifted from 4212 bytes: {}",
+        4327,
+        "live tools/list result drifted from 4327 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1416,6 +1417,13 @@ fn mcp_stdio_tools_list_contract_wait45_and_runtime_env_budget() -> Result<(), B
         .ok_or("missing workspace_status in tools/list")?;
     let runtime_prop = &workspace_status["inputSchema"]["properties"]["include_runtime_env"];
     assert!(runtime_prop.is_object());
+    let brief_prop = &workspace_status["inputSchema"]["properties"]["include_repro_brief"];
+    assert!(brief_prop.is_object());
+    assert!(
+        brief_prop["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("compaction brief"))
+    );
     assert!(
         workspace_status["description"]
             .as_str()
@@ -1612,8 +1620,8 @@ fn mcp_stdio_artifact_delta_and_artifacts_query_mode_end_to_end() -> Result<(), 
     let list_result_json = serde_json::to_string(list_result)?;
     assert_eq!(
         list_result_json.len(),
-        4212,
-        "live tools/list result drifted from 4212 bytes: {}",
+        4327,
+        "live tools/list result drifted from 4327 bytes: {}",
         list_result_json.len()
     );
     assert!(
@@ -1778,5 +1786,159 @@ fn mcp_stdio_artifact_delta_and_artifacts_query_mode_end_to_end() -> Result<(), 
     assert!(exit_status.success());
     assert!(line_count >= 8);
     assert!(max_bytes > 0 && max_bytes <= MAX_ENVELOPE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_compaction_restart_repro_brief_stage3_r3_e2e() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("compaction_repro_brief_r3")?;
+    let python = find_python_binary().ok_or("python interpreter not found")?;
+    let train_script = concat!(
+        "import pathlib\n",
+        "for directory in ['checkpoints', 'samples', 'results']:\n",
+        "    pathlib.Path(directory).mkdir(parents=True, exist_ok=True)\n",
+        "pathlib.Path('checkpoints/model.pt').write_bytes(b'\\x00\\x01checkpoint-binary\\xff\\xfe')\n",
+        "pathlib.Path('samples/sample.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + b'\\x00' * 16)\n",
+        "pathlib.Path('results/summary.json').write_text('{\\\"status\\\":\\\"ok\\\"}', encoding='utf-8')\n",
+        "for step, loss in [(1, 0.45), (2, 0.32), (3, 0.2118)]:\n",
+        "    print(f'step={step} epoch=1 loss={loss}', flush=True)\n",
+    );
+    std::fs::write(ws.path().join("train_r3.py"), train_script)?;
+    let fail_script = concat!(
+        "import sys\n",
+        "sys.stderr.write('boom failure\\n')\n",
+        "sys.exit(1)\n",
+    );
+    std::fs::write(ws.path().join("fail_r3.py"), fail_script)?;
+
+    let mut first_client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let _ = first_client.initialize()?;
+    let (ok_env, ok_err) = first_client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "train_r3_ok",
+            "command": [python.as_str(), "train_r3.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "capture_artifacts": { "max_entries": 16 },
+            "wait_secs": 30
+        }),
+    )?;
+    assert!(!ok_err, "succeeded training submit failed: {ok_env}");
+    assert_eq!(ok_env["status"], json!("ok"));
+    assert_eq!(ok_env["data"]["status"], json!("succeeded"));
+    let ok_exp_id = ok_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing succeeded exp_id")?
+        .to_owned();
+    let (fail_env, fail_err) = first_client.call_tool(
+        "exp_submit",
+        json!({
+            "name": "train_r3_failed",
+            "command": [python.as_str(), "fail_r3.py"],
+            "target": { "kind": "local" },
+            "timeout_secs": 30,
+            "run_audit": false,
+            "wait_secs": 30
+        }),
+    )?;
+    assert!(!fail_err, "failed training submit failed: {fail_env}");
+    assert_eq!(fail_env["status"], json!("ok"));
+    assert_eq!(fail_env["data"]["status"], json!("failed"));
+    let fail_exp_id = fail_env["data"]["exp_id"]
+        .as_str()
+        .ok_or("missing failed exp_id")?
+        .to_owned();
+    let (first_exit, _first_stderr, first_lines, first_max_bytes) = first_client.finish()?;
+    assert!(first_exit.success());
+    assert!(first_lines >= 3);
+    assert!(first_max_bytes > 0 && first_max_bytes <= MAX_ENVELOPE_BYTES);
+
+    let mut fresh_client = McpStdioClient::spawn(ws.path(), &[], false)?;
+    let init_resp = fresh_client.initialize()?;
+    let instructions = init_resp["result"]["instructions"]
+        .as_str()
+        .ok_or("missing fresh initialize instructions")?;
+    assert!(instructions.len() <= MAX_SERVER_INSTRUCTIONS_BYTES);
+    assert!(instructions.contains("include_repro_brief"));
+
+    let list_resp = fresh_client.request("tools/list", json!({}))?;
+    let list_result = list_resp
+        .get("result")
+        .ok_or("missing fresh tools/list result")?;
+    let list_result_json = serde_json::to_string(list_result)?;
+    assert_eq!(list_result_json.len(), 4327);
+    assert!(list_result_json.len() <= MAX_TOOLS_LIST_BYTES);
+    let listed_tools = list_result["tools"]
+        .as_array()
+        .ok_or("fresh tools/list result.tools is not an array")?;
+    assert_eq!(listed_tools.len(), 4);
+    let ws_tool = listed_tools
+        .iter()
+        .find(|tool| tool["name"] == json!("workspace_status"))
+        .ok_or("missing workspace_status in fresh tools/list")?;
+    assert!(ws_tool["inputSchema"]["properties"]["include_repro_brief"].is_object());
+
+    let (brief_env, brief_err) =
+        fresh_client.call_tool("workspace_status", json!({ "include_repro_brief": true }))?;
+    assert!(
+        !brief_err,
+        "compaction workspace_status failed: {brief_env}"
+    );
+    assert_eq!(brief_env["status"], json!("ok"));
+    let data = brief_env
+        .get("data")
+        .ok_or("missing workspace_status data")?;
+    let repro_brief = data
+        .get("repro_brief")
+        .filter(|value| value.is_object())
+        .ok_or("missing repro_brief in fresh workspace_status")?;
+    let brief_json = serde_json::to_string(repro_brief)?;
+    assert!(
+        brief_json.len() <= siftrun_core::MAX_REPRO_BRIEF_BYTES,
+        "repro_brief exceeded 800B: {}",
+        brief_json.len()
+    );
+    assert_eq!(repro_brief["generated_from_schema"], json!(2));
+    let best_runs = repro_brief["best_runs"]
+        .as_array()
+        .ok_or("repro_brief missing best_runs")?;
+    assert!(!best_runs.is_empty());
+    assert_eq!(best_runs[0]["name"], json!("train_r3_ok"));
+    assert_eq!(best_runs[0]["exp_id"], json!(ok_exp_id));
+    assert_eq!(best_runs[0]["target_metric"], json!("loss"));
+    let best_value = best_runs[0]["best_value"]
+        .as_f64()
+        .ok_or("best_runs[0] missing best_value")?;
+    assert!((best_value - 0.2118).abs() <= 1e-9);
+    let latest_artifacts = repro_brief["latest_artifacts"]
+        .as_array()
+        .ok_or("repro_brief missing latest_artifacts")?;
+    let checkpoint = latest_artifacts
+        .iter()
+        .find(|artifact| artifact["path_rel"] == json!("checkpoints/model.pt"))
+        .ok_or("latest_artifacts missing checkpoints/model.pt")?;
+    assert_eq!(checkpoint["is_checkpoint"], json!(true));
+    let open_failures = repro_brief["open_failures"]
+        .as_array()
+        .ok_or("repro_brief missing open_failures")?;
+    let failed_entry = open_failures
+        .iter()
+        .find(|failure| failure["name"] == json!("train_r3_failed"))
+        .ok_or("open_failures missing train_r3_failed")?;
+    assert_eq!(failed_entry["exp_id"], json!(fail_exp_id));
+    assert!(
+        failed_entry["reason_code"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
+    assert!(data.get("runtime_env").is_none_or(Value::is_null));
+    assert!(data.get("artifacts_tree").is_none_or(Value::is_null));
+
+    let (fresh_exit, _fresh_stderr, fresh_lines, fresh_max_bytes) = fresh_client.finish()?;
+    assert!(fresh_exit.success());
+    assert_eq!(fresh_lines, 3);
+    assert!(fresh_max_bytes > 0 && fresh_max_bytes <= MAX_ENVELOPE_BYTES);
     Ok(())
 }

@@ -525,6 +525,7 @@ fn r06_envelope_overflow_guard() -> Result<(), Box<dyn Error>> {
                     recent_limit: Some(20),
                     include_runtime_env: None,
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;

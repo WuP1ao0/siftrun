@@ -792,6 +792,7 @@ fn query_log_and_metrics_supports_search_tail_metrics_and_workspace_status()
                     recent_limit: Some(5),
                     include_runtime_env: None,
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -2530,6 +2531,7 @@ fn multi_experiment_hyperparam_comparison_stays_isolated_and_within_4kb()
                     recent_limit: Some(10),
                     include_runtime_env: None,
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -6079,7 +6081,7 @@ fn summary_preserves_two_distinct_nonrank_tracebacks_without_false_merging()
         "Traceback (most recent call last):\n",
         "  File \"/workspace/paper/train.py\", line 112, in step\n",
         "    loss = criterion(logits, targets)\n",
-        "ValueError: expected target shape (32,) got (32, 4)\n"
+        "ValueError: expected target shape (32) got (32, 4)\n"
     );
 
     store.append_log_chunk(&NewLogChunk {
@@ -13454,6 +13456,7 @@ fn paper_reproduction_capstone_zero_polling_three_turn_loop() -> Result<(), Box<
                     recent_limit: Some(10),
                     include_runtime_env: None,
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -14645,6 +14648,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     recent_limit: Some(5),
                     include_runtime_env: None,
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -14659,6 +14663,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     recent_limit: Some(5),
                     include_runtime_env: Some(false),
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -14675,6 +14680,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     recent_limit: Some(5),
                     include_runtime_env: Some(true),
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -14698,6 +14704,7 @@ fn workspace_status_runtime_env_probe_is_optional_cached_and_bounded() -> Result
                     recent_limit: Some(5),
                     include_runtime_env: Some(true),
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -16400,6 +16407,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     recent_limit: Some(5),
                     include_runtime_env: None,
                     include_artifacts_tree: None,
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -16417,6 +16425,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     recent_limit: Some(5),
                     include_runtime_env: None,
                     include_artifacts_tree: Some(false),
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -16435,6 +16444,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     recent_limit: Some(5),
                     include_runtime_env: None,
                     include_artifacts_tree: Some(true),
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -16475,6 +16485,7 @@ fn workspace_status_artifacts_tree_is_read_only_and_bounded() -> Result<(), Box<
                     recent_limit: Some(5),
                     include_runtime_env: None,
                     include_artifacts_tree: Some(true),
+                    include_repro_brief: None,
                 },
             )
             .await;
@@ -16742,6 +16753,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
             phase_a_artifact("a.txt", ArtifactChangeKind::Created, true, Some("a")),
             phase_a_artifact("b.txt", ArtifactChangeKind::Created, true, Some("b")),
         ]),
+        repro_brief: None,
     };
     let first = siftrun_core::EnvelopeShrinkable::shrink_step(&mut status_with_tree)
         .ok_or("expected tree pop")?;
@@ -16780,6 +16792,7 @@ fn artifact_envelopes_shrink_within_4096_bytes_across_tool_data_types() -> Resul
         }],
         runtime_env: Some(runtime_env),
         artifacts_tree: Some(busy_tree),
+        repro_brief: None,
     };
     let status_bounded = ResponseEnvelope::ok(
         "workspace_status",
@@ -17216,5 +17229,955 @@ fn artifact_delta_cache_evicts_oldest_entries_at_cap() -> Result<(), Box<dyn Err
         cache.get(&exp_ids[1]).map(|delta| delta.total_bytes_delta),
         Some(2)
     );
+    Ok(())
+}
+
+fn seed_brief_workspace(
+    store: &InMemoryStore,
+    workspace_id: &WorkspaceId,
+) -> Result<(), Box<dyn Error>> {
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: workspace_id.clone(),
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })?;
+    Ok(())
+}
+
+fn seed_brief_experiment(
+    store: &InMemoryStore,
+    workspace_id: &WorkspaceId,
+    exp_id: &str,
+    name: &str,
+    status_and_exit: (ExperimentStatus, Option<i32>),
+    timing: (i64, i64),
+    final_reason: &str,
+) -> Result<ExperimentId, Box<dyn Error>> {
+    let (status, exit_code) = status_and_exit;
+    let (created_at_ms, finished_at_ms) = timing;
+    let exp_id = ExperimentId::new(exp_id)?;
+    store.create_experiment(&NewExperiment {
+        exp_id: exp_id.clone(),
+        workspace_id: workspace_id.clone(),
+        name: name.to_owned(),
+        idempotency_key: None,
+        command: vec!["python".to_owned(), "train.py".to_owned()],
+        cwd_rel: ".".to_owned(),
+        env: BTreeMap::new(),
+        target: ExecTargetSpec::Local,
+        timeout_secs: 60,
+        attempt_number: 1,
+        parent_exp_id: None,
+        created_at_ms,
+    })?;
+    if status == ExperimentStatus::Queued {
+        return Ok(exp_id);
+    }
+    store.transition_status(&StatusTransition {
+        exp_id: exp_id.clone(),
+        expected_from: ExperimentStatus::Queued,
+        to_status: ExperimentStatus::Running,
+        reason: "started".to_owned(),
+        exit_code: None,
+        os_pid: None,
+        now_ms: created_at_ms + 1,
+    })?;
+    if status == ExperimentStatus::Running {
+        return Ok(exp_id);
+    }
+    store.transition_status(&StatusTransition {
+        exp_id: exp_id.clone(),
+        expected_from: ExperimentStatus::Running,
+        to_status: status,
+        reason: final_reason.to_owned(),
+        exit_code,
+        os_pid: None,
+        now_ms: finished_at_ms,
+    })?;
+    Ok(exp_id)
+}
+
+#[test]
+fn repro_brief_metric_selection_prefers_loss_then_score_then_latest_finite()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+
+    let ws_loss = WorkspaceId::new("ws_brief_loss")?;
+    seed_brief_workspace(&store, &ws_loss)?;
+    let exp_loss = seed_brief_experiment(
+        &store,
+        &ws_loss,
+        "exp_brief_loss_1",
+        "train_loss",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (1_000, 1_100),
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_loss,
+        1,
+        1_050,
+        &[
+            ExtractedMetric::from_f64("train/loss", Some(1), None, 0.5, None, false),
+            ExtractedMetric::from_f64("train/loss", Some(2), None, 0.2118, None, false),
+            ExtractedMetric::from_f64("a_loss", Some(2), None, 0.2118, None, false),
+            ExtractedMetric::from_f64("loss", Some(3), None, f64::NAN, None, true),
+            ExtractedMetric::from_f64("loss", Some(4), None, f64::INFINITY, None, true),
+            ExtractedMetric {
+                name: "loss_special".to_owned(),
+                step: Some(5),
+                epoch: None,
+                value_f64: Some(0.0001),
+                special_value: Some(MetricSpecialValue::Nan),
+                unit: None,
+                is_anomaly: true,
+            },
+            ExtractedMetric::from_f64("acc", Some(2), None, 0.99, None, false),
+        ],
+    )?;
+    let brief_loss = crate::brief::build_repro_brief(&store, &ws_loss)?;
+    assert_eq!(
+        brief_loss.generated_from_schema,
+        siftrun_core::SQLITE_SCHEMA_VERSION
+    );
+    assert_eq!(brief_loss.best_runs.len(), 1);
+    assert_eq!(
+        brief_loss.best_runs[0].target_metric.as_deref(),
+        Some("a_loss")
+    );
+    let loss_value = brief_loss.best_runs[0]
+        .best_value
+        .ok_or("missing loss best_value")?;
+    assert!((loss_value - 0.2118).abs() <= 1e-12);
+    assert_eq!(brief_loss.best_runs[0].exit_code, Some(0));
+    assert!(brief_loss.best_runs[0].git_head.is_none());
+
+    let ws_score = WorkspaceId::new("ws_brief_score")?;
+    seed_brief_workspace(&store, &ws_score)?;
+    let exp_score = seed_brief_experiment(
+        &store,
+        &ws_score,
+        "exp_brief_score_1",
+        "train_score",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (2_000, 2_100),
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_score,
+        1,
+        2_050,
+        &[
+            ExtractedMetric::from_f64("acc", Some(1), None, 0.88, None, false),
+            ExtractedMetric::from_f64("f1", Some(1), None, 0.91, None, false),
+            ExtractedMetric::from_f64("bleu", Some(1), None, 0.5, None, false),
+            ExtractedMetric::from_f64("map", Some(1), None, 0.4, None, false),
+            ExtractedMetric::from_f64("psnr", Some(1), None, 0.3, None, false),
+            ExtractedMetric::from_f64("ssim", Some(1), None, 0.2, None, false),
+            ExtractedMetric::from_f64("acc", Some(2), None, f64::NAN, None, true),
+        ],
+    )?;
+    let brief_score = crate::brief::build_repro_brief(&store, &ws_score)?;
+    assert_eq!(
+        brief_score.best_runs[0].target_metric.as_deref(),
+        Some("f1")
+    );
+    let score_value = brief_score.best_runs[0]
+        .best_value
+        .ok_or("missing score best_value")?;
+    assert!((score_value - 0.91).abs() <= 1e-12);
+
+    let ws_latest = WorkspaceId::new("ws_brief_latest")?;
+    seed_brief_workspace(&store, &ws_latest)?;
+    let exp_latest = seed_brief_experiment(
+        &store,
+        &ws_latest,
+        "exp_brief_latest_1",
+        "train_latest",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (3_000, 3_100),
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_latest,
+        1,
+        3_050,
+        &[
+            ExtractedMetric::from_f64("grad_norm", Some(5), None, 1.2, None, false),
+            ExtractedMetric::from_f64("lr", Some(10), None, 0.001, None, false),
+            ExtractedMetric::from_f64("a_metric", Some(10), None, 8.0, None, false),
+            ExtractedMetric::from_f64("z_metric", Some(10), None, 7.0, None, false),
+        ],
+    )?;
+    let brief_latest = crate::brief::build_repro_brief(&store, &ws_latest)?;
+    assert_eq!(
+        brief_latest.best_runs[0].target_metric.as_deref(),
+        Some("z_metric")
+    );
+    let latest_value = brief_latest.best_runs[0]
+        .best_value
+        .ok_or("missing fallback best_value")?;
+    assert!((latest_value - 7.0).abs() <= 1e-12);
+
+    let ws_none = WorkspaceId::new("ws_brief_none")?;
+    seed_brief_workspace(&store, &ws_none)?;
+    let exp_none = seed_brief_experiment(
+        &store,
+        &ws_none,
+        "exp_brief_none_1",
+        "train_none",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (4_000, 4_100),
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_none,
+        1,
+        4_050,
+        &[
+            ExtractedMetric::from_f64("loss", Some(1), None, f64::NAN, None, true),
+            ExtractedMetric::from_f64("acc", Some(2), None, f64::INFINITY, None, true),
+        ],
+    )?;
+    let brief_none = crate::brief::build_repro_brief(&store, &ws_none)?;
+    assert_eq!(brief_none.best_runs.len(), 1);
+    assert!(brief_none.best_runs[0].target_metric.is_none());
+    assert!(brief_none.best_runs[0].best_value.is_none());
+    Ok(())
+}
+
+#[test]
+fn repro_brief_checkpoint_detection_and_concrete_artifact_preference() -> Result<(), Box<dyn Error>>
+{
+    for checkpoint_path in [
+        "checkpoints/model.pt",
+        "checkpoints/model.PTH",
+        "runs/step_10.ckpt",
+        "weights/adapter.safetensors",
+        "export/network.onnx",
+        "runs/weights.bin",
+        "models/head.h5",
+        "models/encoder.weights",
+        "served/model.model",
+        "runs/my_checkpoint_state",
+        "runs/run_ckpt_final",
+        "runs/CKPT-FINAL.dat",
+    ] {
+        assert!(
+            crate::brief::is_checkpoint_path(checkpoint_path),
+            "expected checkpoint path: {checkpoint_path}"
+        );
+    }
+    for non_checkpoint_path in [
+        "samples/out.png",
+        "metrics/summary.json",
+        "logs/train.log",
+        "checkpoints/readme.md",
+        "reports/eval.csv",
+    ] {
+        assert!(
+            !crate::brief::is_checkpoint_path(non_checkpoint_path),
+            "expected non-checkpoint path: {non_checkpoint_path}"
+        );
+    }
+
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_brief_artifacts")?;
+    seed_brief_workspace(&store, &ws)?;
+    let exp_id = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_brief_artifacts_1",
+        "train_artifacts",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (1_000, 1_100),
+        "completed_zero_exit",
+    )?;
+    store.record_run_artifacts(
+        &exp_id,
+        &[
+            phase_a_artifact(
+                "checkpoints/model.pt",
+                ArtifactChangeKind::Created,
+                false,
+                None,
+            ),
+            phase_a_artifact(
+                "metrics/summary.json",
+                ArtifactChangeKind::Modified,
+                true,
+                Some("{}"),
+            ),
+            phase_a_artifact("samples/out.png", ArtifactChangeKind::Created, false, None),
+        ],
+        1_050,
+    )?;
+    store.record_run_artifacts(
+        &exp_id,
+        &[
+            phase_a_artifact("unchanged/a.png", ArtifactChangeKind::Present, false, None),
+            phase_a_artifact(
+                "unchanged/b.json",
+                ArtifactChangeKind::Present,
+                true,
+                Some("{}"),
+            ),
+            phase_a_artifact(
+                "unchanged/c.log",
+                ArtifactChangeKind::Present,
+                true,
+                Some("log"),
+            ),
+        ],
+        2_000,
+    )?;
+    let brief = crate::brief::build_repro_brief(&store, &ws)?;
+    assert_eq!(brief.latest_artifacts.len(), 3);
+    assert!(
+        brief
+            .latest_artifacts
+            .iter()
+            .all(|artifact| artifact.change_kind != ArtifactChangeKind::Present)
+    );
+    let checkpoint = brief
+        .latest_artifacts
+        .iter()
+        .find(|artifact| artifact.path_rel == "checkpoints/model.pt")
+        .ok_or("missing checkpoint artifact")?;
+    assert!(checkpoint.is_checkpoint);
+    assert_eq!(checkpoint.change_kind, ArtifactChangeKind::Created);
+    let sample = brief
+        .latest_artifacts
+        .iter()
+        .find(|artifact| artifact.path_rel == "samples/out.png")
+        .ok_or("missing sample artifact")?;
+    assert!(!sample.is_checkpoint);
+    Ok(())
+}
+
+#[test]
+fn repro_brief_open_failures_respects_supersession_order_and_reason_codes()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+
+    let ws_superseded = WorkspaceId::new("ws_brief_superseded")?;
+    seed_brief_workspace(&store, &ws_superseded)?;
+    let _old_failure = seed_brief_experiment(
+        &store,
+        &ws_superseded,
+        "exp_brief_superseded_fail",
+        "run_a",
+        (ExperimentStatus::Failed, Some(1)),
+        (1_000, 1_100),
+        "non_zero_exit:1",
+    )?;
+    let _new_success = seed_brief_experiment(
+        &store,
+        &ws_superseded,
+        "exp_brief_superseded_ok",
+        "run_a",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (2_000, 2_100),
+        "completed_zero_exit",
+    )?;
+    let brief_superseded = crate::brief::build_repro_brief(&store, &ws_superseded)?;
+    assert!(brief_superseded.open_failures.is_empty());
+
+    let ws_later_failure = WorkspaceId::new("ws_brief_later_failure")?;
+    seed_brief_workspace(&store, &ws_later_failure)?;
+    let _old_success = seed_brief_experiment(
+        &store,
+        &ws_later_failure,
+        "exp_brief_later_ok",
+        "run_b",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (1_000, 1_100),
+        "completed_zero_exit",
+    )?;
+    let later_failure = seed_brief_experiment(
+        &store,
+        &ws_later_failure,
+        "exp_brief_later_fail",
+        "run_b",
+        (ExperimentStatus::Failed, Some(1)),
+        (2_000, 2_100),
+        "non_zero_exit:1",
+    )?;
+    let brief_later = crate::brief::build_repro_brief(&store, &ws_later_failure)?;
+    assert_eq!(brief_later.open_failures.len(), 1);
+    assert_eq!(brief_later.open_failures[0].exp_id, later_failure);
+    assert_eq!(brief_later.open_failures[0].name, "run_b");
+    assert_eq!(brief_later.open_failures[0].reason_code, "non_zero_exit:1");
+
+    let cases = [
+        (
+            "ws_brief_reason_exit",
+            "exp_brief_reason_exit",
+            "exit_case",
+            ExperimentStatus::Failed,
+            Some(1),
+            "submitted",
+            "exit_code:1",
+        ),
+        (
+            "ws_brief_reason_timeout",
+            "exp_brief_reason_timeout",
+            "timeout_case",
+            ExperimentStatus::TimedOut,
+            None,
+            "running",
+            "timed_out",
+        ),
+        (
+            "ws_brief_reason_orphan",
+            "exp_brief_reason_orphan",
+            "orphan_case",
+            ExperimentStatus::Orphaned,
+            None,
+            "queued",
+            "orphaned",
+        ),
+        (
+            "ws_brief_reason_event",
+            "exp_brief_reason_event",
+            "event_case",
+            ExperimentStatus::Failed,
+            None,
+            "audit_failed",
+            "audit_failed",
+        ),
+        (
+            "ws_brief_reason_failed",
+            "exp_brief_reason_failed",
+            "failed_case",
+            ExperimentStatus::Failed,
+            None,
+            "submitted",
+            "failed",
+        ),
+    ];
+    for (ws_raw, exp_raw, name, status, exit_code, final_reason, expected_reason) in cases {
+        let ws = WorkspaceId::new(ws_raw)?;
+        seed_brief_workspace(&store, &ws)?;
+        let _exp = seed_brief_experiment(
+            &store,
+            &ws,
+            exp_raw,
+            name,
+            (status, exit_code),
+            (1_000, 1_100),
+            final_reason,
+        )?;
+        let brief = crate::brief::build_repro_brief(&store, &ws)?;
+        assert_eq!(brief.open_failures.len(), 1);
+        assert_eq!(brief.open_failures[0].reason_code, expected_reason);
+    }
+
+    let ws_cap = WorkspaceId::new("ws_brief_failure_cap")?;
+    seed_brief_workspace(&store, &ws_cap)?;
+    for (idx, name) in ["f1", "f2", "f3", "f4"].into_iter().enumerate() {
+        let created = 1_000 + i64::try_from(idx)? * 1_000;
+        let exp_id = format!("exp_brief_cap_{idx}");
+        let _exp = seed_brief_experiment(
+            &store,
+            &ws_cap,
+            &exp_id,
+            name,
+            (ExperimentStatus::Failed, Some(1)),
+            (created, created + 100),
+            "non_zero_exit:1",
+        )?;
+    }
+    let brief_cap = crate::brief::build_repro_brief(&store, &ws_cap)?;
+    let names: Vec<&str> = brief_cap
+        .open_failures
+        .iter()
+        .map(|failure| failure.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["f4", "f3", "f2"]);
+    Ok(())
+}
+
+#[test]
+fn repro_brief_enforces_800_byte_budget_and_envelope_drops_brief_before_env()
+-> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_brief_adversarial")?;
+    seed_brief_workspace(&store, &ws)?;
+    let huge_name = format!("run_{}", "x".repeat(2_000));
+    let exp_ok = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_brief_adversarial_ok",
+        &huge_name,
+        (ExperimentStatus::Succeeded, Some(0)),
+        (1_000, 1_100),
+        "completed_zero_exit",
+    )?;
+    let huge_loss_name = format!("loss_{}", "m".repeat(2_000));
+    store.record_metrics(
+        &exp_ok,
+        1,
+        1_050,
+        &[
+            ExtractedMetric::from_f64(huge_loss_name, Some(1), None, 0.123_456, None, false),
+            ExtractedMetric::from_f64("acc", Some(1), None, 0.5, None, false),
+        ],
+    )?;
+    let huge_paths = [
+        format!("{}/checkpoint.pt", "deep/".repeat(400)),
+        format!("{}/artifact.bin", "wide/".repeat(400)),
+        format!("{}/output.json", "nested/".repeat(400)),
+    ];
+    let huge_entries: Vec<ArtifactEntry> = huge_paths
+        .iter()
+        .map(|path| phase_a_artifact(path, ArtifactChangeKind::Created, false, None))
+        .collect();
+    store.record_run_artifacts(&exp_ok, &huge_entries, 1_050)?;
+    let huge_failure_name = format!("failed_{}", "y".repeat(2_000));
+    let _exp_fail = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_brief_adversarial_fail",
+        &huge_failure_name,
+        (ExperimentStatus::Failed, None),
+        (2_000, 2_100),
+        &"r".repeat(2_000),
+    )?;
+    let brief = crate::brief::build_repro_brief(&store, &ws)?;
+    let brief_bytes = serde_json::to_vec(&brief)?;
+    assert!(
+        brief_bytes.len() <= siftrun_core::MAX_REPRO_BRIEF_BYTES,
+        "repro brief exceeded 800B: {}",
+        brief_bytes.len()
+    );
+    assert_eq!(brief.best_runs.len(), 1);
+    assert_eq!(brief.best_runs[0].name.len(), 64);
+    assert!(
+        brief.best_runs[0]
+            .target_metric
+            .as_deref()
+            .is_some_and(|metric| metric.len() == 64)
+    );
+
+    let envelope_brief = siftrun_core::ReproBrief {
+        best_runs: vec![siftrun_core::BriefRun {
+            exp_id: ExperimentId::new("exp_envelope_brief")?,
+            name: "n".repeat(80),
+            exit_code: Some(0),
+            target_metric: Some("l".repeat(80)),
+            best_value: Some(0.123456),
+            git_head: None,
+        }],
+        latest_artifacts: vec![siftrun_core::BriefArtifact {
+            path_rel: "p".repeat(80),
+            change_kind: ArtifactChangeKind::Created,
+            size_bytes: 123_456,
+            is_checkpoint: true,
+        }],
+        open_failures: vec![siftrun_core::BriefFailure {
+            exp_id: ExperimentId::new("exp_envelope_fail")?,
+            name: "f".repeat(60),
+            reason_code: "r".repeat(60),
+        }],
+        target_claims: Vec::new(),
+        generated_from_schema: siftrun_core::SQLITE_SCHEMA_VERSION,
+    };
+    assert!(serde_json::to_vec(&envelope_brief)?.len() <= siftrun_core::MAX_REPRO_BRIEF_BYTES);
+    let huge_env = siftrun_core::RuntimeEnvSnapshot {
+        python_version: None,
+        torch_version: None,
+        cuda_available: Some(true),
+        gpu_name: Some("G".repeat(3_300)),
+        gpu_vram_mb: Some(8_192),
+        bf16_supported: None,
+        triton_available: None,
+        probe_error: None,
+    };
+    let heavy_status = WorkspaceStatusData {
+        workspace_id: ws.clone(),
+        sqlite_schema_version: siftrun_core::SQLITE_SCHEMA_VERSION,
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        counts: siftrun_core::StatusCounts::default(),
+        auditor: siftrun_core::AuditorStatus {
+            auditor_id: "stub".to_owned(),
+            available: true,
+            mode: "deterministic_static".to_owned(),
+        },
+        recent_experiments: Vec::new(),
+        runtime_env: Some(huge_env),
+        artifacts_tree: None,
+        repro_brief: Some(envelope_brief),
+    };
+    assert!(serde_json::to_string(&heavy_status)?.len() > MAX_ENVELOPE_BYTES);
+    let mut escalation_status = heavy_status.clone();
+    let first = siftrun_core::EnvelopeShrinkable::shrink_step(&mut escalation_status)
+        .ok_or("expected repro_brief drop")?;
+    assert_eq!(first.omitted_delta, 1);
+    assert!(escalation_status.repro_brief.is_none());
+    assert!(escalation_status.runtime_env.is_some());
+    let second = siftrun_core::EnvelopeShrinkable::shrink_step(&mut escalation_status)
+        .ok_or("expected runtime_env drop")?;
+    assert_eq!(second.omitted_delta, 1);
+    assert!(escalation_status.runtime_env.is_none());
+    assert!(siftrun_core::EnvelopeShrinkable::shrink_step(&mut escalation_status).is_none());
+
+    let bounded = ResponseEnvelope::ok(
+        "workspace_status",
+        RequestId::new("req_brief_budget")?,
+        heavy_status,
+    )
+    .into_bounded_json();
+    assert!(bounded.len() <= MAX_ENVELOPE_BYTES);
+    let parsed: ResponseEnvelope<WorkspaceStatusData> = serde_json::from_str(bounded.as_str())?;
+    assert!(parsed.truncated);
+    let data = parsed.data.ok_or("missing bounded workspace status data")?;
+    assert!(data.repro_brief.is_none());
+    assert!(data.runtime_env.is_some());
+    Ok(())
+}
+
+#[test]
+fn workspace_status_repro_brief_is_opt_in_zero_extra_bytes_and_bounded()
+-> Result<(), Box<dyn Error>> {
+    run_async(async {
+        let temp = TempWorkspace::new("workspace_repro_brief")?;
+        let store = Arc::new(InMemoryStore::new());
+        let executor = Arc::new(FakeExecutor::completing(Vec::new(), Some(0), Some(8402)));
+        let clock = Arc::new(FakeClock::new(1_700_001_300_000));
+        let config = make_config(temp.path.clone(), false, 1_000)?;
+        let runtime = WorkerRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperimentStore>,
+            executors_from_iter([Arc::clone(&executor) as Arc<dyn siftrun_core::CommandExecutor>]),
+            Arc::new(FakeLogProcessor),
+            Arc::new(PassingAuditorStub::new()),
+            clock,
+            config,
+        )?;
+        let ws = WorkspaceId::new("lab_ws")?;
+        let exp_ok = seed_brief_experiment(
+            &store,
+            &ws,
+            "exp_ws_brief_ok",
+            "train_ok",
+            (ExperimentStatus::Succeeded, Some(0)),
+            (1_700_001_200_000, 1_700_001_200_500),
+            "completed_zero_exit",
+        )?;
+        store.record_metrics(
+            &exp_ok,
+            1,
+            1_700_001_200_100,
+            &[
+                ExtractedMetric::from_f64("loss", Some(1), None, 0.45, None, false),
+                ExtractedMetric::from_f64("loss", Some(2), None, 0.2118, None, false),
+            ],
+        )?;
+        store.record_run_artifacts(
+            &exp_ok,
+            &[phase_a_artifact(
+                "checkpoints/model.pt",
+                ArtifactChangeKind::Created,
+                false,
+                None,
+            )],
+            1_700_001_200_500,
+        )?;
+        let _exp_fail = seed_brief_experiment(
+            &store,
+            &ws,
+            "exp_ws_brief_fail",
+            "failed_run",
+            (ExperimentStatus::Failed, Some(1)),
+            (1_700_001_250_000, 1_700_001_250_500),
+            "non_zero_exit:1",
+        )?;
+        let base_input = WorkspaceStatusInput {
+            recent_limit: Some(5),
+            include_runtime_env: None,
+            include_artifacts_tree: None,
+            include_repro_brief: None,
+        };
+        let default_json = runtime
+            .workspace_status_json(RequestId::new("req_brief_same")?, base_input.clone())
+            .await;
+        assert!(!default_json.as_str().contains("\"repro_brief\""));
+        let false_json = runtime
+            .workspace_status_json(
+                RequestId::new("req_brief_same")?,
+                WorkspaceStatusInput {
+                    include_repro_brief: Some(false),
+                    ..base_input.clone()
+                },
+            )
+            .await;
+        assert_eq!(default_json.as_str(), false_json.as_str());
+        let parsed_default: ResponseEnvelope<WorkspaceStatusData> =
+            serde_json::from_str(default_json.as_str())?;
+        assert!(
+            parsed_default
+                .data
+                .ok_or("missing default workspace status data")?
+                .repro_brief
+                .is_none()
+        );
+
+        let true_json = runtime
+            .workspace_status_json(
+                RequestId::new("req_brief_true")?,
+                WorkspaceStatusInput {
+                    include_repro_brief: Some(true),
+                    ..base_input
+                },
+            )
+            .await;
+        assert!(true_json.len() <= MAX_ENVELOPE_BYTES);
+        let parsed_true: ResponseEnvelope<WorkspaceStatusData> =
+            serde_json::from_str(true_json.as_str())?;
+        assert_eq!(parsed_true.status, EnvelopeStatus::Ok);
+        let data = parsed_true
+            .data
+            .ok_or("missing workspace status repro brief data")?;
+        let brief = data.repro_brief.ok_or("missing repro_brief")?;
+        let brief_bytes = serde_json::to_vec(&brief)?;
+        assert!(brief_bytes.len() <= siftrun_core::MAX_REPRO_BRIEF_BYTES);
+        assert_eq!(brief.best_runs.len(), 1);
+        assert_eq!(brief.best_runs[0].exp_id, exp_ok);
+        assert_eq!(brief.best_runs[0].name, "train_ok");
+        assert_eq!(brief.best_runs[0].target_metric.as_deref(), Some("loss"));
+        let best_value = brief.best_runs[0]
+            .best_value
+            .ok_or("missing repro brief best_value")?;
+        assert!((best_value - 0.2118).abs() <= 1e-12);
+        assert!(
+            brief
+                .latest_artifacts
+                .iter()
+                .any(|artifact| artifact.path_rel == "checkpoints/model.pt"
+                    && artifact.is_checkpoint)
+        );
+        assert!(
+            brief
+                .open_failures
+                .iter()
+                .any(|failure| failure.name == "failed_run")
+        );
+        assert_eq!(
+            brief.generated_from_schema,
+            siftrun_core::SQLITE_SCHEMA_VERSION
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
+fn repro_brief_exact_timestamp_tie_does_not_suppress_failure() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_brief_tie_supersession")?;
+    seed_brief_workspace(&store, &ws)?;
+    let _succeeded = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_1000_9",
+        "train",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (900, 1_000),
+        "completed_zero_exit",
+    )?;
+    let failed = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_1000_10",
+        "train",
+        (ExperimentStatus::Failed, Some(1)),
+        (900, 1_000),
+        "non_zero_exit:1",
+    )?;
+    let brief = crate::brief::build_repro_brief(&store, &ws)?;
+    assert_eq!(brief.open_failures.len(), 1);
+    assert_eq!(brief.open_failures[0].exp_id, failed);
+    assert_eq!(brief.open_failures[0].name, "train");
+    assert_eq!(brief.open_failures[0].reason_code, "non_zero_exit:1");
+    Ok(())
+}
+
+#[test]
+fn repro_brief_filters_superseded_failures_before_open_failure_cap() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_brief_supersession_cap")?;
+    seed_brief_workspace(&store, &ws)?;
+    for (idx, (fail_ts, succ_ts)) in [(2_000i64, 3_000i64), (2_100, 3_100), (2_200, 3_200)]
+        .into_iter()
+        .enumerate()
+    {
+        let suffix = idx + 1;
+        let name = format!("sup_case_{suffix}");
+        let fail_id = format!("exp_brief_sup_fail_{suffix}");
+        let succ_id = format!("exp_brief_sup_ok_{suffix}");
+        let _fail = seed_brief_experiment(
+            &store,
+            &ws,
+            &fail_id,
+            &name,
+            (ExperimentStatus::Failed, Some(1)),
+            (fail_ts - 100, fail_ts),
+            "non_zero_exit:1",
+        )?;
+        let _succ = seed_brief_experiment(
+            &store,
+            &ws,
+            &succ_id,
+            &name,
+            (ExperimentStatus::Succeeded, Some(0)),
+            (succ_ts - 100, succ_ts),
+            "completed_zero_exit",
+        )?;
+    }
+    for (exp_id, name, ts) in [
+        ("exp_brief_open_1", "open_1", 1_000i64),
+        ("exp_brief_open_2", "open_2", 1_100),
+        ("exp_brief_open_3", "open_3", 1_200),
+        ("exp_brief_open_4", "open_4", 1_300),
+    ] {
+        let _open = seed_brief_experiment(
+            &store,
+            &ws,
+            exp_id,
+            name,
+            (ExperimentStatus::Failed, Some(1)),
+            (ts - 100, ts),
+            "non_zero_exit:1",
+        )?;
+    }
+    let brief = crate::brief::build_repro_brief(&store, &ws)?;
+    let names: Vec<&str> = brief
+        .open_failures
+        .iter()
+        .map(|failure| failure.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["open_4", "open_3", "open_2"]);
+    Ok(())
+}
+
+#[test]
+fn repro_brief_deleted_artifacts_do_not_evict_created_checkpoint() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_brief_deleted_artifact_priority")?;
+    seed_brief_workspace(&store, &ws)?;
+    let exp_id = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_brief_deleted_priority",
+        "train_deleted_priority",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (1_000, 1_100),
+        "completed_zero_exit",
+    )?;
+    store.record_run_artifacts(
+        &exp_id,
+        &[
+            phase_a_artifact("a_old.tmp", ArtifactChangeKind::Deleted, false, None),
+            phase_a_artifact("b_old.tmp", ArtifactChangeKind::Deleted, false, None),
+            phase_a_artifact("c_old.tmp", ArtifactChangeKind::Deleted, false, None),
+            phase_a_artifact(
+                "checkpoints/model.pt",
+                ArtifactChangeKind::Created,
+                false,
+                None,
+            ),
+        ],
+        1_050,
+    )?;
+    let brief = crate::brief::build_repro_brief(&store, &ws)?;
+    assert_eq!(brief.latest_artifacts.len(), 3);
+    assert_eq!(brief.latest_artifacts[0].path_rel, "checkpoints/model.pt");
+    assert_eq!(
+        brief.latest_artifacts[0].change_kind,
+        ArtifactChangeKind::Created
+    );
+    assert!(brief.latest_artifacts[0].is_checkpoint);
+    assert!(
+        brief
+            .latest_artifacts
+            .iter()
+            .any(|artifact| artifact.path_rel == "a_old.tmp"
+                && artifact.change_kind == ArtifactChangeKind::Deleted)
+    );
+    Ok(())
+}
+
+#[test]
+fn repro_brief_deduplicates_artifact_paths_across_priority_buckets() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryStore::new();
+    let ws = WorkspaceId::new("ws_brief_cross_bucket_dedup")?;
+    seed_brief_workspace(&store, &ws)?;
+    let older_ok = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_brief_dedup_old",
+        "train_dedup_old",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (900, 1_000),
+        "completed_zero_exit",
+    )?;
+    let newer_ok = seed_brief_experiment(
+        &store,
+        &ws,
+        "exp_brief_dedup_new",
+        "train_dedup_new",
+        (ExperimentStatus::Succeeded, Some(0)),
+        (1_900, 2_000),
+        "completed_zero_exit",
+    )?;
+    store.record_run_artifacts(
+        &older_ok,
+        &[
+            phase_a_artifact(
+                "checkpoints/model.pt",
+                ArtifactChangeKind::Created,
+                false,
+                None,
+            ),
+            phase_a_artifact(
+                "checkpoints/other.pt",
+                ArtifactChangeKind::Created,
+                false,
+                None,
+            ),
+        ],
+        1_000,
+    )?;
+    store.record_run_artifacts(
+        &newer_ok,
+        &[
+            phase_a_artifact(
+                "checkpoints/model.pt",
+                ArtifactChangeKind::Present,
+                false,
+                None,
+            ),
+            phase_a_artifact(
+                "checkpoints/other.pt",
+                ArtifactChangeKind::Deleted,
+                false,
+                None,
+            ),
+        ],
+        2_000,
+    )?;
+    let brief = crate::brief::build_repro_brief(&store, &ws)?;
+    assert_eq!(brief.latest_artifacts.len(), 2);
+    for path in ["checkpoints/model.pt", "checkpoints/other.pt"] {
+        let matches: Vec<&siftrun_core::BriefArtifact> = brief
+            .latest_artifacts
+            .iter()
+            .filter(|artifact| artifact.path_rel == path)
+            .collect();
+        assert_eq!(matches.len(), 1, "path duplicated: {path}");
+        assert_eq!(matches[0].change_kind, ArtifactChangeKind::Created);
+        assert!(matches[0].is_checkpoint);
+    }
     Ok(())
 }

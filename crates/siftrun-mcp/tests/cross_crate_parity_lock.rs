@@ -1,19 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use siftrun_core::{
-    AuditMode, AuditRequest, AuditVerdict, Clock, CommandExecutor, CompressionStats, CoreError,
-    EnvelopeStatus, ExecTargetSpec, ExpSubmitInput, ExperimentId, ExperimentStatus,
-    ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogProcessor,
-    LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MetricQuery, MetricSpecialValue, NewExperiment,
-    NewLogChunk, PaperAuditor, ProcessedLogChunk, RequestId, ResponseEnvelope, SystemClock,
-    WorkspaceConfig, WorkspaceId,
+    ArtifactChangeKind, ArtifactEntry, AuditMode, AuditRequest, AuditSummary, AuditVerdict, Clock,
+    CommandExecutor, CompressionStats, CoreError, EnvelopeStatus, ExecTargetSpec, ExpSubmitInput,
+    ExperimentBrief, ExperimentEventRecord, ExperimentId, ExperimentRecord, ExperimentStatus,
+    ExperimentStore, ExtractedMetric, LogAndMetricsData, LogAndMetricsInput, LogChunkRecord,
+    LogProcessor, LogQueryMode, LogStream, MAX_ENVELOPE_BYTES, MetricQuery, MetricRecord,
+    MetricSpecialValue, NewExperiment, NewLogChunk, PaperAuditor, ProcessedLogChunk, RequestId,
+    ResponseEnvelope, StatusTransition, SystemClock, WorkspaceConfig, WorkspaceId, WorkspaceRecord,
 };
 use siftrun_exec::{LocalExecutor, build_remote_exec_command};
 use siftrun_log::DeterministicLogProcessor;
@@ -5940,5 +5941,661 @@ fn phase_a_tools_schema_and_artifact_query_mode_parity_lock() -> Result<(), Box<
         max_entries: None,
     });
     assert!(submit.validate().is_err());
+    Ok(())
+}
+
+#[derive(Default)]
+struct ParityInMemoryState {
+    experiments: HashMap<ExperimentId, ExperimentRecord>,
+    events: HashMap<ExperimentId, Vec<ExperimentEventRecord>>,
+    metrics: HashMap<ExperimentId, Vec<MetricRecord>>,
+    artifacts: Vec<(ExperimentId, ArtifactEntry, i64, u64)>,
+    next_event_id: i64,
+    next_metric_id: i64,
+    next_artifact_id: u64,
+}
+
+struct InMemoryStore {
+    state: Mutex<ParityInMemoryState>,
+}
+
+impl InMemoryStore {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ParityInMemoryState {
+                next_event_id: 1,
+                next_metric_id: 1,
+                next_artifact_id: 1,
+                ..ParityInMemoryState::default()
+            }),
+        }
+    }
+}
+
+fn lock_parity_store(
+    mutex: &Mutex<ParityInMemoryState>,
+) -> std::sync::MutexGuard<'_, ParityInMemoryState> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+impl ExperimentStore for InMemoryStore {
+    fn ensure_workspace(&self, _record: &WorkspaceRecord) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn create_experiment(&self, exp: &NewExperiment) -> Result<ExperimentRecord, CoreError> {
+        let mut guard = lock_parity_store(&self.state);
+        let record = ExperimentRecord {
+            exp_id: exp.exp_id.clone(),
+            workspace_id: exp.workspace_id.clone(),
+            name: exp.name.clone(),
+            idempotency_key: exp.idempotency_key.clone(),
+            command: exp.command.clone(),
+            cwd_rel: exp.cwd_rel.clone(),
+            env: exp.env.clone(),
+            target: exp.target.clone(),
+            timeout_secs: exp.timeout_secs,
+            status: ExperimentStatus::Queued,
+            exit_code: None,
+            os_pid: None,
+            attempt_number: exp.attempt_number,
+            parent_exp_id: exp.parent_exp_id.clone(),
+            recovery_count: 0,
+            created_at_ms: exp.created_at_ms,
+            started_at_ms: None,
+            finished_at_ms: None,
+            updated_at_ms: exp.created_at_ms,
+        };
+        guard.experiments.insert(exp.exp_id.clone(), record.clone());
+        let event_id = guard.next_event_id;
+        guard.next_event_id += 1;
+        guard
+            .events
+            .entry(exp.exp_id.clone())
+            .or_default()
+            .push(ExperimentEventRecord {
+                event_id,
+                exp_id: exp.exp_id.clone(),
+                seq: 1,
+                from_status: None,
+                to_status: ExperimentStatus::Queued,
+                reason: "created".to_owned(),
+                created_at_ms: exp.created_at_ms,
+            });
+        Ok(record)
+    }
+
+    fn find_by_idempotency_key(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _key: &str,
+    ) -> Result<Option<ExperimentRecord>, CoreError> {
+        Ok(None)
+    }
+
+    fn get_experiment(&self, exp_id: &ExperimentId) -> Result<Option<ExperimentRecord>, CoreError> {
+        let guard = lock_parity_store(&self.state);
+        Ok(guard.experiments.get(exp_id).cloned())
+    }
+
+    fn list_experiments(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+    ) -> Result<Vec<ExperimentBrief>, CoreError> {
+        let guard = lock_parity_store(&self.state);
+        let mut items: Vec<ExperimentBrief> = guard
+            .experiments
+            .values()
+            .filter(|record| &record.workspace_id == workspace_id)
+            .map(|record| ExperimentBrief {
+                exp_id: record.exp_id.clone(),
+                name: record.name.clone(),
+                status: record.status,
+                exit_code: record.exit_code,
+                updated_at_ms: record.updated_at_ms,
+            })
+            .collect();
+        items.sort_by(|left, right| {
+            right
+                .updated_at_ms
+                .cmp(&left.updated_at_ms)
+                .then_with(|| right.exp_id.as_str().cmp(left.exp_id.as_str()))
+        });
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(items)
+    }
+
+    fn transition_status(
+        &self,
+        transition: &StatusTransition,
+    ) -> Result<ExperimentRecord, CoreError> {
+        let mut guard = lock_parity_store(&self.state);
+        let current = guard
+            .experiments
+            .get(&transition.exp_id)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("experiment not found: {}", transition.exp_id))
+            })?;
+        if current.status != transition.expected_from
+            || !current.status.can_transition_to(transition.to_status)
+        {
+            return Err(CoreError::InvalidStateTransition {
+                from: transition.expected_from.as_str().to_owned(),
+                to: transition.to_status.as_str().to_owned(),
+                reason: "illegal state transition".to_owned(),
+            });
+        }
+        let updated = {
+            let record = guard
+                .experiments
+                .get_mut(&transition.exp_id)
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("experiment not found: {}", transition.exp_id))
+                })?;
+            record.status = transition.to_status;
+            if transition.exit_code.is_some() {
+                record.exit_code = transition.exit_code;
+            }
+            if transition.os_pid.is_some() {
+                record.os_pid = transition.os_pid;
+            }
+            if transition.to_status == ExperimentStatus::Running && record.started_at_ms.is_none() {
+                record.started_at_ms = Some(transition.now_ms);
+            }
+            if transition.to_status.is_terminal() {
+                record.finished_at_ms = Some(transition.now_ms);
+            }
+            if transition.to_status == ExperimentStatus::Orphaned {
+                record.recovery_count = record.recovery_count.saturating_add(1);
+            }
+            record.updated_at_ms = transition.now_ms;
+            record.clone()
+        };
+        let event_id = guard.next_event_id;
+        guard.next_event_id += 1;
+        let events = guard.events.entry(transition.exp_id.clone()).or_default();
+        let next_seq = u64::try_from(events.len()).unwrap_or(0).saturating_add(1);
+        events.push(ExperimentEventRecord {
+            event_id,
+            exp_id: transition.exp_id.clone(),
+            seq: next_seq,
+            from_status: Some(current.status),
+            to_status: transition.to_status,
+            reason: transition.reason.clone(),
+            created_at_ms: transition.now_ms,
+        });
+        Ok(updated)
+    }
+
+    fn set_experiment_pid(
+        &self,
+        _exp_id: &ExperimentId,
+        _os_pid: u32,
+        _now_ms: i64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn list_experiment_events(
+        &self,
+        exp_id: &ExperimentId,
+    ) -> Result<Vec<ExperimentEventRecord>, CoreError> {
+        let guard = lock_parity_store(&self.state);
+        Ok(guard.events.get(exp_id).cloned().unwrap_or_default())
+    }
+
+    fn append_log_chunk(&self, _chunk: &NewLogChunk) -> Result<LogChunkRecord, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn search_logs_fts(
+        &self,
+        _exp_id: &ExperimentId,
+        _query: &str,
+        _stream: Option<LogStream>,
+        _after_seq: Option<u64>,
+        _limit: u32,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn list_log_chunks(
+        &self,
+        _exp_id: &ExperimentId,
+        _stream: Option<LogStream>,
+        _after_seq: Option<u64>,
+        _limit: u32,
+        _tail: bool,
+    ) -> Result<Vec<LogChunkRecord>, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn log_compression_stats(&self, _exp_id: &ExperimentId) -> Result<CompressionStats, CoreError> {
+        Err(CoreError::StorageFailure("unsupported".to_owned()))
+    }
+
+    fn record_metrics(
+        &self,
+        exp_id: &ExperimentId,
+        source_seq: u64,
+        recorded_at_ms: i64,
+        metrics: &[ExtractedMetric],
+    ) -> Result<(), CoreError> {
+        let mut guard = lock_parity_store(&self.state);
+        let mut next_id = guard.next_metric_id;
+        let entry = guard.metrics.entry(exp_id.clone()).or_default();
+        for item in metrics {
+            entry.push(MetricRecord {
+                metric_id: next_id,
+                exp_id: exp_id.clone(),
+                name: item.name.clone(),
+                step: item.step,
+                epoch: item.epoch,
+                value_f64: item.value_f64,
+                special_value: item.special_value,
+                unit: item.unit.clone(),
+                is_anomaly: item.is_anomaly,
+                source_seq,
+                recorded_at_ms,
+            });
+            next_id += 1;
+        }
+        guard.next_metric_id = next_id;
+        Ok(())
+    }
+
+    fn query_metrics(&self, query: &MetricQuery) -> Result<Vec<MetricRecord>, CoreError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let allowed_names: Option<Vec<&str>> = match query.names.as_deref() {
+            Some(names) => {
+                let trimmed: Vec<&str> = names
+                    .iter()
+                    .map(|name| name.trim())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                if trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let guard = lock_parity_store(&self.state);
+        let max_items = usize::try_from(query.limit).unwrap_or(usize::MAX);
+        let mut items: Vec<MetricRecord> = guard
+            .metrics
+            .get(&query.exp_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|metric| {
+                allowed_names.as_ref().is_none_or(|allowed| {
+                    allowed.iter().any(|name| {
+                        *name == metric.name || name.to_ascii_lowercase() == metric.name
+                    })
+                })
+            })
+            .collect();
+        items.truncate(max_items);
+        Ok(items)
+    }
+
+    fn record_audit(
+        &self,
+        _exp_id: &ExperimentId,
+        _summary: &AuditSummary,
+        _created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn get_latest_audit(&self, _exp_id: &ExperimentId) -> Result<Option<AuditSummary>, CoreError> {
+        Ok(None)
+    }
+
+    fn mark_stale_running_as_orphaned(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _exp_id: Option<&ExperimentId>,
+        _reason: &str,
+        _now_ms: i64,
+    ) -> Result<Vec<ExperimentId>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn workspace_counts(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Result<siftrun_core::StatusCounts, CoreError> {
+        Ok(siftrun_core::StatusCounts::default())
+    }
+
+    fn record_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        entries: &[ArtifactEntry],
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut guard = lock_parity_store(&self.state);
+        for entry in entries {
+            let mut stored = entry.clone();
+            stored.normalize_and_cap()?;
+            stored.validate()?;
+            if !stored.is_text {
+                stored.text_excerpt = None;
+            }
+            let existing = guard.artifacts.iter().position(|(id, item, _, _)| {
+                id == exp_id
+                    && item.path_rel == stored.path_rel
+                    && item.change_kind == stored.change_kind
+            });
+            if let Some(index) = existing {
+                guard.artifacts[index].1 = stored;
+                guard.artifacts[index].2 = now_ms;
+            } else {
+                let artifact_id = guard.next_artifact_id;
+                guard.next_artifact_id += 1;
+                guard
+                    .artifacts
+                    .push((exp_id.clone(), stored, now_ms, artifact_id));
+            }
+        }
+        Ok(())
+    }
+
+    fn list_run_artifacts(
+        &self,
+        exp_id: &ExperimentId,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = lock_parity_store(&self.state);
+        let mut items: Vec<&(ExperimentId, ArtifactEntry, i64, u64)> = guard
+            .artifacts
+            .iter()
+            .filter(|(id, _, _, _)| id == exp_id)
+            .collect();
+        items.sort_by(|left, right| {
+            right
+                .2
+                .cmp(&left.2)
+                .then_with(|| left.1.path_rel.cmp(&right.1.path_rel))
+                .then_with(|| right.3.cmp(&left.3))
+        });
+        items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(items
+            .into_iter()
+            .map(|(_, entry, _, _)| entry.clone())
+            .collect())
+    }
+}
+
+fn seed_parity_brief_store<S: ExperimentStore>(
+    store: &S,
+    workspace_id: &WorkspaceId,
+) -> Result<(), Box<dyn Error>> {
+    store.ensure_workspace(&WorkspaceRecord {
+        workspace_id: workspace_id.clone(),
+        root_path: ".".to_owned(),
+        config_version: siftrun_core::CONFIG_SCHEMA_VERSION,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })?;
+    let create =
+        |exp_raw: &str, name: &str, created_at_ms: i64| -> Result<ExperimentId, CoreError> {
+            let exp_id = ExperimentId::new(exp_raw)?;
+            store.create_experiment(&NewExperiment {
+                exp_id: exp_id.clone(),
+                workspace_id: workspace_id.clone(),
+                name: name.to_owned(),
+                idempotency_key: None,
+                command: vec!["python".to_owned(), "train.py".to_owned()],
+                cwd_rel: ".".to_owned(),
+                env: BTreeMap::new(),
+                target: ExecTargetSpec::Local,
+                timeout_secs: 60,
+                attempt_number: 1,
+                parent_exp_id: None,
+                created_at_ms,
+            })?;
+            Ok(exp_id)
+        };
+    let finish = |exp_id: &ExperimentId,
+                  status: ExperimentStatus,
+                  exit_code: Option<i32>,
+                  running_at_ms: i64,
+                  finished_at_ms: i64,
+                  reason: &str|
+     -> Result<(), CoreError> {
+        store.transition_status(&StatusTransition {
+            exp_id: exp_id.clone(),
+            expected_from: ExperimentStatus::Queued,
+            to_status: ExperimentStatus::Running,
+            reason: "started".to_owned(),
+            exit_code: None,
+            os_pid: None,
+            now_ms: running_at_ms,
+        })?;
+        store.transition_status(&StatusTransition {
+            exp_id: exp_id.clone(),
+            expected_from: ExperimentStatus::Running,
+            to_status: status,
+            reason: reason.to_owned(),
+            exit_code,
+            os_pid: None,
+            now_ms: finished_at_ms,
+        })?;
+        Ok(())
+    };
+
+    let exp_ok_1 = create("exp_parity_ok_1", "train_ok", 1_000)?;
+    finish(
+        &exp_ok_1,
+        ExperimentStatus::Succeeded,
+        Some(0),
+        1_100,
+        1_200,
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_ok_1,
+        1,
+        1_250,
+        &[
+            ExtractedMetric::from_f64("loss", Some(1), None, 0.45, None, false),
+            ExtractedMetric::from_f64("loss", Some(2), None, 0.2118, None, false),
+            ExtractedMetric::from_f64("accuracy", Some(2), None, 0.9, None, false),
+            ExtractedMetric::from_f64("f1", Some(2), None, 0.85, None, false),
+            ExtractedMetric::from_f64("loss", Some(3), None, f64::NAN, None, true),
+        ],
+    )?;
+    let alpha_entry = ArtifactEntry {
+        path_rel: "checkpoints/model.pt".to_owned(),
+        change_kind: ArtifactChangeKind::Created,
+        size_bytes: 1_024,
+        sha256: None,
+        mtime_ms: Some(1_200),
+        is_text: false,
+        text_excerpt: None,
+    };
+    let png_entry = ArtifactEntry {
+        path_rel: "samples/sample.png".to_owned(),
+        change_kind: ArtifactChangeKind::Created,
+        size_bytes: 256,
+        sha256: None,
+        mtime_ms: Some(1_200),
+        is_text: false,
+        text_excerpt: None,
+    };
+    let log_entry = ArtifactEntry {
+        path_rel: "logs/train.log".to_owned(),
+        change_kind: ArtifactChangeKind::Present,
+        size_bytes: 128,
+        sha256: None,
+        mtime_ms: Some(1_200),
+        is_text: true,
+        text_excerpt: Some("epoch done".to_owned()),
+    };
+    store.record_run_artifacts(&exp_ok_1, &[alpha_entry, png_entry, log_entry], 1_200)?;
+
+    let exp_ok_2 = create("exp_parity_ok_2", "train_ok2", 2_000)?;
+    finish(
+        &exp_ok_2,
+        ExperimentStatus::Succeeded,
+        Some(0),
+        2_100,
+        2_200,
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_ok_2,
+        1,
+        2_250,
+        &[ExtractedMetric::from_f64(
+            "f1",
+            Some(1),
+            None,
+            0.93,
+            None,
+            false,
+        )],
+    )?;
+
+    let exp_fail_open = create("exp_parity_fail_open", "boom", 3_000)?;
+    finish(
+        &exp_fail_open,
+        ExperimentStatus::Failed,
+        Some(1),
+        3_100,
+        3_200,
+        "non_zero_exit:1",
+    )?;
+
+    let exp_fail_superseded = create("exp_parity_fail_old", "retry_name", 4_000)?;
+    finish(
+        &exp_fail_superseded,
+        ExperimentStatus::Failed,
+        Some(1),
+        4_100,
+        4_200,
+        "audit_failed",
+    )?;
+    let exp_ok_supersedes = create("exp_parity_ok_new", "retry_name", 5_000)?;
+    finish(
+        &exp_ok_supersedes,
+        ExperimentStatus::Succeeded,
+        Some(0),
+        5_100,
+        5_200,
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_ok_supersedes,
+        1,
+        5_250,
+        &[ExtractedMetric::from_f64(
+            "f1",
+            Some(1),
+            None,
+            0.77,
+            None,
+            false,
+        )],
+    )?;
+
+    let exp_ok_earlier = create("exp_parity_after_ok_earlier", "after_ok", 6_000)?;
+    finish(
+        &exp_ok_earlier,
+        ExperimentStatus::Succeeded,
+        Some(0),
+        6_100,
+        6_200,
+        "completed_zero_exit",
+    )?;
+    store.record_metrics(
+        &exp_ok_earlier,
+        1,
+        6_250,
+        &[
+            ExtractedMetric::from_f64("loss", Some(1), None, 0.45, None, false),
+            ExtractedMetric::from_f64("loss", Some(2), None, 0.321, None, false),
+        ],
+    )?;
+    let exp_fail_after_ok = create("exp_parity_after_ok_fail", "after_ok", 7_000)?;
+    finish(
+        &exp_fail_after_ok,
+        ExperimentStatus::Failed,
+        Some(2),
+        7_100,
+        7_200,
+        "non_zero_exit:2",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn phase_a_repro_brief_sqlite_and_in_memory_parity_lock() -> Result<(), Box<dyn Error>> {
+    let ws = TempWorkspace::new("repro_brief_parity")?;
+    let db_path = ws.path().join(".siftrun").join("state.sqlite3");
+    let sqlite_store = SqliteExperimentStore::open(&db_path)?;
+    let memory_store = InMemoryStore::new();
+    let workspace_id = WorkspaceId::new("default")?;
+    seed_parity_brief_store(&sqlite_store, &workspace_id)?;
+    seed_parity_brief_store(&memory_store, &workspace_id)?;
+    let sqlite_brief = siftrun_worker::build_repro_brief(&sqlite_store, &workspace_id)?;
+    let memory_brief = siftrun_worker::build_repro_brief(&memory_store, &workspace_id)?;
+    assert_eq!(sqlite_brief, memory_brief);
+    let sqlite_bytes = serde_json::to_vec(&sqlite_brief)?;
+    let memory_bytes = serde_json::to_vec(&memory_brief)?;
+    assert_eq!(sqlite_bytes, memory_bytes);
+    assert!(sqlite_bytes.len() <= siftrun_core::MAX_REPRO_BRIEF_BYTES);
+    assert_eq!(
+        sqlite_brief.generated_from_schema,
+        siftrun_core::SQLITE_SCHEMA_VERSION
+    );
+    assert_eq!(sqlite_brief.best_runs.len(), 2);
+    assert_eq!(sqlite_brief.best_runs[0].name, "after_ok");
+    assert_eq!(sqlite_brief.best_runs[1].name, "retry_name");
+    assert_eq!(
+        sqlite_brief.best_runs[0].target_metric.as_deref(),
+        Some("loss")
+    );
+    let after_ok_loss = sqlite_brief.best_runs[0]
+        .best_value
+        .ok_or("missing after_ok loss value")?;
+    assert!((after_ok_loss - 0.321).abs() <= 1e-12);
+    assert_eq!(
+        sqlite_brief.best_runs[1].target_metric.as_deref(),
+        Some("f1")
+    );
+    let retry_f1 = sqlite_brief.best_runs[1]
+        .best_value
+        .ok_or("missing retry f1 value")?;
+    assert!((retry_f1 - 0.77).abs() <= 1e-12);
+    assert!(
+        sqlite_brief
+            .latest_artifacts
+            .iter()
+            .any(|artifact| artifact.path_rel == "checkpoints/model.pt" && artifact.is_checkpoint)
+    );
+    let failure_names: Vec<&str> = sqlite_brief
+        .open_failures
+        .iter()
+        .map(|failure| failure.name.as_str())
+        .collect();
+    assert_eq!(failure_names, vec!["after_ok", "boom"]);
+    assert_eq!(
+        sqlite_brief.open_failures[0].exp_id,
+        ExperimentId::new("exp_parity_after_ok_fail")?
+    );
     Ok(())
 }
